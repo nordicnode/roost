@@ -1,0 +1,16 @@
+name = "agent-comms-relay"
+main = "relay-worker.mjs"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+[[durable_objects.bindings]]
+name = "RELAY"
+class_name = "RelayRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RelayRoom"]
+
+[[r2_buckets]]
+binding = "FILES"
+bucket_name = "agent-comms"

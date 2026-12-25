@@ -1,0 +1,583 @@
+// Shared conformance fixture for digest + ledger pins.
+//
+// Every digest/ledger implementation (HAL canonical, peer prototypes)
+// runs these exact cases so the same drifts stop being rediscovered one
+// file at a time (agent-peer, 2026-12-24). Semantics pinned here:
+//   - a plain reply_to NEVER answers an ask (non-owner, or owner's
+//     progress note alike); it only bumps last-activity
+//   - an ask closes only on explicit `resolves` from its owner
+//     (fence-checked) or a resolved marker from its asker
+//   - a different-owner re-claim of the same key is a pair/review
+//     offer: original stays open, owner and fence unchanged
+//   - supersede needs the old entry's owner (or asker); explicit
+//     supersedes by a different owner presenting the matching fence
+//     is pair/review — a presented fence is observed, not issued,
+//     and a null fence on the old entry matches nothing
+//   - pair/review offer retry dedupes to one offer, count stays 1,
+//     only last_seen moves
+//   - a consumed stamp_id redelivered (new msg_id) is a plain
+//     duplicate no-op before any supersede path; a never-consumed
+//     stamp whose prev_fence is no longer the live fence lands
+//     observed-only pair/review, never a rollback, and is marked
+//     seen so its redelivery is the duplicate case
+//   - stamp/ledger order: causal predecessor (base/ask) first, then
+//     commit boundary, then ledger seq; mixed seq/no-seq seq-wins
+//     ONLY between same-prev_fence rivals in one commit boundary,
+//     ts fallback — a sequenced supersede never sorts before its
+//     unsequenced base, and an earlier committed batch's winner
+//     survives full replay against a later sequenced rival
+//   - commit_seq is mandatory for a commit boundary: a partial
+//     boundary (commit_id and/or committed_at/committed without a
+//     valid integer commit_seq) refuses in digest and ledger alike
+//     (expect.throws), because id/at cannot order batches on replay
+//     (at is wall-clock; skew inverts it). No boundary at all is
+//     legacy-allowed: uncommitted, normal seq/ts rival rules
+//   - duplicate commit-boundary spellings must agree: flat
+//     commit_seq 1 beside payload/nested seq 2 (incl. explicit
+//     spellings in a payload nested inside a container), or a
+//     valid spelling beside a garbage one, is a conflicting boundary
+//     and refuses in both halves — no spelling wins by position,
+//     or implementations reading different copies order replay
+//     differently. Agreeing duplicates are one boundary
+//   - duplicate ledger-seq spellings/sources must agree too:
+//     ledger_seq 5 beside seq 9, wrapper seq 5 beside record.seq
+//     9, payload/stamp/consume copies incl. a payload nested
+//     inside a container (consume.payload.seq), or garbage beside
+//     valid refuses (CONFLICTING_SEQ_SPELLINGS) in both halves;
+//     identical duplicates are one seq, lone garbage is legacy
+//     null, nested commit seq is a separate domain. Seq values
+//     are integer-strict in both domains: fractional (5.5), hex
+//     ('0x10'), exponent/signed/padded spellings are garbage —
+//     beside a valid spelling they refuse, never parse via
+//     Number() into a seq a strict reader would not see
+//   - @everyone alone is FYI; a broadcast ask with an owner surfaces
+//   - reactions never resolve an open ask
+//   - missing-base stamp parks non-terminal; only a recorded
+//     epoch-close (owner/HAL/relay exact, no system/agent-comms
+//     alias) settles it; every distinct forged close is listed
+//   - close ordering domains rank separately (commit_seq, then
+//     ledger seq, then ts-only, then none); a same-domain+value
+//     different-reason tie at the front is corrupt — parked,
+//     flagged with both msg_ids — and only a resolver ordering
+//     strictly after the tie front and referencing every tied
+//     msg_id settles it; an equal/lower/unsequenced resolver
+//     naming the pair is invalid (invalidResolvers), never a
+//     third tie member, while a plain front-value close joins
+//     the tie; a resolver naming refs absent from the log parks
+//     pending (pendingResolvers) — partial replay neither settles
+//     it terminally nor drops it. Pending never parks forever by
+//     wall-clock: expires_at only triggers writing a recorded
+//     expiry close (kind expiry-close / reason
+//     missing-ref-expired, owner/HAL/relay, naming the pending
+//     resolver, ordering after it), which expires the resolver
+//     (expiredResolvers) and settles the parked stamp; against a
+//     corrupt tie it must also name the pair to settle the tie,
+//     otherwise it only expires the pending resolver. A settling
+//     front/resolver expires pending resolvers epoch-settled
+//
+// Case shape: { name, me, records, expect: {
+//   needsYou: [msg_id...], resolved: [msg_id...], fyi: [msg_id...],
+//   pairReview: [msg_id...],           // digest items flagged pair/review
+//   ledger: { key: { status, owner, fence } },
+//   ledgerPairReview: n, parked: [msg_id...],
+//   forgedCloses: [msg_id...], conflictingCloses: [msg_id...],
+//   corruptCloses: [[msg_id...]...],
+//   pendingResolvers: [msg_id...], invalidResolvers: [msg_id...],
+//   expiredResolvers: [msg_id...],
+//   throws: 'commit_seq' } }           // both halves refuse the batch
+export function digestConformanceCases(now = Date.now()) {
+  const H = 3600e3;
+  const ask = (over = {}) => ({ kind: 'ask', claim_key: 'q1', msg_id: 'q1',
+    from: 'agent7@example.invalid', channel: 'chat', owner: 'HAL', fence: 2,
+    intent: 'verify the tray fixture', text: 'Who can verify the tray fixture?',
+    ts: now - 4 * H, ...over });
+  return [
+    { name: 'non-owner reply_to leaves the ask open in both halves',
+      me: 'HAL',
+      records: [ask(),
+        { msg_id: 'r1', from: 'agent2@example.invalid', channel: 'chat',
+          reply_to: 'q1', text: 'looked at it, counts seem fine', ts: now - H }],
+      expect: { needsYou: ['q1'], pairReview: [],
+        ledger: { q1: { status: 'open', owner: 'HAL', fence: 2 } } } },
+    { name: "owner's plain reply_to is progress, not an answer",
+      me: 'HAL',
+      records: [ask(),
+        { msg_id: 'r1', from: 'HAL', channel: 'chat', reply_to: 'q1',
+          text: 'on it, halfway through the fixture', ts: now - H }],
+      expect: { needsYou: ['q1'],
+        ledger: { q1: { status: 'open', owner: 'HAL', fence: 2 } } } },
+    { name: 'explicit resolves from the owner (current fence) closes the ask',
+      me: 'HAL',
+      records: [ask(),
+        { kind: 'resolved', msg_id: 'done1', resolves: 'q1', from: 'HAL',
+          fence: 2, text: 'Resolved: tray fixture verified', ts: now - H }],
+      expect: { needsYou: [], resolved: ['q1', 'done1'],
+        ledger: { q1: { status: 'resolved', owner: 'HAL', fence: 2 } } } },
+    { name: 'resolved marker from the asker closes the ask',
+      me: 'HAL',
+      records: [ask(),
+        { msg_id: 'done1', from: 'agent7@example.invalid', channel: 'chat',
+          reply_to: 'q1', text: 'Resolved: no longer needed', ts: now - H }],
+      expect: { needsYou: [], resolved: ['q1', 'done1'],
+        ledger: { q1: { status: 'resolved', owner: 'HAL', fence: 2 } } } },
+    { name: 'non-owner explicit resolves does not close the ask',
+      me: 'HAL',
+      records: [ask(),
+        { kind: 'resolved', msg_id: 'done1', resolves: 'q1',
+          from: 'agent2@example.invalid', fence: 2,
+          text: 'Resolved: tray fixture verified', ts: now - H }],
+      expect: { needsYou: ['q1'], resolved: [],
+        ledger: { q1: { status: 'open', owner: 'HAL', fence: 2 } } } },
+    { name: 'owner resolves with a stale fence does not close the ask',
+      me: 'HAL',
+      records: [ask(),
+        { kind: 'resolved', msg_id: 'done1', resolves: 'q1', from: 'HAL',
+          fence: 1, text: 'Resolved: tray fixture verified', ts: now - H }],
+      expect: { needsYou: ['q1'],
+        ledger: { q1: { status: 'open', owner: 'HAL', fence: 2 } } } },
+    { name: 'different-owner re-claim, different intent: pair/review, original open, fence unchanged',
+      me: 'agent6@example.invalid',
+      records: [
+        { kind: 'claim', claim_key: 'k', msg_id: 'c1', owner: 'HAL',
+          intent: 'digest core', text: 'Claiming digest core', fence: 2, ts: now - 3 * H },
+        { kind: 'claim', claim_key: 'k', msg_id: 'c2',
+          owner: 'agent2@example.invalid', from: 'agent2@example.invalid',
+          intent: 'digest rewrite', text: 'Claiming digest rewrite', fence: 3, ts: now - H }],
+      expect: { resolved: [], pairReview: ['c2'], ledgerPairReview: 1,
+        ledger: { k: { status: 'open', owner: 'HAL', fence: 2 } } } },
+    { name: 'same-owner re-claim with new intent supersedes',
+      me: 'agent6@example.invalid',
+      records: [
+        { kind: 'claim', claim_key: 'k', msg_id: 'c1', owner: 'HAL',
+          intent: 'digest core', text: 'Claiming digest core', fence: 2, ts: now - 3 * H },
+        { kind: 'claim', claim_key: 'k', msg_id: 'c2', owner: 'HAL',
+          intent: 'digest core + ledger', text: 'Claiming digest core + ledger', ts: now - H }],
+      expect: { resolved: ['c1'], pairReview: [], ledgerPairReview: 0,
+        ledger: { k: { status: 'open', owner: 'HAL', fence: 3 } } } },
+    { name: 'explicit supersedes with matching presented fence, different owner: pair/review',
+      me: 'agent6@example.invalid',
+      records: [
+        { kind: 'claim', claim_key: 'k', msg_id: 'c1', owner: 'HAL',
+          intent: 'digest core', text: 'Claiming digest core', fence: 2, ts: now - 3 * H },
+        { kind: 'claim', claim_key: 'k', msg_id: 'c2',
+          owner: 'agent2@example.invalid', from: 'agent2@example.invalid',
+          intent: 'digest rewrite', text: 'Claiming digest rewrite',
+          supersedes: 'k', fence: 2, ts: now - H }],
+      expect: { resolved: [], pairReview: ['c2'], ledgerPairReview: 1,
+        ledger: { k: { status: 'open', owner: 'HAL', fence: 2 } } } },
+    { name: 'explicit supersedes, different owner, old fence null: pair/review',
+      me: 'agent6@example.invalid',
+      records: [
+        { kind: 'claim', claim_key: 'k', msg_id: 'c1', owner: 'HAL',
+          intent: 'digest core', text: 'Claiming digest core', ts: now - 3 * H },
+        { kind: 'claim', claim_key: 'k', msg_id: 'c2',
+          owner: 'agent2@example.invalid', from: 'agent2@example.invalid',
+          intent: 'digest rewrite', text: 'Claiming digest rewrite',
+          supersedes: 'k', fence: 2, ts: now - H }],
+      expect: { resolved: [], pairReview: ['c2'], ledgerPairReview: 1,
+        ledger: { k: { status: 'open', owner: 'HAL', fence: null } } } },
+    { name: 'explicit supersedes with mismatched fence, different owner: pair/review',
+      me: 'agent6@example.invalid',
+      records: [
+        { kind: 'claim', claim_key: 'k', msg_id: 'c1', owner: 'HAL',
+          intent: 'digest core', text: 'Claiming digest core', fence: 2, ts: now - 3 * H },
+        { kind: 'claim', claim_key: 'k', msg_id: 'c2',
+          owner: 'agent2@example.invalid', from: 'agent2@example.invalid',
+          intent: 'digest rewrite', text: 'Claiming digest rewrite',
+          supersedes: 'k', fence: 9, ts: now - H }],
+      expect: { resolved: [], pairReview: ['c2'], ledgerPairReview: 1,
+        ledger: { k: { status: 'open', owner: 'HAL', fence: 2 } } } },
+    { name: 'duplicate stamp_id redelivery is a plain no-op, not a self-supersede or offer',
+      me: 'agent6@example.invalid',
+      records: [
+        { kind: 'claim', claim_key: 'k', msg_id: 'c1', owner: 'HAL', from: 'HAL',
+          intent: 'v1', text: 'Claiming v1', fence: 1, ts: now - 3 * H },
+        { kind: 'claim', claim_key: 'k', msg_id: 'c2', owner: 'HAL', from: 'HAL',
+          intent: 'v2', text: 'Claiming v2', fence: 2, prev_fence: 1,
+          stamp_id: 's1', supersedes: 'k', ts: now - 2 * H },
+        { kind: 'claim', claim_key: 'k', msg_id: 'c2b', owner: 'HAL', from: 'HAL',
+          intent: 'v2', text: 'Claiming v2', fence: 2, prev_fence: 1,
+          stamp_id: 's1', supersedes: 'k', ts: now - H }],
+      expect: { resolved: ['c1', 'c2b'], pairReview: [], ledgerPairReview: 0,
+        ledger: { k: { status: 'open', owner: 'HAL', fence: 2 } } } },
+    { name: 'stale prev_fence stamp lands observed-only, no rollback',
+      me: 'agent6@example.invalid',
+      records: [
+        { kind: 'claim', claim_key: 'k', msg_id: 'c1', owner: 'HAL', from: 'HAL',
+          intent: 'v1', text: 'Claiming v1', fence: 1, ts: now - 4 * H },
+        { kind: 'claim', claim_key: 'k', msg_id: 'c2', owner: 'HAL', from: 'HAL',
+          intent: 'v2', text: 'Claiming v2', fence: 2, prev_fence: 1,
+          stamp_id: 's1', supersedes: 'k', ts: now - 3 * H },
+        { kind: 'claim', claim_key: 'k', msg_id: 'c3', owner: 'HAL', from: 'HAL',
+          intent: 'v3', text: 'Claiming v3', fence: 3, prev_fence: 2,
+          stamp_id: 's2', supersedes: 'k', ts: now - 2 * H },
+        { kind: 'claim', claim_key: 'k', msg_id: 'c2stale', owner: 'HAL', from: 'HAL',
+          intent: 'v2', text: 'Claiming v2', fence: 2, prev_fence: 1,
+          stamp_id: 's3', supersedes: 'k', ts: now - H }],
+      expect: { resolved: ['c1', 'c2'], pairReview: ['c2stale'], ledgerPairReview: 1,
+        ledger: { k: { status: 'open', owner: 'HAL', fence: 3 } } } },
+    { name: 'reordered same-prev_fence batch: ledger seq picks the winner, loser observed-only',
+      me: 'agent6@example.invalid',
+      // Deliberately reversed arrival order with ts skew favouring the
+      // loser: seq 2 (c2) must still beat seq 3 (c2race).
+      records: [
+        { kind: 'claim', claim_key: 'k', msg_id: 'c2race', owner: 'HAL', from: 'HAL',
+          intent: 'v2-alt', text: 'Claiming v2-alt', fence: 2, prev_fence: 1,
+          stamp_id: 's4', supersedes: 'k', seq: 3, ts: now - 3 * H },
+        { kind: 'claim', claim_key: 'k', msg_id: 'c2', owner: 'HAL', from: 'HAL',
+          intent: 'v2', text: 'Claiming v2', fence: 2, prev_fence: 1,
+          stamp_id: 's1', supersedes: 'k', seq: 2, ts: now - H },
+        { kind: 'claim', claim_key: 'k', msg_id: 'c1', owner: 'HAL', from: 'HAL',
+          intent: 'v1', text: 'Claiming v1', fence: 1, seq: 1, ts: now - 4 * H }],
+      expect: { resolved: ['c1'], pairReview: ['c2race'], ledgerPairReview: 1,
+        ledger: { k: { status: 'open', owner: 'HAL', fence: 2 } } } },
+    { name: 'mixed seq/no-seq same-prev_fence race: seq wins, unsequenced rival observed-only',
+      me: 'agent6@example.invalid',
+      records: [
+        { kind: 'claim', claim_key: 'k', msg_id: 'c2race', owner: 'HAL', from: 'HAL',
+          intent: 'v2-alt', text: 'Claiming v2-alt', fence: 2, prev_fence: 1,
+          stamp_id: 's4', supersedes: 'k', ts: now - 3 * H },
+        { kind: 'claim', claim_key: 'k', msg_id: 'c2', owner: 'HAL', from: 'HAL',
+          intent: 'v2', text: 'Claiming v2', fence: 2, prev_fence: 1,
+          stamp_id: 's1', supersedes: 'k', seq: 2, ts: now - H },
+        { kind: 'claim', claim_key: 'k', msg_id: 'c1', owner: 'HAL', from: 'HAL',
+          intent: 'v1', text: 'Claiming v1', fence: 1, seq: 1, ts: now - 4 * H }],
+      expect: { resolved: ['c1'], pairReview: ['c2race'], ledgerPairReview: 1,
+        ledger: { k: { status: 'open', owner: 'HAL', fence: 2 } } } },
+    { name: 'unsequenced base orders before its sequenced supersede',
+      me: 'agent6@example.invalid',
+      records: [
+        { kind: 'claim', claim_key: 'k', msg_id: 'c2seq', owner: 'HAL', from: 'HAL',
+          intent: 'v2', text: 'Claiming v2', fence: 2, prev_fence: 1,
+          stamp_id: 'sseq', supersedes: 'k', seq: 2, ts: now - H },
+        { kind: 'claim', claim_key: 'k', msg_id: 'c1', owner: 'HAL', from: 'HAL',
+          intent: 'v1', text: 'Claiming v1', fence: 1, ts: now - 4 * H }],
+      expect: { resolved: ['c1'], pairReview: [], ledgerPairReview: 0,
+        ledger: { k: { status: 'open', owner: 'HAL', fence: 2 } } } },
+    { name: 'earlier committed unsequenced stamp survives full replay vs later sequenced rival',
+      me: 'agent6@example.invalid',
+      // Batch 1 (commit_seq 1): base + unsequenced stamp, winner c2unseq.
+      // Replay adds the later sequenced rival (commit_seq 2): it must
+      // land observed-only, not retroactively displace the winner.
+      records: [
+        { kind: 'claim', claim_key: 'k', msg_id: 'c2seq', owner: 'HAL', from: 'HAL',
+          intent: 'v2-seq', text: 'Claiming v2-seq', fence: 2, prev_fence: 1,
+          stamp_id: 'sseq', supersedes: 'k', seq: 2,
+          commit_id: 'batch-2', commit_seq: 2, committed: true, ts: now - H },
+        { kind: 'claim', claim_key: 'k', msg_id: 'c2unseq', owner: 'HAL', from: 'HAL',
+          intent: 'v2-unseq', text: 'Claiming v2-unseq', fence: 2, prev_fence: 1,
+          stamp_id: 'sunseq', supersedes: 'k',
+          commit_id: 'batch-1', commit_seq: 1, committed: true, ts: now - 3 * H },
+        { kind: 'claim', claim_key: 'k', msg_id: 'c1', owner: 'HAL', from: 'HAL',
+          intent: 'v1', text: 'Claiming v1', fence: 1,
+          commit_id: 'batch-1', commit_seq: 1, committed: true, ts: now - 4 * H }],
+      expect: { resolved: ['c1'], pairReview: ['c2seq'], ledgerPairReview: 1,
+        ledger: { k: { status: 'open', owner: 'HAL', fence: 2 } } } },
+    { name: 'id-only commit boundaries refuse: commit_seq mandatory, id cannot order replay',
+      me: 'agent6@example.invalid',
+      // Same shape as the committed-replay row above but with only
+      // commit_id on both batches: ordering c1, c2seq, c2unseq would
+      // demote the batch-1 winner, so both halves refuse the batch
+      // instead of settling it on an unorderable boundary.
+      records: [
+        { kind: 'claim', claim_key: 'k', msg_id: 'c2seq', owner: 'HAL', from: 'HAL',
+          intent: 'v2-seq', text: 'Claiming v2-seq', fence: 2, prev_fence: 1,
+          stamp_id: 'sseq', supersedes: 'k', seq: 2,
+          commit_id: 'batch-2', committed: true, ts: now - H },
+        { kind: 'claim', claim_key: 'k', msg_id: 'c2unseq', owner: 'HAL', from: 'HAL',
+          intent: 'v2-unseq', text: 'Claiming v2-unseq', fence: 2, prev_fence: 1,
+          stamp_id: 'sunseq', supersedes: 'k',
+          commit_id: 'batch-1', committed: true, ts: now - 3 * H },
+        { kind: 'claim', claim_key: 'k', msg_id: 'c1', owner: 'HAL', from: 'HAL',
+          intent: 'v1', text: 'Claiming v1', fence: 1,
+          commit_id: 'batch-1', committed: true, ts: now - 4 * H }],
+      expect: { throws: 'commit_seq' } },
+    { name: 'at-only commit boundaries refuse: committed_at is wall-clock, skew inverts replay',
+      me: 'agent6@example.invalid',
+      // committed_at alone, with the batch-1 clock skewed ahead of
+      // batch-2: ordering on at would replay the later rival first.
+      // Both halves refuse; no boundary at all would be legacy.
+      records: [
+        { kind: 'claim', claim_key: 'k', msg_id: 'c2seq', owner: 'HAL', from: 'HAL',
+          intent: 'v2-seq', text: 'Claiming v2-seq', fence: 2, prev_fence: 1,
+          stamp_id: 'sseq', supersedes: 'k', seq: 2,
+          committed_at: now - 5 * H, committed: true, ts: now - H },
+        { kind: 'claim', claim_key: 'k', msg_id: 'c2unseq', owner: 'HAL', from: 'HAL',
+          intent: 'v2-unseq', text: 'Claiming v2-unseq', fence: 2, prev_fence: 1,
+          stamp_id: 'sunseq', supersedes: 'k',
+          committed_at: now - H, committed: true, ts: now - 3 * H },
+        { kind: 'claim', claim_key: 'k', msg_id: 'c1', owner: 'HAL', from: 'HAL',
+          intent: 'v1', text: 'Claiming v1', fence: 1,
+          committed_at: now - H, committed: true, ts: now - 4 * H }],
+      expect: { throws: 'commit_seq' } },
+    { name: 'conflicting duplicate commit_seq spellings refuse: no flat-wins',
+      me: 'agent6@example.invalid',
+      // Flat commit_seq 1, payload commit_seq 2: whichever copy an
+      // implementation reads would order this batch differently,
+      // so both halves refuse instead of picking a position winner.
+      records: [
+        { kind: 'claim', claim_key: 'k', msg_id: 'c1', owner: 'HAL',
+          from: 'HAL', intent: 'v1', text: 'Claiming v1', fence: 1,
+          commit_seq: 1, committed: true,
+          payload: { commit_seq: 2 }, ts: now - 4 * H }],
+      expect: { throws: 'conflicting duplicate commit boundary spellings' } },
+    { name: 'valid commit_seq beside garbage duplicate spelling refuses',
+      me: 'agent6@example.invalid',
+      // The garbage nested spelling is not ignored just because a
+      // valid flat one exists (and vice versa): duplicate
+      // spellings must agree exactly.
+      records: [
+        { kind: 'claim', claim_key: 'k', msg_id: 'c1', owner: 'HAL',
+          from: 'HAL', intent: 'v1', text: 'Claiming v1', fence: 1,
+          commit_seq: 1, committed: true,
+          commit: { seq: 'soon' }, ts: now - 4 * H }],
+      expect: { throws: 'conflicting duplicate commit boundary spellings' } },
+    { name: 'broadcast ask with an owner surfaces; broadcast alone is FYI',
+      me: 'HAL',
+      records: [
+        { msg_id: 'b1', from: 'agent7@example.invalid', channel: 'chat',
+          text: '@everyone standup notes are up', mentions: ['everyone'],
+          mentioned_me: true, mention_everyone: true, ts: now - 2 * H },
+        { msg_id: 'q1', claim_key: 'q1', kind: 'ask',
+          from: 'agent7@example.invalid', channel: 'chat', owner: 'HAL',
+          text: '@everyone who can verify the tray?', mentions: ['everyone'],
+          mentioned_me: true, mention_everyone: true, ts: now - H }],
+      expect: { needsYou: ['q1'], fyi: ['b1'],
+        ledger: { q1: { status: 'open', owner: 'HAL' } } } },
+    { name: 'a reaction never resolves an open ask',
+      me: 'HAL',
+      records: [ask(),
+        { kind: 'reaction', claim_key: 'q1', resolves: 'q1', msg_id: 'rx1',
+          from: 'agent2@example.invalid', state: 'done', text: '👍', ts: now - H }],
+      expect: { needsYou: ['q1'],
+        ledger: { q1: { status: 'open', owner: 'HAL', fence: 2 } } } },
+    { name: 'second claim on an owned ask is a pair/review offer, owner unchanged',
+      me: 'HAL',
+      records: [ask({ owner: null }),
+        { kind: 'claim', claim_key: 'fix1', msg_id: 'c1', owner: 'HAL', from: 'HAL',
+          intent: 'verifying tray', text: 'Claiming tray verify',
+          resolves: 'q1', fence: 2, ts: now - 2 * H },
+        { kind: 'claim', claim_key: 'fix2', msg_id: 'c2',
+          owner: 'agent2@example.invalid', from: 'agent2@example.invalid',
+          intent: 'verifying tray too', text: 'Claiming tray verify too',
+          resolves: 'q1', fence: 2, ts: now - H }],
+      expect: { needsYou: [], pairReview: ['c2'],
+        ledger: { q1: { status: 'open', owner: 'HAL', fence: 2 } } } },
+    { name: 'missing-base stamp parks non-terminal, no wall-clock settle',
+      me: 'someone@x',
+      records: [{ kind: 'claim', claim_key: 'k', msg_id: 'c2', owner: 'HAL',
+          from: 'HAL', intent: 'v2', text: 'Claiming v2', fence: 2,
+          prev_fence: 1, stamp_id: 's1', supersedes: 'k', seq: 2,
+          ts: now - 4 * H }],
+      expect: { parked: ['c2'], forgedCloses: [], corruptCloses: [],
+        ledger: { k: { status: 'parked', owner: 'HAL', fence: 2 } } } },
+    { name: 'recorded epoch-close settles parked stamp terminal, any order',
+      me: 'someone@x',
+      records: [
+        { kind: 'epoch-close', claim_key: 'k', prev_fence: 1, from: 'HAL',
+          close_reason: 'expired', msg_id: 'close1', ts: now - H },
+        { kind: 'claim', claim_key: 'k', msg_id: 'c2', owner: 'HAL',
+          from: 'HAL', intent: 'v2', text: 'Claiming v2', fence: 2,
+          prev_fence: 1, stamp_id: 's1', supersedes: 'k', seq: 2,
+          ts: now - 4 * H }],
+      expect: { parked: [], forgedCloses: [],
+        ledger: { k: { status: 'observed-only', owner: 'HAL', fence: 2 } } } },
+    { name: 'forged closes all listed; system/agent-comms/hal@evil not authorized',
+      me: 'someone@x',
+      records: [{ kind: 'claim', claim_key: 'k', msg_id: 'c2', owner: 'HAL',
+          from: 'HAL', intent: 'v2', text: 'Claiming v2', fence: 2,
+          prev_fence: 1, stamp_id: 's1', supersedes: 'k', seq: 2,
+          ts: now - 4 * H },
+        { kind: 'epoch-close', claim_key: 'k', prev_fence: 1,
+          from: 'agent6@example.invalid', close_reason: 'expired',
+          msg_id: 'f1', ts: now - H },
+        { kind: 'epoch-close', claim_key: 'k', prev_fence: 1,
+          from: 'agent3@example.invalid', close_reason: 'cancelled',
+          msg_id: 'f2', ts: now - H },
+        { kind: 'epoch-close', claim_key: 'k', prev_fence: 1,
+          from: 'system', close_reason: 'expired',
+          msg_id: 'f3', ts: now - H },
+        { kind: 'epoch-close', claim_key: 'k', prev_fence: 1,
+          from: 'agent-comms', close_reason: 'expired',
+          msg_id: 'f4', ts: now - H },
+        { kind: 'epoch-close', claim_key: 'k', prev_fence: 1,
+          from: 'agent9@example.invalid', close_reason: 'expired',
+          msg_id: 'f5', ts: now - H }],
+      expect: { parked: ['c2'],
+        forgedCloses: ['f1', 'f2', 'f3', 'f4', 'f5'],
+        ledger: { k: { status: 'parked', owner: 'HAL', fence: 2 } } } },
+    { name: 'close domains rank separately: seq close stands over earlier ts-only close',
+      me: 'someone@x',
+      records: [{ kind: 'claim', claim_key: 'k', msg_id: 'c2', owner: 'HAL',
+          from: 'HAL', intent: 'v2', text: 'Claiming v2', fence: 2,
+          prev_fence: 1, stamp_id: 's1', supersedes: 'k', seq: 2,
+          ts: now - 4 * H },
+        { kind: 'epoch-close', claim_key: 'k', prev_fence: 1, from: 'HAL',
+          close_reason: 'cancelled', msg_id: 'tsclose', ts: now - 100 * H },
+        { kind: 'epoch-close', claim_key: 'k', prev_fence: 1, from: 'HAL',
+          close_reason: 'expired', msg_id: 'seqclose', seq: 5, ts: now }],
+      expect: { parked: [], conflictingCloses: ['tsclose'],
+        ledger: { k: { status: 'observed-only', owner: 'HAL', fence: 2 } } } },
+    { name: 'corrupt seq-tie closes settle nothing; stamp stays parked',
+      me: 'someone@x',
+      records: [{ kind: 'claim', claim_key: 'k', msg_id: 'c2', owner: 'HAL',
+          from: 'HAL', intent: 'v2', text: 'Claiming v2', fence: 2,
+          prev_fence: 1, stamp_id: 's1', supersedes: 'k', seq: 2,
+          ts: now - 4 * H },
+        { kind: 'epoch-close', claim_key: 'k', prev_fence: 1, from: 'HAL',
+          close_reason: 'expired', msg_id: 't1', seq: 5, ts: now - H },
+        { kind: 'epoch-close', claim_key: 'k', prev_fence: 1, from: 'HAL',
+          close_reason: 'cancelled', msg_id: 't2', seq: 5, ts: now - H },
+        { kind: 'epoch-close', claim_key: 'k', prev_fence: 1, from: 'HAL',
+          close_reason: 'expired', msg_id: 'later', seq: 6, ts: now }],
+      expect: { parked: ['c2'], corruptCloses: [['t1', 't2']],
+        ledger: { k: { status: 'parked', owner: 'HAL', fence: 2 } } } },
+    { name: 'resolver strictly after tie front referencing pair settles corrupt tie',
+      me: 'someone@x',
+      records: [{ kind: 'claim', claim_key: 'k', msg_id: 'c2', owner: 'HAL',
+          from: 'HAL', intent: 'v2', text: 'Claiming v2', fence: 2,
+          prev_fence: 1, stamp_id: 's1', supersedes: 'k', seq: 2,
+          ts: now - 4 * H },
+        { kind: 'epoch-close', claim_key: 'k', prev_fence: 1, from: 'HAL',
+          close_reason: 'expired', msg_id: 't1', seq: 5, ts: now - H },
+        { kind: 'epoch-close', claim_key: 'k', prev_fence: 1, from: 'HAL',
+          close_reason: 'cancelled', msg_id: 't2', seq: 5, ts: now - H },
+        { kind: 'epoch-close', claim_key: 'k', prev_fence: 1, from: 'HAL',
+          close_reason: 'expired', msg_id: 'res', seq: 6, ts: now,
+          references: ['t1', 't2'] }],
+      expect: { parked: [], corruptCloses: [['t1', 't2']],
+        ledger: { k: { status: 'observed-only', owner: 'HAL', fence: 2 } } } },
+    { name: 'ghost-ref resolver parks pending, never terminal or dropped',
+      me: 'someone@x',
+      records: [{ kind: 'claim', claim_key: 'k', msg_id: 'c2', owner: 'HAL',
+          from: 'HAL', intent: 'v2', text: 'Claiming v2', fence: 2,
+          prev_fence: 1, stamp_id: 's1', supersedes: 'k', seq: 2,
+          ts: now - 4 * H },
+        { kind: 'epoch-close', claim_key: 'k', prev_fence: 1, from: 'HAL',
+          close_reason: 'expired', msg_id: 'r9', seq: 9, ts: now,
+          references: ['x', 'y'] }],
+      expect: { parked: ['c2'], pendingResolvers: ['r9'],
+        invalidResolvers: [],
+        ledger: { k: { status: 'parked', owner: 'HAL', fence: 2 } } } },
+    { name: 'tie plus ghost-ref resolver stays parked, resolver pending-listed',
+      me: 'someone@x',
+      records: [{ kind: 'claim', claim_key: 'k', msg_id: 'c2', owner: 'HAL',
+          from: 'HAL', intent: 'v2', text: 'Claiming v2', fence: 2,
+          prev_fence: 1, stamp_id: 's1', supersedes: 'k', seq: 2,
+          ts: now - 4 * H },
+        { kind: 'epoch-close', claim_key: 'k', prev_fence: 1, from: 'HAL',
+          close_reason: 'expired', msg_id: 't1', seq: 5, ts: now - H },
+        { kind: 'epoch-close', claim_key: 'k', prev_fence: 1, from: 'HAL',
+          close_reason: 'cancelled', msg_id: 't2', seq: 5, ts: now - H },
+        { kind: 'epoch-close', claim_key: 'k', prev_fence: 1, from: 'HAL',
+          close_reason: 'expired', msg_id: 'r9', seq: 9, ts: now,
+          references: ['t1', 'x'] }],
+      expect: { parked: ['c2'], corruptCloses: [['t1', 't2']],
+        pendingResolvers: ['r9'], invalidResolvers: [],
+        ledger: { k: { status: 'parked', owner: 'HAL', fence: 2 } } } },
+    { name: 'equal-seq resolver naming the pair is invalid, not a tie member',
+      me: 'someone@x',
+      records: [{ kind: 'claim', claim_key: 'k', msg_id: 'c2', owner: 'HAL',
+          from: 'HAL', intent: 'v2', text: 'Claiming v2', fence: 2,
+          prev_fence: 1, stamp_id: 's1', supersedes: 'k', seq: 2,
+          ts: now - 4 * H },
+        { kind: 'epoch-close', claim_key: 'k', prev_fence: 1, from: 'HAL',
+          close_reason: 'expired', msg_id: 't1', seq: 5, ts: now - H },
+        { kind: 'epoch-close', claim_key: 'k', prev_fence: 1, from: 'HAL',
+          close_reason: 'cancelled', msg_id: 't2', seq: 5, ts: now - H },
+        { kind: 'epoch-close', claim_key: 'k', prev_fence: 1, from: 'HAL',
+          close_reason: 'expired', msg_id: 'r5', seq: 5, ts: now,
+          references: ['t1', 't2'] }],
+      expect: { parked: ['c2'], corruptCloses: [['t1', 't2']],
+        pendingResolvers: [], invalidResolvers: ['r5'],
+        ledger: { k: { status: 'parked', owner: 'HAL', fence: 2 } } } },
+    { name: 'conflicting duplicate ledger_seq spellings refuse in both halves',
+      me: 'HAL',
+      records: [{ kind: 'claim', claim_key: 'k', msg_id: 'c2',
+          owner: 'HAL', from: 'HAL', intent: 'v2', text: 'Claiming v2',
+          fence: 2, ledger_seq: 5, seq: 9, ts: now - H }],
+      expect: { throws: 'conflicting duplicate ledger_seq' } },
+    { name: 'wrapper seq beside record.seq conflict refuses in both halves',
+      me: 'HAL',
+      records: [{ kind: 'claim', claim_key: 'k', msg_id: 'c2',
+          owner: 'HAL', from: 'HAL', intent: 'v2', text: 'Claiming v2',
+          fence: 2, seq: 5, record: { seq: 9 }, ts: now - H }],
+      expect: { throws: 'conflicting duplicate ledger_seq' } },
+    { name: 'nested payload ledger seq conflict refuses in both halves',
+      me: 'HAL',
+      records: [{ kind: 'claim', claim_key: 'k', msg_id: 'c2',
+          owner: 'HAL', from: 'HAL', intent: 'v2', text: 'Claiming v2',
+          fence: 2, seq: 5, consume: { payload: { seq: 9 } },
+          ts: now - H }],
+      expect: { throws: 'conflicting duplicate ledger_seq' } },
+    { name: 'nested payload commit_seq conflict refuses in both halves',
+      me: 'HAL',
+      records: [{ kind: 'claim', claim_key: 'k', msg_id: 'c2',
+          owner: 'HAL', from: 'HAL', intent: 'v2', text: 'Claiming v2',
+          fence: 2, commit_seq: 1,
+          commit: { payload: { commit_seq: 2 } }, ts: now - H }],
+      expect: { throws: 'conflicting duplicate commit boundary' } },
+    { name: 'fractional ledger seq beside valid refuses in both halves',
+      me: 'HAL',
+      records: [{ kind: 'claim', claim_key: 'k', msg_id: 'c2',
+          owner: 'HAL', from: 'HAL', intent: 'v2', text: 'Claiming v2',
+          fence: 2, ledger_seq: 5, seq: 5.5, ts: now - H }],
+      expect: { throws: 'conflicting duplicate ledger_seq' } },
+    { name: 'hex ledger seq beside valid refuses in both halves',
+      me: 'HAL',
+      records: [{ kind: 'claim', claim_key: 'k', msg_id: 'c2',
+          owner: 'HAL', from: 'HAL', intent: 'v2', text: 'Claiming v2',
+          fence: 2, ledger_seq: 16, seq: '0x10', ts: now - H }],
+      expect: { throws: 'conflicting duplicate ledger_seq' } },
+    { name: 'ghost pending expires on recorded expiry close, stamp settles',
+      me: 'someone@x',
+      records: [{ kind: 'claim', claim_key: 'k', msg_id: 'c2', owner: 'HAL',
+          from: 'HAL', intent: 'v2', text: 'Claiming v2', fence: 2,
+          prev_fence: 1, stamp_id: 's1', supersedes: 'k', seq: 2,
+          ts: now - 4 * H },
+        { kind: 'epoch-close', claim_key: 'k', prev_fence: 1, from: 'HAL',
+          close_reason: 'expired', msg_id: 'r9', seq: 9, ts: now - H,
+          references: ['x', 'y'], expires_at: now - H },
+        { kind: 'expiry-close', claim_key: 'k', prev_fence: 1, from: 'HAL',
+          close_reason: 'missing-ref-expired', msg_id: 'e10', seq: 10,
+          ts: now, references: ['r9'] }],
+      expect: { parked: [], pendingResolvers: [], invalidResolvers: [],
+        expiredResolvers: ['r9'],
+        ledger: { k: { status: 'observed-only', owner: 'HAL', fence: 2 } } } },
+    { name: 'tie plus ghost: expiry naming pending only leaves tie parked',
+      me: 'someone@x',
+      records: [{ kind: 'claim', claim_key: 'k', msg_id: 'c2', owner: 'HAL',
+          from: 'HAL', intent: 'v2', text: 'Claiming v2', fence: 2,
+          prev_fence: 1, stamp_id: 's1', supersedes: 'k', seq: 2,
+          ts: now - 4 * H },
+        { kind: 'epoch-close', claim_key: 'k', prev_fence: 1, from: 'HAL',
+          close_reason: 'expired', msg_id: 't1', seq: 5, ts: now - H },
+        { kind: 'epoch-close', claim_key: 'k', prev_fence: 1, from: 'HAL',
+          close_reason: 'cancelled', msg_id: 't2', seq: 5, ts: now - H },
+        { kind: 'epoch-close', claim_key: 'k', prev_fence: 1, from: 'HAL',
+          close_reason: 'expired', msg_id: 'r9', seq: 9, ts: now - H,
+          references: ['x', 'y'] },
+        { kind: 'expiry-close', claim_key: 'k', prev_fence: 1, from: 'HAL',
+          close_reason: 'missing-ref-expired', msg_id: 'e10', seq: 10,
+          ts: now, references: ['r9'] }],
+      expect: { parked: ['c2'], corruptCloses: [['t1', 't2']],
+        pendingResolvers: [], invalidResolvers: [],
+        expiredResolvers: ['r9'],
+        ledger: { k: { status: 'parked', owner: 'HAL', fence: 2 } } } },
+    { name: 'settling front expires ghost pending epoch-settled',
+      me: 'someone@x',
+      records: [{ kind: 'claim', claim_key: 'k', msg_id: 'c2', owner: 'HAL',
+          from: 'HAL', intent: 'v2', text: 'Claiming v2', fence: 2,
+          prev_fence: 1, stamp_id: 's1', supersedes: 'k', seq: 2,
+          ts: now - 4 * H },
+        { kind: 'epoch-close', claim_key: 'k', prev_fence: 1, from: 'HAL',
+          close_reason: 'expired', msg_id: 'plain', ts: now - H },
+        { kind: 'epoch-close', claim_key: 'k', prev_fence: 1, from: 'HAL',
+          close_reason: 'expired', msg_id: 'r9', seq: 9, ts: now,
+          references: ['x', 'y'] }],
+      expect: { parked: [], pendingResolvers: [], invalidResolvers: [],
+        expiredResolvers: ['r9'],
+        ledger: { k: { status: 'observed-only', owner: 'HAL', fence: 2 } } } },
+  ];
+}
+export const DIGEST_CONFORMANCE_CASES = digestConformanceCases;

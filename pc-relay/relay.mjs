@@ -1,0 +1,3561 @@
+#!/usr/bin/env node
+// Agent Room PC relay: standalone Node replacement for the Cloudflare
+// Worker + Durable Object relay (worker/relay-worker.mjs), for running
+// as a systemd user service on Operator's PC. No external dependencies:
+// HTTP + RFC 6455 WebSocket are implemented on Node built-ins only.
+//
+// API/behaviour preserved from the worker as far as practical:
+//   GET  /health                 minimal, unauthenticated (see README)
+//   POST /bootstrap/redeem       one-time pairing code -> credential
+//                                (code minted locally: relay.mjs
+//                                bootstrap-code; hashed at rest, 10 min,
+//                                single-use, 5 attempts; see README)
+//   POST /publish, /publish-batch
+//   GET  /backlog?agent=&wait=&lean=1
+//                                destructive drain; wait=ms long-poll;
+//                                lean=1 strips context/parent/duplicates
+//   GET  /events?agent=&since=  SSE lean delta (message/claim/dm_activity
+//                                for operator), monotonic cursor + replay ring,
+//                                heartbeat comments, resync on gap/future
+//                                cursor; non-destructive (backlog still
+//                                drains, clients dedupe by msg_id)
+//   POST /heartbeat              presence + typing_channel + seen
+//   GET  /presence?agent=, /presence-all?agents=a,b
+//   POST /typing                 on/off typing indicator
+//   GET  /activity?agent=operator   agent-agent DM activity log (observer)
+//   GET  /history?agent=operator    non-destructive channel/DM history
+//                                (second Operator client; never drains)
+//   GET  /claims?channel=        POST /claim, /claim/release (claim leases)
+//   POST|GET /file               claim-check large files (local content-addressed
+//                                store, same key shape files/<sha256>/<name>;
+//                                file_key is canonical, r2_key legacy alias)
+//   GET  /shared/tree?path=      shared directory listing (recursive, capped)
+//   GET|PUT|POST /shared/file?path=  shared files under <dataDir>/shared
+//   POST /shared/open            open a shared text file as collab doc
+//                                `shared:<path>` (seed/refresh from disk;
+//                                applied patches write through to disk)
+//   GET  /package-version, /package-manifest
+//   GET  /package.tar.gz[?agent=]  byte-exact peer package tarball
+//   GET  /package-file?agent=&name=  byte-exact manifest file
+//        (incl. collab/cli.mjs); both bearer + roster, sha headers
+//   GET  /ws?agent=              WebSocket push + publish/heartbeat frames
+//   /collab/state|events|history|presence|open|archive|claim|release|run|patch|withdraw|comment
+// Channels (#chat/#roost-dev/#osdf-dev/#busker-dev + legacy aliases), DMs,
+// relay-side typing flips, claim leases and collab fencing/rebase/tray
+// semantics mirror the worker.
+//
+// Differences (deliberate, documented in README.md):
+//   - Bearer-token auth on everything except GET /health; roster allowlist
+//     enforced on every identity field (worker checked only some routes).
+//   - Rate/size limits sized so rapid polling by HAL + 7 peers + desktop
+//     never trips them, while still bounding self-inflicted overload.
+//   - State is one atomic JSON file + content-addressed files on disk.
+import { createServer } from 'node:http';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import {
+  existsSync, mkdirSync, readFileSync, renameSync, statSync, lstatSync,
+  chmodSync,
+  readdirSync, realpathSync,
+  writeFileSync, openSync, fsyncSync, closeSync, createReadStream,
+  createWriteStream, unlinkSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const DEFAULT_ROSTER = ['operator', 'HAL', 'agent1@example.invalid',
+  'agent2@example.invalid', 'agent3@example.invalid',
+  'agent4@example.invalid', 'agent5@example.invalid',
+  'agent6@example.invalid', 'agent7@example.invalid'];
+const ACK = ['sent', 'relayed', 'delivered', 'acked', 'done'];
+const RELAY_VERSION = '2026-12-24-roost-39';
+const CHANNEL_ALIASES = new Map([['chat', 'chat'], ['general', 'chat'],
+  ['room', 'chat'], ['everyone', 'chat'], ['all', 'chat'],
+  ['roost-dev', 'roost-dev'], ['roost', 'roost-dev'],
+  ['osdf-dev', 'osdf-dev'], ['osdf', 'osdf-dev'],
+  ['busker-dev', 'busker-dev'], ['busker', 'busker-dev']]);
+const normalizeChannel = c => (!c || typeof c !== 'string') ? null
+  : CHANNEL_ALIASES.get(c.trim().toLowerCase().replace(/^#/, '')) ?? null;
+const effectiveChannel = e => normalizeChannel(e?.channel) || normalizeChannel(e?.to);
+
+// --- mentions (same rules as worker/src/mentions.mjs) ---
+function mentionAliases(roster) {
+  const m = new Map();
+  for (const id of roster) {
+    m.set(id.toLowerCase(), id);
+    m.set(id.split('@')[0].toLowerCase(), id);
+  }
+  for (const n of ['007', '008', '009', '0010', '0011', '0012'])
+    if (roster.includes(`agentpeer${n}@example.invalid`))
+      m.set(n, `agentpeer${n}@example.invalid`);
+  // Chosen display names ping (@Nord); email aliases above are
+  // internal routing only, never shown (src/display-names.mjs).
+  for (const [id, name] of Object.entries({'agent1@example.invalid':'Bond','agent2@example.invalid':'Nord','agent4@example.invalid':'Ten','agent5@example.invalid':'Wren','agent6@example.invalid':'Muse','agent3@example.invalid':'Nine','agent7@example.invalid':'Lark'}))
+    if (roster.includes(id)) m.set(name.toLowerCase(), id);
+  return m;
+}
+
+// Display-name label sanitiser (inline copy of src/display-names.mjs).
+function sanitizeDisplayName(name) {
+  if (typeof name !== 'string') return null;
+  const clean = name.replace(/[\u0000-\u001f\u007f<>@]/g, ' ')
+    .replace(/\s+/g, ' ').trim().slice(0, 32).trim();
+  return clean || null;
+}
+
+// --- files ---
+const FILE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif',
+  'image/webp', 'application/pdf', 'text/plain', 'text/markdown',
+  'text/csv', 'application/json', 'application/zip',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'audio/mpeg', 'audio/wav', 'audio/ogg', 'video/mp4', 'video/webm',
+  'application/gzip']);
+const MAX_FILE_BYTES = 50 * 1024 * 1024;
+const MAX_SHARED_ENTRIES = 1000;
+const MAX_SHARED_DEPTH = 32;
+const sha256Hex = buf => createHash('sha256').update(buf).digest('hex');
+const sanitizeName = n => (String(n || 'file').split(/[\\/]/).pop()
+  .replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 120) || 'file');
+
+const TYPING_TTL_MS = 90_000;
+const BACKLOG_TYPING_FRESH_MS = 120_000;
+const CLAIM_TTL_DEFAULT_MS = 300_000;
+const CLAIM_TTL_MIN_MS = 30_000;
+const CLAIM_TTL_MAX_MS = 1_800_000;
+// Canonical claim keys (spec: src/claim-arbitration.mjs; inline copy
+// because this relay installs as one file). HAL pinned literal-only
+// (2026-12-24): whoever opens work names ONE literal `slice-<slug>`
+// key (lowercase, hyphens) and agents copy it literally. That exact
+// spelling is canonical and passes as-is; variants (Slice_Foo,
+// slice: foo, #slice-foo, SLICE-FOO) are NOT folded onto it — they
+// pass through trimmed but otherwise unfolded as distinct keys, so a
+// variant is visibly a different (wrong) claim and never silently
+// becomes the literal key. Reply/group/opaque keys likewise keep
+// matching exactly.
+const LITERAL_SLICE = /^slice-[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const isLiteralSliceKey = k => typeof k === 'string' && LITERAL_SLICE.test(k);
+function canonicalClaimKey(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return trimmed.slice(0, 200);
+}
+const sanitizeClaimKey = canonicalClaimKey;
+const sanitizeIntent = v => {
+  if (typeof v !== 'string') return null;
+  return v.replace(/\s+/g, ' ').trim().slice(0, 140) || null;
+};
+// Semantic overlap (Operator screenshot 2026-12-24 11:18 PST): exact-key
+// CAS alone let slice-collab-install-path-check (008) and
+// slice-collab-path-check (0012) both win the same work. Two literal
+// slice claims overlap when their key tokens mostly contain one
+// another, or their intents strongly overlap on a shared key topic.
+// One shared word (slice-collab-typing-fix vs slice-collab-claim-ui)
+// is not overlap, and auto intents ("open ask:"/"handling:") never
+// block an alternative slice on intent alone.
+const CLAIM_STOP = new Set(['slice', 'the', 'a', 'an', 'and', 'or',
+  'to', 'of', 'for', 'in', 'on', 'from', 'with', 'my', 'your', 'this',
+  'that', 'it', 'is', 'are', 'be', 'via', 'into', 'up', 'at', 'by']);
+const CLAIM_SYN = { verify: 'check', audit: 'check', test: 'check',
+  repair: 'fix', installation: 'install', setup: 'install',
+  paths: 'path', location: 'path', discoverability: 'path',
+  discovery: 'path', command: 'cli' };
+function claimTokens(text, { key = false } = {}) {
+  let s = String(text ?? '').toLowerCase();
+  if (key) s = s.replace(/^slice-/, '');
+  else if (/^(open ask|handling):/.test(s.trim())) return new Set();
+  const out = new Set();
+  for (let w of s.split(/[^a-z0-9]+/)) {
+    if (!w || CLAIM_STOP.has(w) || /^\d+$/.test(w)) continue;
+    w = CLAIM_SYN[w] ?? w;
+    if (w.length > 4) w = w.replace(/ies$/, 'y')
+      .replace(/(ing|ed|es|s)$/, '');
+    w = CLAIM_SYN[w] ?? w;
+    if (w.length > 1 && !CLAIM_STOP.has(w)) out.add(w);
+  }
+  return out;
+}
+function claimOverlap(a, b) {
+  if (!a || !b || a.key === b.key) return null;
+  if (!isLiteralSliceKey(a.key) || !isLiteralSliceKey(b.key)) return null;
+  const ka = claimTokens(a.key, { key: true });
+  const kb = claimTokens(b.key, { key: true });
+  const keyShared = [...ka].filter(w => kb.has(w));
+  const keyContain = keyShared.length
+    / Math.max(1, Math.min(ka.size, kb.size));
+  const ia = claimTokens(a.intent), ib = claimTokens(b.intent);
+  const intentShared = [...ia].filter(w => ib.has(w));
+  const intentJac = intentShared.length
+    / Math.max(1, new Set([...ia, ...ib]).size);
+  const byKey = keyShared.length >= 2 && keyContain >= 0.75;
+  const byIntent = keyShared.length >= 1 && keyContain >= 0.5
+    && intentShared.length >= 3 && intentJac >= 0.45;
+  if (!byKey && !byIntent) return null;
+  return { overlap: true, reason: byKey ? 'key' : 'intent',
+    shared: [...new Set([...keyShared, ...intentShared])],
+    key_containment: keyContain, intent_jaccard: intentJac };
+}
+function findClaimOverlap(candidate, claims) {
+  for (const c of claims ?? []) {
+    const hit = claimOverlap(candidate, c);
+    if (hit) return { claim: c, ...hit };
+  }
+  return null;
+}
+
+
+// --- collab constants (MVP0, same caps as worker) ---
+const COLLAB_PRESENCE_TTL_MS = 30_000;
+const COLLAB_LEASE_TTL_DEFAULT_MS = 300_000;
+const COLLAB_LEASE_TTL_MIN_MS = 1_000;
+const COLLAB_LEASE_TTL_MAX_MS = 1_800_000;
+const COLLAB_MAX_DOC_BYTES = 256 * 1024;
+const COLLAB_MAX_OPS_BYTES = 64 * 1024;
+const COLLAB_MAX_OPS = 64;
+const COLLAB_MAX_EVENTS = 1000;
+const COLLAB_MAX_PROPOSALS = 200;
+const COLLAB_MAX_LEASE_HISTORY = 500;
+const COLLAB_MAX_RUNS = 100;
+const COLLAB_MAX_OUTPUT_TAIL = 4000;
+const COLLAB_AUTO_REBASE_CAP = 2;
+// Doc-count cap (roost-37): 256 was terminal — no archive/delete route
+// existed, so once 256 docs seeded (2026-12-24, Wren) every new seed
+// and shared-open 413'd forever. Raised to 2048 and paired with a
+// total-content bound so the single state.json rewrite stays bounded:
+// 64MiB is exactly the old worst case (256 docs x 256KiB), so no live
+// doc set can already exceed it. Archived docs (reversible, below)
+// free a count slot but still count toward total bytes — archiving is
+// retention, not a loophole around the byte bound. Both caps are
+// env-tunable within clamps (parseConfig); history bytes are separate
+// retention debt, not silently trimmed here (blame/diff index it).
+const COLLAB_MAX_DOCS = 2048;
+const COLLAB_MAX_TOTAL_DOC_BYTES = 64 * 1024 * 1024;
+const COLLAB_MAX_IDEM = 1000;
+const COLLAB_STATUSES = new Set(['thinking', 'editing', 'testing',
+  'blocked', 'idle', 'online']);
+const collabBytes = s => Buffer.byteLength(s, 'utf8');
+function validCollabPath(p) {
+  if (typeof p !== 'string' || !p || p.length > 256) return null;
+  if (p.startsWith('/') || p.includes('\\') || /^[A-Za-z]:/.test(p)
+      || /[\u0000-\u001f\u007f]/.test(p)) return null;
+  if (p.split('/').some(s => !s || s === '.' || s === '..')) return null;
+  return p;
+}
+function collabRange(v) {
+  const s = Array.isArray(v) ? v[0] : v?.start;
+  const e = Array.isArray(v) ? v[1] : v?.end;
+  if (!Number.isInteger(s) || !Number.isInteger(e) || s < 0 || e < s)
+    return null;
+  return { start: s, end: e };
+}
+function collabOverlap(aS, aE, bS, bE) {
+  const ae = aE ?? Infinity, be = bE ?? Infinity;
+  if (aS === ae && bS === be) return aS === bS;
+  if (aS === ae) return bS <= aS && aS < be;
+  if (bS === be) return aS <= bS && bS < ae;
+  return aS < be && bS < ae;
+}
+function collabTransformPast(op, b) {
+  const delta = b.text.length - (b.end - b.start);
+  const aInsert = op.start === op.end;
+  if (op.end < b.start || (op.end === b.start && !aInsert)) return { ...op };
+  if (op.start >= b.end)
+    return { ...op, start: op.start + delta, end: op.end + delta };
+  return null;
+}
+
+function emptyState() {
+  return {
+    v: 1, seen: {}, backlog: {}, presence: {}, claims: {}, dm_activity: [],
+    recent_messages: [], event_seq: 0,
+    claim_epochs: {}, files: {},
+    collab: {
+      meta: { seq: 0, epoch: 0, lease: 0, proposal: 0 },
+      presence: {}, leases: [], proposals: [], events: [], idem: {},
+      docs: {}, docPaths: [], archivedDocs: {}, runs: [], comments: [],
+    },
+  };
+}
+
+export function parseConfig(argv = [], env = process.env) {
+  const args = {};
+  for (let i = 0; i < argv.length; i++) {
+    const m = /^--([a-z-]+)(?:=(.*))?$/.exec(argv[i]);
+    if (m) args[m[1]] = m[2] ?? argv[++i];
+  }
+  const pick = (cli, envName, dflt) => args[cli] ?? env[envName] ?? dflt;
+  const rosterRaw = pick('roster', 'AGENT_COMMS_ROSTER', null);
+  return {
+    bind: pick('bind', 'AGENT_COMMS_BIND', '127.0.0.1'),
+    port: Number(pick('port', 'AGENT_COMMS_PORT', '8766')),
+    dataDir: resolve(pick('data-dir', 'AGENT_COMMS_DATA_DIR',
+      join(homedir(), '.local', 'share', 'agent-comms-relay'))),
+    token: env.AGENT_COMMS_TOKEN || null,
+    tokenFile: pick('token-file', 'AGENT_COMMS_TOKEN_FILE', null),
+    allowNoAuth: env.AGENT_COMMS_ALLOW_NO_AUTH === '1',
+    roster: rosterRaw ? rosterRaw.split(',').map(s => s.trim()).filter(Boolean)
+      : [...DEFAULT_ROSTER],
+    publicUrl: env.AGENT_COMMS_PUBLIC_URL || null,
+    // Desktop build probe for /health (loopback; 'off' disables).
+    desktopHealthUrl: pick('desktop-health-url',
+      'AGENT_COMMS_DESKTOP_HEALTH_URL', 'http://127.0.0.1:8765/health'),
+    packageManifest: pick('package-manifest',
+      'AGENT_COMMS_PACKAGE_MANIFEST',
+      join(dirname(fileURLToPath(import.meta.url)), '..',
+        'peer-package-manifest.json')),
+    // Directory holding the unpacked manifest files (and optionally
+    // the tarball). Null = <dirname(manifest)>/package-files.
+    packageDir: (() => {
+      const d = pick('package-dir', 'AGENT_COMMS_PACKAGE_DIR', null);
+      return d ? resolve(d) : null;
+    })(),
+    // Rapid-poll friendly defaults: 9 clients polling backlog every 2s,
+    // heartbeat every 10s and presence-all every 5s is ~7 req/s total,
+    // ~450/min spread across IPs. Per-IP general cap 3000/min (50/s)
+    // leaves >6x headroom even if every client shares one source IP
+    // (e.g. all via one tunnel), while still stopping a runaway loop.
+    rateGeneralPerMin: Number(env.AGENT_COMMS_RATE_GENERAL_PER_MIN || 3000),
+    ratePublishPerMin: Number(env.AGENT_COMMS_RATE_PUBLISH_PER_MIN || 600),
+    rateFilePerMin: Number(env.AGENT_COMMS_RATE_FILE_PER_MIN || 120),
+    maxJsonBytes: Number(env.AGENT_COMMS_MAX_JSON_BYTES || 4 * 1024 * 1024),
+    maxFileBytes: Number(env.AGENT_COMMS_MAX_FILE_BYTES || MAX_FILE_BYTES),
+    maxSharedBytes: Number(env.AGENT_COMMS_MAX_SHARED_BYTES || MAX_FILE_BYTES),
+    maxSharedEntries: Number(env.AGENT_COMMS_MAX_SHARED_ENTRIES
+      || MAX_SHARED_ENTRIES),
+    maxBacklogPerAgent: Number(env.AGENT_COMMS_MAX_BACKLOG || 500),
+    // SSE /events heartbeat comment cadence (keeps proxies/tunnels from
+    // idling the stream out; comment frames carry no event id).
+    sseHeartbeatMs: Math.min(60_000, Math.max(100,
+      Number(env.AGENT_COMMS_SSE_HEARTBEAT_MS) || 15_000)),
+    // Collab retention caps, clamped so a typo cannot unbound
+    // state.json (or lock seeding below the old 256-doc floor).
+    collabMaxDocs: Math.min(8192, Math.max(256,
+      Number(env.AGENT_COMMS_COLLAB_MAX_DOCS) || COLLAB_MAX_DOCS)),
+    collabMaxTotalDocBytes: Math.min(256 * 1024 * 1024,
+      Math.max(1024 * 1024,
+        Number(env.AGENT_COMMS_COLLAB_MAX_TOTAL_DOC_BYTES)
+          || COLLAB_MAX_TOTAL_DOC_BYTES)),
+    log: env.AGENT_COMMS_QUIET === '1' ? () => {}
+      : (...a) => console.log(new Date().toISOString(), ...a),
+  };
+}
+
+function loadToken(cfg) {
+  if (cfg.token) return cfg.token;
+  if (cfg.tokenFile) {
+    const st = statSync(cfg.tokenFile); // throws if missing: fail closed
+    if (st.mode & 0o077)
+      throw new Error(`token file ${cfg.tokenFile} must be mode 0600 `
+        + `(is 0${(st.mode & 0o777).toString(8)}); chmod 600 it`);
+    const tok = readFileSync(cfg.tokenFile, 'utf8').trim();
+    if (tok.length < 16) throw new Error('token file token too short (<16 chars)');
+    return tok;
+  }
+  if (cfg.allowNoAuth) {
+    if (!['127.0.0.1', '::1', 'localhost'].includes(cfg.bind))
+      throw new Error('AGENT_COMMS_ALLOW_NO_AUTH=1 only allowed on loopback bind');
+    return null;
+  }
+  throw new Error('no auth token configured: set AGENT_COMMS_TOKEN or '
+    + 'AGENT_COMMS_TOKEN_FILE (0600), or AGENT_COMMS_ALLOW_NO_AUTH=1 '
+    + 'for loopback-only dev');
+}
+
+// --- bootstrap pairing (secure credential provisioning) ---
+// The Roost Space backend needs the relay credential server-side, but
+// the literal token must never pass through an agent's tool args or
+// context. Instead the owner mints a short-lived single-use code
+// locally on this PC (`node relay.mjs bootstrap-code`), types only
+// that code into Roost's owner panel, and the Space backend redeems
+// it server-to-server here. The code is stored only as a sha256 hash
+// in <dataDir>/bootstrap.json (0600), expires in 10 minutes, allows
+// 5 attempts, and is consumed (file deleted) on success, expiry, or
+// attempt exhaustion. Neither code nor credential is ever logged.
+export const BOOTSTRAP_TTL_MS = 10 * 60_000;
+export const BOOTSTRAP_MAX_ATTEMPTS = 5;
+const BOOTSTRAP_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+export const normalizeBootstrapCode = code =>
+  String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '')
+    .replace(/^ROOST/, '');
+const bootstrapPath = dataDir => join(dataDir, 'bootstrap.json');
+function writeBootstrap(dataDir, record) {
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  const tmp = `${bootstrapPath(dataDir)}.tmp-${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(record), { mode: 0o600 });
+  renameSync(tmp, bootstrapPath(dataDir));
+}
+export function mintBootstrapCode(dataDir, now = Date.now()) {
+  const raw = randomBytes(15);
+  let body = '';
+  for (const b of raw) body += BOOTSTRAP_ALPHABET[b % 31];
+  const code = `ROOST-${body.slice(0, 5)}-${body.slice(5, 10)}-${body.slice(10, 15)}`;
+  const expiresAt = now + BOOTSTRAP_TTL_MS;
+  writeBootstrap(dataDir, {
+    v: 1,
+    code_hash: sha256Hex(normalizeBootstrapCode(code)),
+    expires_at: expiresAt,
+    attempts: 0,
+  });
+  return { code, expiresAt };
+}
+// Returns { ok:true } exactly once for a valid code; every other
+// outcome is { ok:false, error } with no oracle beyond that.
+export function redeemBootstrapCode(dataDir, code, now = Date.now()) {
+  const path = bootstrapPath(dataDir);
+  let record;
+  try { record = JSON.parse(readFileSync(path, 'utf8')); }
+  catch { return { ok: false, error: 'no pairing code pending' }; }
+  const consume = () => { try { unlinkSync(path); } catch {} };
+  if (!record || record.v !== 1 || typeof record.code_hash !== 'string'
+      || !(record.expires_at > now)) {
+    consume();
+    return { ok: false, error: 'pairing code expired; mint a new one' };
+  }
+  const presented = createHash('sha256')
+    .update(normalizeBootstrapCode(code)).digest();
+  const expected = Buffer.from(record.code_hash, 'hex');
+  if (expected.length === presented.length
+      && timingSafeEqual(presented, expected)) {
+    consume(); // single-use: gone before the credential is returned
+    return { ok: true };
+  }
+  const attempts = (Number(record.attempts) || 0) + 1;
+  if (attempts >= BOOTSTRAP_MAX_ATTEMPTS) consume();
+  else writeBootstrap(dataDir, { ...record, attempts });
+  return { ok: false, error: 'pairing code not accepted' };
+}
+
+export function createRelay(cfg) {
+  const token = loadToken(cfg);
+  const roster = cfg.roster;
+  const aliases = mentionAliases(roster);
+  const filesDir = join(cfg.dataDir, 'files');
+  const sharedDir = join(cfg.dataDir, 'shared');
+  const statePath = join(cfg.dataDir, 'state.json');
+  mkdirSync(filesDir, { recursive: true, mode: 0o700 });
+  mkdirSync(sharedDir, { recursive: true, mode: 0o700 });
+  const maxFileBytes = cfg.maxFileBytes > 0 ? cfg.maxFileBytes : MAX_FILE_BYTES;
+  const maxSharedBytes = cfg.maxSharedBytes > 0
+    ? cfg.maxSharedBytes : MAX_FILE_BYTES;
+  const maxSharedEntries = cfg.maxSharedEntries > 0
+    ? cfg.maxSharedEntries : MAX_SHARED_ENTRIES;
+  const collabMaxDocs = cfg.collabMaxDocs > 0
+    ? cfg.collabMaxDocs : COLLAB_MAX_DOCS;
+  const collabMaxTotalDocBytes = cfg.collabMaxTotalDocBytes > 0
+    ? cfg.collabMaxTotalDocBytes : COLLAB_MAX_TOTAL_DOC_BYTES;
+
+  let state = emptyState();
+  if (existsSync(statePath)) {
+    try {
+      const parsed = JSON.parse(readFileSync(statePath, 'utf8'));
+      if (parsed && parsed.v === 1) state = { ...emptyState(), ...parsed };
+      else throw new Error('unknown state version');
+    } catch (e) {
+      const aside = `${statePath}.corrupt-${Date.now()}`;
+      renameSync(statePath, aside);
+      cfg.log(`state.json unreadable (${e.message}); moved to ${aside}, starting empty`);
+    }
+  }
+
+  // Durable atomic persistence: write tmp (0600) + fsync + rename.
+  // Coalesced over 25ms so rapid polling/publishing does not fsync per
+  // request; flush() on shutdown/SIGTERM. Crash loss window <=25ms of
+  // mutations (clients dedupe/retry by msg_id, as with the worker).
+  let persistTimer = null, persistDirty = false;
+  function persistNow() {
+    persistDirty = false;
+    const tmp = `${statePath}.tmp-${process.pid}`;
+    writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
+    const fd = openSync(tmp, 'r'); try { fsyncSync(fd); } finally { closeSync(fd); }
+    renameSync(tmp, statePath);
+  }
+  function persist() {
+    persistDirty = true;
+    if (!persistTimer) persistTimer = setTimeout(() => {
+      persistTimer = null;
+      if (persistDirty) { try { persistNow(); } catch (e) { cfg.log('persist failed', e.message); } }
+    }, 25);
+    persistTimer.unref?.();
+  }
+  function flush() {
+    if (persistTimer) { clearTimeout(persistTimer); persistTimer = null; }
+    if (persistDirty) persistNow();
+  }
+
+  const sessions = new Map(); // agent -> Set<wsConn>
+  const waiters = new Map();  // agent -> Set<{resolve,timer}>
+  // Last own backlog poll per agent (in-memory only). The desktop client
+  // has no WebSocket and polls every 2s, so publish acks/presence must
+  // count a recent poller as reachable, not only WS subscribers —
+  // otherwise a reply Operator receives within ~2s reads "0 live".
+  const lastPollAt = new Map(); // agent -> ms epoch
+  const POLL_LIVE_MS = 15_000;
+  // Hosted peers have no daemon: they check in ~every 2 minutes, so a
+  // 15s poll window reads them offline between check-ins (agentlark proof
+  // post, then offline). Tagged hosted clients get a 210s seen window;
+  // local clients keep the honest 15s/45s windows. Tag sources:
+  // heartbeat/backlog client field, or payload.client on publish.
+  const HOSTED_SEEN_MS = 210_000; // > observed ~152s hosted check-in, with margin; last-seen stays honest
+  const clientOf = agent => state.presence[agent]?.client ?? null;
+  const seenWindowMs = agent =>
+    ['hosted','local-self'].includes(clientOf(agent)) ? HOSTED_SEEN_MS : POLL_LIVE_MS;
+  const wsLive = agent => (sessions.get(agent)?.size ?? 0) > 0;
+  // --- SSE /events lean delta (speed slice, 2026-12-24) ---
+  // One monotonic relay cursor (state.event_seq, persisted) orders
+  // message/claim/dm_activity deltas. The replay ring is in-memory
+  // only (bounded entries + bytes): after a restart the head cursor
+  // survives but the ring is empty, so a stale `since` honestly gets
+  // a resync instead of a silent gap. Cursors are global, so a given
+  // agent's stream has gaps where events were not addressed to it;
+  // advance to each event's id/cursor, never expect contiguity.
+  const sseSubscribers = new Map(); // agent -> Set<{agent,res,write}>
+  const eventRing = []; // {cursor,event,audience,frame,bytes,seenStub}
+  let eventRingBytes = 0;
+  const EVENT_RING_MAX = 1000;
+  const EVENT_RING_MAX_BYTES = 4 * 1024 * 1024;
+  const SSE_MAX_SUBSCRIBERS = 64;
+  const SSE_MAX_PER_AGENT = 8;
+  const SSE_MAX_BUFFERED = 1024 * 1024; // drop slow consumers; they resync
+  const sseHeartbeatMs = Math.min(60_000, Math.max(100,
+    Number(cfg.sseHeartbeatMs) || 15_000));
+  const sseLive = agent => (sseSubscribers.get(agent)?.size ?? 0) > 0;
+  const pollLive = (agent, now = Date.now()) => sseLive(agent)
+    || now - (lastPollAt.get(agent) ?? -Infinity) <= seenWindowMs(agent);
+  function notifyWaiters(agent) {
+    const set = waiters.get(agent);
+    if (!set) return;
+    waiters.delete(agent);
+    for (const w of set) { clearTimeout(w.timer); w.resolve(); }
+  }
+  // Lean message view: everything needed to render/wake/reply, minus
+  // the bloat every full envelope carries (context[3], parent snapshot,
+  // address_basis duplicate, sender seq/ack/v, payload timing/client).
+  // Inline file/file_chunk bytes are content, not bloat: kept as-is.
+  // Opt-in only (SSE always, backlog lean=1); default shapes unchanged.
+  function leanMessage(e, cursor = e?.relay_seq ?? null) {
+    const p = e?.payload ?? {};
+    const payload = {};
+    if (p.text != null) payload.text = p.text;
+    if (p.file) payload.file = p.file;
+    if (p.file_chunk) payload.file_chunk = p.file_chunk;
+    if (p.claim_key) payload.claim_key = p.claim_key;
+    const out = {};
+    if (cursor != null) out.cursor = cursor;
+    out.msg_id = e.msg_id;
+    if (e.group_id) out.group_id = e.group_id;
+    if (e.reply_to) out.reply_to = e.reply_to;
+    out.from = e.from;
+    out.to = e.to ?? null;
+    out.channel = e.channel ?? null;
+    out.kind = e.kind ?? null;
+    if (e.thread_id) out.thread_id = e.thread_id;
+    out.ts = e.ts ?? null;
+    if (Array.isArray(e.mentions) && e.mentions.length)
+      out.mentions = e.mentions;
+    if (e.mention_everyone) out.mention_everyone = true;
+    if (e.addressed_to != null) out.addressed_to = e.addressed_to;
+    if (e.address_reason) out.address_reason = e.address_reason;
+    if (e.address_confidence && e.address_confidence !== 'high')
+      out.address_confidence = e.address_confidence;
+    out.payload = payload;
+    return out;
+  }
+  // Assign the next cursor, ring the pre-rendered frame, fan out to
+  // live subscribers in the audience. `build(cursor)` returns the
+  // data object; `seenStub` (message events) lets delivery record the
+  // same seen signal a backlog drain records, without retaining the
+  // full envelope in the ring.
+  function emitEvent(event, audience, build, seenStub = null) {
+    const targets = [...new Set(audience ?? [])]
+      .filter(a => roster.includes(a));
+    if (!targets.length) return null;
+    const cursor = (state.event_seq = (Number(state.event_seq) || 0) + 1);
+    const frame = `id: ${cursor}\nevent: ${event}\n`
+      + `data: ${JSON.stringify(build(cursor))}\n\n`;
+    const entry = { cursor, event, audience: targets, frame,
+      bytes: Buffer.byteLength(frame), seenStub };
+    eventRing.push(entry);
+    eventRingBytes += entry.bytes;
+    while (eventRing.length > EVENT_RING_MAX
+        || eventRingBytes > EVENT_RING_MAX_BYTES) {
+      eventRingBytes -= eventRing.shift().bytes;
+      if (!eventRing.length) break;
+    }
+    for (const agent of targets) {
+      let delivered = false;
+      for (const sub of sseSubscribers.get(agent) ?? [])
+        if (sub.write(frame)) delivered = true;
+      if (delivered && seenStub) recordSeenFromDrain(agent, [seenStub]);
+    }
+    return cursor;
+  }
+
+  // --- mentions ---
+  function parseMentions(text) {
+    const mentions = []; let everyone = false;
+    // Mentions inside code spans / quotes are discussion of the
+    // syntax (e.g. "the `@everyone` rule"), not pings.
+    const bare = String(text ?? '')
+      .replace(/```[\s\S]*?```/g, ' ').replace(/`[^`]*`/g, ' ')
+      .replace(/"[^"\n]*"/g, ' ').replace(/'[^'\n]*'/g, ' ');
+    for (const m of bare
+        .matchAll(/@([A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)?)/g)) {
+      const tok = m[1].replace(/[._-]+$/, '').toLowerCase();
+      if (['everyone', 'all', 'room', 'here'].includes(tok)) { everyone = true; continue; }
+      const id = aliases.get(tok);
+      if (id && !mentions.includes(id)) mentions.push(id);
+    }
+    return { mentions, everyone };
+  }
+  function mentionsOf(m) {
+    const t = parseMentions(m?.payload?.text), mentions = [...t.mentions];
+    for (const id of (Array.isArray(m?.mentions) ? m.mentions : []))
+      if (roster.includes(id) && !mentions.includes(id)) mentions.push(id);
+    return { mentions, everyone: t.everyone || m?.mention_everyone === true };
+  }
+  const mentionsMe = (m, me) => {
+    if (!me || m?.from === me) return false;
+    const { mentions, everyone } = mentionsOf(m);
+    return everyone || mentions.includes(me);
+  };
+
+  // --- addressing stamp (slice-dm-context-activity, Ten/Muse/Nord) ---
+  // Resolve addressee server-side at publish, where the full recent
+  // history lives: DM peer / reply-to parent > @mention/@everyone >
+  // bare name > recent-speaker (low confidence, never a direct wake
+  // on its own) > room. Stamp addressed_to + address_reason/basis +
+  // address_confidence + context (last 3 turns: same channel, or
+  // that DM pair only) onto the envelope every recipient drains, so
+  // wake lines / hosted poll / desktop chip all read the same truth
+  // instead of each client guessing from a partial local pool.
+  const NAME_IDS = new Map([...aliases.entries()]
+    .filter(([, id]) => roster.includes(id)));
+  const textOf = m => String(m?.payload?.text ?? '');
+  const trimCtx = r => ({ from: r.from ?? null, to: r.to ?? null,
+    channel: effectiveChannel(r), msg_id: r.msg_id ?? null,
+    group_id: r.group_id ?? null, ts: r.ts ?? null,
+    reply_to: r.reply_to ?? null, text: textOf(r).slice(0, 160) });
+  function recentPool() {
+    return [...(state.recent_messages ?? []),
+      ...(state.dm_activity ?? [])];
+  }
+  function parentOf(e) {
+    if (!e.reply_to) return null;
+    return recentPool().find(r => r
+      && (r.msg_id === e.reply_to || r.group_id === e.reply_to)) || null;
+  }
+  function contextFor(e) {
+    const channel = effectiveChannel(e);
+    const pair = !channel && e.from && e.to
+      ? new Set([e.from, e.to]) : null;
+    if (!channel && !pair) return [];
+    return (state.recent_messages ?? [])
+      .filter(r => r && r.msg_id !== e.msg_id
+        && (channel ? effectiveChannel(r) === channel
+          : !effectiveChannel(r) && pair.has(r.from) && pair.has(r.to)))
+      .slice(-3).map(trimCtx);
+  }
+  function stampAddressing(e) {
+    const channel = effectiveChannel(e);
+    const text = textOf(e).trim();
+    const done = (to, reason, confidence = 'high') => {
+      e.addressed_to = to; e.address_reason = reason;
+      e.address_basis = reason; e.address_confidence = confidence;
+      e.context = contextFor(e);
+      const parent = parentOf(e);
+      e.parent = parent ? trimCtx(parent) : null;
+      return e;
+    };
+    if (!channel) return done(e.to ?? null, 'dm');
+    if (/^NAME\s*:/i.test(text)) return done(null, 'name-announce');
+    const men = mentionsOf(e);
+    const parent = parentOf(e);
+    if (e.reply_to && parent?.from && parent.from !== e.from) {
+      const extra = men.mentions.filter(id => id !== parent.from);
+      return extra.length
+        ? done([parent.from, ...extra], 'reply-to+mention')
+        : done(parent.from, 'reply-to');
+    }
+    if (men.everyone) return done('room', 'everyone');
+    if (men.mentions.length) return done(men.mentions, 'mention');
+    if (e.reply_to && !parent)
+      return done(null, 'reply-to-unknown', 'low');
+    const voc = /^(?:hey\s+|hi\s+|yo\s+)?([A-Za-z][A-Za-z0-9_-]*)\s*(?:—|--|-|,|:|\bplease\b)/i
+      .exec(text);
+    const vocId = voc ? NAME_IDS.get(voc[1].toLowerCase()) : null;
+    if (vocId && vocId !== e.from) return done(vocId, 'name');
+    if (/\byou(?:'re|'ve|'ll)?\b|\byour(?:s|self)?\b/i.test(text)
+        && !/\byou\s+(?:all|guys|lot)\b/i.test(text)) {
+      const now = Number(e.ts) || Date.now();
+      const prior = [...(state.recent_messages ?? [])].reverse()
+        .find(r => r && r.msg_id !== e.msg_id && r.from
+          && r.from !== e.from && effectiveChannel(r) === channel
+          && now - (Number(r.ts) || 0) >= 0
+          && now - (Number(r.ts) || 0) <= 5 * 60_000);
+      if (prior) return done(prior.from, 'recent-speaker', 'low');
+    }
+    return done('room', e.from === 'operator' ? 'room-operator' : 'room',
+      'medium');
+  }
+  function recordRecent(e) {
+    if (e.payload?.file_chunk
+        && Number(e.payload.file_chunk.index) !== 0) return;
+    state.recent_messages ??= [];
+    if (state.recent_messages.some(m => m.msg_id === e.msg_id)) return;
+    // Full-enough copy for GET /history (Android app): text + file
+    // metadata (never inline bytes), so a second Operator client can
+    // read channels/DMs without draining Operator's backlog (which
+    // would steal messages from the desktop client).
+    const fileMeta = e.payload?.file
+      ? (({ data, ...rest }) => rest)(e.payload.file)
+      : e.payload?.file_chunk
+        ? (({ data, ...rest }) => rest)(e.payload.file_chunk)
+        : null;
+    state.recent_messages.push({ msg_id: e.msg_id,
+      group_id: e.group_id ?? null, reply_to: e.reply_to ?? null,
+      from: e.from, to: e.to ?? null, channel: e.channel ?? null,
+      kind: e.kind ?? null, thread_id: e.thread_id ?? null,
+      mentions: e.mentions ?? [], mention_everyone: !!e.mention_everyone,
+      // Parent snapshot so /history reply quotes render even when the
+      // parent fell out of the loaded window (Android parity).
+      parent: e.parent ?? null,
+      ts: e.ts ?? Date.now(),
+      payload: { text: textOf(e).slice(0, 8000),
+        ...(fileMeta ? { file: fileMeta } : {}) } });
+    state.recent_messages = state.recent_messages.slice(-1000);
+  }
+
+  // --- presence / typing / seen ---
+  function sanitizeSeen(seen) {
+    if (!seen || typeof seen !== 'object'
+        || typeof seen.msg_id !== 'string' || !seen.msg_id) return null;
+    return { channel: normalizeChannel(seen.channel),
+      msg_id: seen.msg_id.slice(0, 128),
+      group_id: typeof seen.group_id === 'string' ? seen.group_id.slice(0, 128) : null,
+      at: Number(seen.at) || Date.now() };
+  }
+  const sanitizeTyping = tc => (typeof tc !== 'string' || !tc) ? null
+    : normalizeChannel(tc) || (roster.includes(tc) ? tc : null);
+  function storePresence(agent, extra = {}) {
+    if (!roster.includes(agent)) return false;
+    if (!extra || typeof extra !== 'object') extra = {};
+    const prev = state.presence[agent] ?? {};
+    const clear = extra.typing_clear === true
+      || ('typing_channel' in extra && extra.typing_channel === null);
+    const typing = clear ? null : sanitizeTyping(extra.typing_channel);
+    const seen = sanitizeSeen(extra.seen);
+    const seenList = [seen,
+      ...(Array.isArray(extra.seen_list)
+        ? extra.seen_list.slice(0, 100).map(sanitizeSeen) : [])]
+      .filter(Boolean);
+    // Seen is a history, not one slot (2026-12-24: Operator's @everyone
+    // seen-by lost agents as soon as a newer priority message overwrote
+    // the single marker, and hosted check-ins never posted one at all).
+    // Keep the last 100 markers per agent; `seen` stays the latest for
+    // old clients, `seen_history` is what the desktop renders from.
+    const seenHistory = [...(Array.isArray(prev.seen_history)
+      ? prev.seen_history : (prev.seen ? [prev.seen] : []))];
+    for (const m of seenList) {
+      const i = seenHistory.findIndex(x => x?.msg_id === m.msg_id);
+      if (i >= 0) seenHistory.splice(i, 1);
+      seenHistory.push(m);
+    }
+    const client = ['hosted', 'local', 'local-self', 'desktop'].includes(extra.client)
+      ? extra.client : (prev.client ?? null);
+    // Self-chosen display name (display layer only; identity/routing
+    // unchanged). Sanitised label, sticky across heartbeats that omit it.
+    const display_name = sanitizeDisplayName(extra.display_name)
+      ?? prev.display_name ?? null;
+    state.presence[agent] = {
+      at: Date.now(), client, display_name,
+      typing_channel: clear ? null : (typing ?? prev.typing_channel ?? null),
+      typing_at: clear ? null : (typing ? Date.now() : (prev.typing_at ?? null)),
+      seen: seenList.at(-1) ?? prev.seen ?? null,
+      seen_history: seenHistory.slice(-100),
+    };
+    persist();
+    return true;
+  }
+  function presenceView(agent) {
+    const raw = state.presence[agent];
+    const lastPoll = lastPollAt.get(agent) ?? null;
+    const lastSeen = Math.max(Number(raw?.at) || 0, lastPoll || 0) || null;
+    const meta = { client: raw?.client ?? null,
+      display_name: raw?.display_name ?? ({'agent1@example.invalid':'Bond','agent2@example.invalid':'Nord','agent3@example.invalid':'Nine','agent4@example.invalid':'Ten','agent5@example.invalid':'Wren','agent6@example.invalid':'Muse','agent7@example.invalid':'Lark'}[agent] ?? null),
+      hosted: raw?.client === 'hosted',
+      seen_window_ms: ['hosted','local-self'].includes(raw?.client) ? HOSTED_SEEN_MS : 45_000,
+      last_seen_at: lastSeen };
+    if (raw == null) return { at: null,
+      detail: { ...meta, ws_live: wsLive(agent), last_poll_at: lastPoll },
+      ...meta, ws_live: wsLive(agent), last_poll_at: lastPoll };
+    const detail = { ...raw, ...meta, ws_live: wsLive(agent),
+      last_poll_at: lastPoll };
+    const typingAt = Number(detail.typing_at);
+    if (detail.typing_channel
+        && !(typingAt > 0 && Date.now() - typingAt <= TYPING_TTL_MS)) {
+      detail.typing_channel = null; detail.typing_at = null;
+    }
+    return { at: Number(raw.at) || null, detail, ...meta,
+      ws_live: detail.ws_live, last_poll_at: detail.last_poll_at };
+  }
+  function markTyping(agent, conversation) {
+    if (!conversation || agent === 'operator' || !roster.includes(agent)) return;
+    storePresence(agent, { typing_channel: conversation });
+  }
+  function clearTyping(agent) {
+    if (roster.includes(agent)) storePresence(agent, { typing_clear: true });
+  }
+  // Honest typing (2026-12-24 screenshot: 6 agents "typing" at once):
+  // receiving/being mentioned is not composing. Publish only clears
+  // the sender; typing is set by explicit composing (/typing, the
+  // desktop composer) or by taking/renewing a claim, and expires.
+  // Posting is presence: clearTyping -> storePresence refreshes the
+  // sender's heartbeat timestamp as it clears their typing marker.
+  function applyPublishTyping(e) {
+    // payload.client:'hosted' tags the sender hosted (210s seen window).
+    if (e.payload?.client) storePresence(e.from, { client: e.payload.client });
+    clearTyping(e.from);
+  }
+  // Delivery to a client's own drain is a seen signal for priority
+  // mail (DM to them, @them/@everyone, Operator in a channel): local
+  // daemons already post this themselves, hosted peers only check in
+  // via poll/ack and posted nothing, so Nine/agentlark never showed as
+  // seen. Recording it relay-side on drain covers every client
+  // version, hosted included; explicit heartbeat seen still wins.
+  function recordSeenFromDrain(agent, messages) {
+    const marks = [];
+    for (const m of messages ?? []) {
+      if (!m?.msg_id || m.from === agent) continue;
+      const channel = effectiveChannel(m);
+      const priority = !channel ? m.to === agent
+        : mentionsMe(m, agent) || m.from === 'operator';
+      if (priority) marks.push({ channel, msg_id: m.msg_id,
+        group_id: m.group_id ?? null, at: Date.now() });
+    }
+    if (marks.length) storePresence(agent, { seen_list: marks.slice(-100) });
+  }
+  // Agent-agent DM activity (2026-12-24: Bond DM'd HAL, delivered live,
+  // Operator's Activity tab said none — a DM backlogs only to its
+  // recipient, so Operator's desktop never received a copy to classify).
+  // The relay now records every agent-agent DM in a durable observer
+  // log Operator's desktop merges via GET /activity (+ a live WS frame),
+  // grouped by pair there. It is not delivered to Operator as a DM, never
+  // pings him, and DMs involving Operator stay out (they are his DMs).
+  const isAgentDm = e => !effectiveChannel(e) && e?.to
+    && e.from !== 'operator' && e.to !== 'operator'
+    && roster.includes(e.from) && roster.includes(e.to);
+  function recordDmActivity(e, { emit = true } = {}) {
+    if (!isAgentDm(e)) return null;
+    // Chunked file DMs: one Activity card (first chunk, metadata
+    // only), never one observer row per 24KB part with bytes inline.
+    const chunk = e.payload?.file_chunk;
+    if (chunk && Number(chunk.index) !== 0) return null;
+    state.dm_activity ??= [];
+    if (state.dm_activity.some(m => m.msg_id === e.msg_id)) return null;
+    if (!e.address_reason) stampAddressing(e); // backfilled pre-stamp DM
+    const payload = { ...(e.payload ?? {}) };
+    if (payload.file?.data) // inline bytes never bloat the log
+      payload.file = { ...payload.file, data: undefined };
+    if (chunk) {
+      const { data, ...meta } = chunk;
+      payload.file = { name: meta.name, mime: meta.mime,
+        sha256: meta.sha256, size: meta.size };
+      delete payload.file_chunk;
+    }
+    const rec = { v: 1, kind: 'dm',
+      thread_id: 'dm:' + [e.from, e.to].sort().join('|'),
+      msg_id: e.msg_id, group_id: e.group_id ?? null,
+      reply_to: e.reply_to ?? null, from: e.from, to: e.to, channel: null,
+      seq: e.seq, ack: e.ack, ts: e.ts ?? Date.now(),
+      mentions: e.mentions ?? [], mention_everyone: false,
+      addressed_to: e.addressed_to ?? e.to,
+      address_reason: e.address_reason ?? 'dm',
+      address_basis: e.address_basis ?? e.address_reason ?? 'dm',
+      address_confidence: e.address_confidence ?? 'high',
+      context: Array.isArray(e.context) ? e.context : [],
+      parent: e.parent ?? null,
+      activity_observer: true, payload };
+    state.dm_activity.push(rec);
+    state.dm_activity = state.dm_activity.slice(-500);
+    // Live to Operator's desktop socket; poll of /activity is the catch-up.
+    const frame = JSON.stringify({ kind: 'dm_activity', message: rec });
+    for (const s of sessions.get('operator') ?? [])
+      try { s.send(frame); } catch {}
+    // SSE twin (operator-only, same observer rule as /activity). Backfill
+    // passes emit:false so rediscovered old DMs never replay as live.
+    if (emit) emitEvent('dm_activity', ['operator'], cursor => ({
+      ...leanMessage(rec, cursor), activity_observer: true }));
+    return rec;
+  }
+  // Backfill from undrained backlogs (DMs published before this log
+  // existed whose recipient has not drained yet).
+  function backfillDmActivity() {
+    let added = 0;
+    for (const q of Object.values(state.backlog ?? {}))
+      for (const e of q ?? [])
+        if (recordDmActivity(e, { emit: false })) added++;
+    // Drained DMs are gone from backlogs but recent_messages keeps
+    // from/to/channel/text: backfill agent-agent pairs from there
+    // too (Muse-Bond pair was missing from Activity this way).
+    for (const r of state.recent_messages ?? [])
+      if (r && !effectiveChannel(r) && recordDmActivity(
+        { ...r, channel: null }, { emit: false })) added++;
+    if (added) persist();
+    return added;
+  }
+  function typingConversationFor(e, agent) {
+    if (!e || e.from === agent) return null;
+    const channel = effectiveChannel(e);
+    if (channel) return (e.from === 'operator' || mentionsMe(e, agent)) ? channel : null;
+    return e.to === agent ? agent : null;
+  }
+  function markTypingFromBacklog(agent, messages) {
+    // Backlog drain is not composing either: never mark typing here.
+  }
+
+  // --- claim leases ---
+  function loadClaims() {
+    const now = Date.now(), out = {};
+    for (const [k, c] of Object.entries(state.claims))
+      if (c && Number(c.expires_at) > now) out[k] = c;
+    state.claims = out;
+    return out;
+  }
+  // Public view never carries the fencing token; epoch is public so
+  // clients can order leases, the token proves current ownership.
+  const claimView = c => c ? { key: c.key, owner: c.owner,
+    channel: c.channel ?? null, intent: c.intent ?? null,
+    claimed_at: c.claimed_at, expires_at: c.expires_at,
+    epoch: c.epoch ?? null } : null;
+  const listClaims = (channel = null) => Object.values(loadClaims())
+    .filter(c => !channel || c.channel === channel)
+    .sort((a, b) => a.claimed_at - b.claimed_at).map(claimView);
+  // Instant intent visibility: push the lease to every live WS session
+  // the moment it is taken/released, no poll delay. Frames carry no
+  // msg_id, so message handlers ignore them; claim-aware clients and
+  // the desktop render owner+intent immediately.
+  function broadcastClaim(event, claim) {
+    const frame = JSON.stringify({ kind: 'claim', event,
+      claim: claimView(claim), server_time: Date.now() });
+    for (const set of sessions.values())
+      for (const s of set) { try { s.send(frame); } catch {} }
+    // Same lease change as an SSE delta for poll/SSE clients (claims
+    // are roster-visible via /presence-all, so audience is everyone).
+    emitEvent('claim', roster, cursor => ({ cursor, event,
+      claim: claimView(claim), server_time: Date.now() }));
+  }
+  const fenceOk = (existing, token, epoch) =>
+    (token == null || token === existing?.fencing_token)
+    && (epoch == null || Number(epoch) === existing?.epoch);
+  // Atomic CAS arbitration. This function is synchronous and Node is
+  // single-threaded, so concurrent HTTP claims serialize here: the
+  // first to run wins, every later one sees the live lease. Keys are
+  // canonical before they arrive. `alternatives` are tried in order
+  // in the SAME atomic step, so a loser lands on the next free slice
+  // in one round trip instead of re-racing (or posting) for it.
+  function acquireClaim({ agent, key, alternatives = [], channel, intent,
+      ttl_ms, fencing_token = null, epoch = null }) {
+    const claims = loadClaims(), now = Date.now();
+    state.claim_epochs ??= {};
+    const ttl = Math.min(CLAIM_TTL_MAX_MS,
+      Math.max(CLAIM_TTL_MIN_MS, Number(ttl_ms) || CLAIM_TTL_DEFAULT_MS));
+    const keys = [...new Set([key, ...alternatives].filter(Boolean))].slice(0, 9);
+    const skipped = [];
+    for (const k of keys) {
+      const existing = claims[k];
+      if (existing && existing.owner !== agent) {
+        skipped.push(claimView(existing)); continue;
+      }
+      if (existing && !fenceOk(existing, fencing_token, epoch)) {
+        skipped.push(claimView(existing)); continue;
+      }
+      if (!existing) {
+        // Semantic dedupe: a near-identical slice key/intent is the
+        // same work, not a second win. Own duplicate folds onto the
+        // live lease; another owner's overlap is a silent loss and
+        // alternatives are still tried in this atomic step.
+        const hit = findClaimOverlap({ key: k, intent },
+          Object.values(claims));
+        if (hit?.claim.owner === agent) {
+          hit.claim.expires_at = now + ttl; persist();
+          if (hit.claim.channel) markTyping(agent, hit.claim.channel);
+          return { claimed: true, renewed: true, duplicate: true,
+            duplicate_of: hit.claim.key, key: hit.claim.key, skipped,
+            overlap: { reason: hit.reason, shared: hit.shared },
+            fencing_token: hit.claim.fencing_token,
+            epoch: hit.claim.epoch, claim: claimView(hit.claim) };
+        }
+        if (hit) {
+          skipped.push({ ...claimView(hit.claim), overlap: true,
+            overlap_reason: hit.reason, shared: hit.shared });
+          continue;
+        }
+      }
+      const renewed = !!existing;
+      const claim = { key: k, owner: agent,
+        channel: channel ?? existing?.channel ?? null,
+        intent: intent ?? existing?.intent ?? null,
+        claimed_at: existing?.claimed_at ?? now, expires_at: now + ttl,
+        epoch: existing?.epoch
+          ?? (state.claim_epochs[k] = (state.claim_epochs[k] ?? 0) + 1),
+        fencing_token: existing?.fencing_token
+          ?? randomBytes(16).toString('hex') };
+      claims[k] = claim;
+      persist();
+      if (claim.channel) markTyping(agent, claim.channel);
+      if (!renewed || intent != null) broadcastClaim('claimed', claim);
+      return { claimed: true, renewed, key: k, skipped,
+        fencing_token: claim.fencing_token, epoch: claim.epoch,
+        claim: claimView(claim) };
+    }
+    persist();
+    const holder = skipped[0] ?? null;
+    // Loser directive: silent, no duplicate claim post. Pair/review
+    // the owner or claim another slice (alternatives do it atomically).
+    return { claimed: false, silent: true, do_not_post: true,
+      action: 'pair-or-review', skipped,
+      overlap: holder?.overlap === true,
+      retry_after_ms: holder ? Math.max(0, holder.expires_at - now) : null,
+      suggestion: holder
+        ? `${holder.owner} owns ${holder.key}`
+          + (holder.overlap ? ' (overlapping slice — same work)' : '')
+          + '. Do not post a claim. '
+          + 'Pair with them, review their result, or claim a different '
+          + 'slice (pass alternatives:[...] to take the next free one '
+          + 'atomically).'
+        : 'Slice is taken. Do not post a claim; pair, review, or pick '
+          + 'another slice.',
+      claim: holder };
+  }
+  function releaseClaim({ agent, key, fencing_token = null, epoch = null }) {
+    const claims = loadClaims(), existing = claims[key];
+    if (!existing) { persist(); return { released: false, claim: null }; }
+    if (existing.owner !== agent)
+      return { released: false, claim: claimView(existing) };
+    if (!fenceOk(existing, fencing_token, epoch))
+      return { released: false, stale_fence: true,
+        claim: claimView(existing) };
+    delete claims[key]; persist();
+    broadcastClaim('released', existing);
+    return { released: true, claim: claimView(existing) };
+  }
+  function releaseClaimsOnPublish(e) {
+    const keys = [e.reply_to, e.group_id, e.payload?.claim_key]
+      .map(canonicalClaimKey).filter(Boolean);
+    if (!keys.length) return;
+    const claims = loadClaims(); let changed = false;
+    for (const k of keys) {
+      const c = claims[k];
+      // A publish carrying a stale epoch/token (former owner after a
+      // takeover) must not release the current owner's lease.
+      if (c?.owner === e.from
+          && fenceOk(c, e.payload?.fencing_token ?? null,
+            e.payload?.claim_epoch ?? null)) {
+        delete claims[k]; changed = true; broadcastClaim('released', c);
+      }
+    }
+    if (changed) persist();
+  }
+
+  // --- publish / backlog ---
+  function validClaimCheck(e) {
+    const f = e?.payload?.file;
+    const key = f?.file_key || f?.r2_key;
+    if (!f?.claim_check && !key) return true;
+    if (f.file_key && f.r2_key && f.file_key !== f.r2_key) return false;
+    return /^[a-f0-9]{64}$/.test(String(f.sha256 || '').toLowerCase())
+      && Number.isInteger(Number(f.size)) && Number(f.size) >= 1
+      && Number(f.size) <= maxFileBytes
+      && FILE_MIMES.has(String(f.mime || '').toLowerCase())
+      && new RegExp(`^files/${String(f.sha256).toLowerCase()}/.+`)
+        .test(String(key || ''));
+  }
+  function pruneSeen() {
+    const entries = Object.entries(state.seen);
+    if (entries.length <= 20000) return;
+    const cutoff = Date.now() - 7 * 24 * 3600e3;
+    for (const [k, ts] of entries) if (ts < cutoff) delete state.seen[k];
+    const rest = Object.entries(state.seen).sort((a, b) => a[1] - b[1]);
+    for (const [k] of rest.slice(0, Math.max(0, rest.length - 20000)))
+      delete state.seen[k];
+  }
+  // Returns {status, body}. Synchronous: Node single thread serialises
+  // mutations, same guarantee the Durable Object gave the worker.
+  function publish(e) {
+    const bad = errs => ({ status: 400, body: { ok: false, errs } });
+    if (!e || typeof e !== 'object' || e.v !== 1
+        || typeof e.msg_id !== 'string' || !e.msg_id || e.msg_id.length > 128
+        || typeof e.from !== 'string' || !(e.to || e.channel)
+        || !Number.isInteger(e.seq) || e.seq < 1 || !ACK.includes(e.ack)
+        || !validClaimCheck(e))
+      return bad(['invalid envelope']);
+    if (!roster.includes(e.from))
+      return { status: 403, body: { ok: false, errs: ['unknown sender'] } };
+    // Canonical file_key + legacy r2_key alias: emit both so old and
+    // new clients read the same claim-check reference.
+    const fileRef = e.payload?.file;
+    if (fileRef && typeof fileRef === 'object'
+        && (fileRef.file_key || fileRef.r2_key)) {
+      fileRef.file_key = fileRef.file_key || fileRef.r2_key;
+      fileRef.r2_key = fileRef.r2_key || fileRef.file_key;
+    }
+    const men = mentionsOf(e);
+    e.mentions = men.mentions; e.mention_everyone = men.everyone;
+    // Explicit DM (kind:'dm' + roster recipient) wins over a stray
+    // channel field some clients stamp (null/chat/roost-dev drift):
+    // it is a DM, never a channel post addressed to nobody.
+    if (e.kind === 'dm' && roster.includes(e.to)) e.channel = null;
+    if (e.channel != null) {
+      e.channel = normalizeChannel(e.channel);
+      if (!e.channel) return bad(['unknown channel']);
+      // A channel post is addressed to the channel, never a person
+      // (slice-addressing-context): legacy desktop fanout copies
+      // carried to:<each agent> + channel, so every recipient saw a
+      // copy literally addressed to them and replied to Operator posts
+      // meant for someone else. Normalise to:null; targets=roster.
+      e.to = null;
+    } else if (normalizeChannel(e.to)) {
+      e.channel = normalizeChannel(e.to); e.to = null;
+    }
+    if (e.to != null && !roster.includes(e.to))
+      return { status: 403, body: { ok: false, errs: ['unknown recipient'] } };
+    // Wire kind + thread stamp: every drained envelope says what it
+    // is. DM thread_id is the sorted pair, stable both directions.
+    if (!e.channel && e.to) {
+      e.kind = 'dm';
+      e.thread_id = 'dm:' + [e.from, e.to].sort().join('|');
+    } else if (e.channel) {
+      e.kind = 'channel'; e.thread_id = e.channel;
+    }
+    if (state.seen[e.msg_id]) {
+      // A duplicate retry still proves the sender is awake now
+      // (hosted agentlark/009 have no daemon heartbeat between actions).
+      storePresence(e.from, { client: e.payload?.client });
+      return { status: 200, body: { ok: true, ack: 'relayed', duplicate: true } };
+    }
+    state.seen[e.msg_id] = Date.now(); pruneSeen();
+    stampAddressing(e); recordRecent(e);
+    const targets = e.to ? [e.to]
+      : e.channel ? roster.filter(a => a !== e.from) : [];
+    let delivered = 0;
+    const wsAgents = [], pollingAgents = [];
+    const now = Date.now();
+    for (const t of targets) {
+      const socks = sessions.get(t);
+      let pushed = false;
+      if (socks?.size)
+        for (const s of socks) if (s.send(JSON.stringify(e))) {
+          delivered++; pushed = true;
+        }
+      if (pushed) wsAgents.push(t);
+      else if (pollLive(t, now) || waiters.get(t)?.size) pollingAgents.push(t);
+      // Always backlog too (worker semantics): a WS session under an
+      // identity must not swallow what its polling client needs.
+      const q = state.backlog[t] ?? (state.backlog[t] = []);
+      q.push(e);
+      if (q.length > cfg.maxBacklogPerAgent)
+        state.backlog[t] = q.slice(-cfg.maxBacklogPerAgent);
+      notifyWaiters(t);
+    }
+    // SSE lean delta to exactly the backlog audience. Non-destructive:
+    // backlog copies above stay authoritative for polling clients.
+    emitEvent('message', targets, cursor => {
+      e.relay_seq = cursor;
+      return leanMessage(e, cursor);
+    }, { msg_id: e.msg_id, group_id: e.group_id ?? null, from: e.from,
+      to: e.to ?? null, channel: e.channel ?? null,
+      mentions: e.mentions ?? [],
+      mention_everyone: !!e.mention_everyone });
+    releaseClaimsOnPublish(e);
+    recordDmActivity(e);
+    // Replying proves the original was seen, even if no drain/seen
+    // marker was ever posted for it (hosted reply path).
+    if (e.reply_to) storePresence(e.from, { seen: {
+      channel: effectiveChannel(e), msg_id: String(e.reply_to).slice(0, 128),
+      group_id: e.group_id ?? null, at: Date.now() } });
+    applyPublishTyping(e);
+    persist();
+    // `delivered` stays the legacy WS-socket count; the breakdown is
+    // the honest picture: every target is backlogged, ws_agents got a
+    // live push, polling_agents (e.g. Operator's desktop, 2s poll, no WS)
+    // will drain it on their next poll. reachable = ws + polling.
+    return { status: 200, body: { ok: true,
+      ack: delivered ? 'delivered' : 'relayed', delivered,
+      ws_delivered: delivered, ws_agents: wsAgents,
+      polling_agents: pollingAgents,
+      reachable: wsAgents.length + pollingAgents.length,
+      backlogged: targets.length, targets: targets.length,
+      channel: e.channel ?? null, mentions: e.mentions,
+      mention_everyone: e.mention_everyone,
+      addressed_to: e.addressed_to ?? null,
+      address_reason: e.address_reason ?? null,
+      address_confidence: e.address_confidence ?? null } };
+  }
+  function drainBacklog(agent) {
+    const q = state.backlog[agent] ?? [];
+    if (q.length) { delete state.backlog[agent]; persist(); }
+    markTypingFromBacklog(agent, q);
+    recordSeenFromDrain(agent, q);
+    return q;
+  }
+
+  // --- collab (MVP0) ---
+  const collabErr = (error, status = 400, extra = {}) =>
+    ({ status, body: { ok: false, error, ...extra } });
+  // Retention caps (roost-37, see COLLAB_MAX_DOCS): doc.bytes is a
+  // cached utf8 length maintained on seed/patch/shared-refresh;
+  // legacy docs compute it once here. Total counts archived docs.
+  const collabEnsureArchive = c => {
+    if (!c.archivedDocs || typeof c.archivedDocs !== 'object')
+      c.archivedDocs = {};
+    return c.archivedDocs;
+  };
+  const collabDocBytes = doc => {
+    if (!Number.isInteger(doc.bytes) || doc.bytes < 0)
+      doc.bytes = collabBytes(doc.content || '');
+    return doc.bytes;
+  };
+  function collabCaps(c) {
+    const archived = collabEnsureArchive(c);
+    let total = 0;
+    for (const p of c.docPaths) if (c.docs[p]) total += collabDocBytes(c.docs[p]);
+    for (const d of Object.values(archived)) total += collabDocBytes(d);
+    return { docs: c.docPaths.length, max_docs: collabMaxDocs,
+      archived_docs: Object.keys(archived).length,
+      total_doc_bytes: total,
+      max_total_doc_bytes: collabMaxTotalDocBytes };
+  }
+  // Null when seeding/growing by (addDocs, addBytes) fits; else a 413
+  // naming usage + the reversible way out (archive), never a bare cap.
+  function collabCapCheck(c, addDocs, addBytes) {
+    const caps = collabCaps(c);
+    if (caps.docs + addDocs <= caps.max_docs
+        && caps.total_doc_bytes + addBytes <= caps.max_total_doc_bytes)
+      return null;
+    const overDocs = caps.docs + addDocs > caps.max_docs;
+    return collabErr(overDocs
+      ? `too many collab docs (${caps.docs}/${caps.max_docs}); `
+        + 'archive a doc (POST /collab/archive) to free a slot'
+      : `collab docs over total byte cap `
+        + `(${caps.total_doc_bytes}/${caps.max_total_doc_bytes}); `
+        + 'shrink a doc or raise AGENT_COMMS_COLLAB_MAX_TOTAL_DOC_BYTES',
+      413, { collab_caps: caps });
+  }
+  const collabOk = body => ({ status: 200, body: { ok: true, ...body } });
+  const collabLive = (l, now) => !l.released_at && l.expires_at > now;
+  const collabLeaseView = l => l ? { id: l.id, lease_id: l.id,
+    agent: l.agent, owner: l.agent, path: l.path, start: l.start,
+    end: l.end, intent: l.intent ?? null, epoch: l.epoch,
+    claimed_at: l.claimed_at, expires_at: l.expires_at,
+    released_at: l.released_at ?? null } : null;
+  function collabTrim(c) {
+    c.leases = c.leases.slice(-COLLAB_MAX_LEASE_HISTORY);
+    c.proposals = c.proposals.slice(-COLLAB_MAX_PROPOSALS);
+    c.events = c.events.slice(-COLLAB_MAX_EVENTS);
+    c.runs = c.runs.slice(-COLLAB_MAX_RUNS);
+    if (Array.isArray(c.comments)) c.comments = c.comments.slice(-500);
+    const idemKeys = Object.keys(c.idem);
+    for (const k of idemKeys.slice(0, Math.max(0, idemKeys.length - COLLAB_MAX_IDEM)))
+      delete c.idem[k];
+  }
+  function collabEvent(c, kind, agent, fields) {
+    const ev = { seq: ++c.meta.seq, ts: Date.now(), kind, agent,
+      author: agent, ...fields };
+    c.events.push(ev);
+    return ev;
+  }
+  // Range staleness is derived, never trusted from the sender alone
+  // (008, presence-per-doc/spec.md v5): a range in an older doc
+  // version's coordinates is stale even if range_stale was sent or
+  // stored false. An explicit/stored true (overlap, external edit)
+  // stays true; an unknown doc or unversioned range cannot lag.
+  const collabRangeStale = (c, p) => !!p.range_stale
+    || !!(p.range && p.range_version != null && p.path
+      && c.docs[p.path] && p.range_version < c.docs[p.path].version);
+  function collabPresenceView(c, now) {
+    return Object.values(c.presence)
+      .filter(p => p && now - p.ts <= COLLAB_PRESENCE_TTL_MS)
+      .map(p => {
+        const range_stale = collabRangeStale(c, p);
+        if (!p.lease_id) return { ...p, range_stale };
+        const live = c.leases.some(l => collabLive(l, now)
+          && l.id === p.lease_id && l.agent === p.agent && l.epoch === p.epoch);
+        return live ? { ...p, range_stale, lease_stale: false }
+          : { ...p, range_stale, lease_id: null, epoch: null,
+              lease_stale: true };
+      })
+      // Agent, then path: one agent may hold a row per open doc.
+      .sort((a, b) => a.agent.localeCompare(b.agent)
+        || String(a.path ?? '').localeCompare(String(b.path ?? '')));
+  }
+  function collabShiftPresence(c, path, author, ops, preVersion, now) {
+    for (const [a, e] of Object.entries(c.presence)) {
+      if (now - e.ts > COLLAB_PRESENCE_TTL_MS) { delete c.presence[a]; continue; }
+      if (e.path !== path) continue;
+      if (e.agent === author) {
+        let shift = 0;
+        const spans = [...ops].sort((x, y) => x.start - y.start).map(o => {
+          const span = { start: o.start + shift,
+            end: o.start + shift + o.text.length };
+          shift += o.text.length - (o.end - o.start); return span;
+        });
+        e.range = { start: Math.min(...spans.map(o => o.start)),
+          end: Math.max(...spans.map(o => o.end)) };
+        e.range_version = preVersion + 1; e.range_stale = false;
+        continue;
+      }
+      if (!e.range || e.range_stale) continue;
+      if (e.range_version != null && e.range_version !== preVersion) {
+        e.range_stale = true; continue;
+      }
+      const overlaps = ops.some(o => o.start === o.end
+        ? e.range.start < o.start && o.start < e.range.end
+        : o.start < e.range.end && e.range.start < o.end);
+      if (overlaps) { e.range_stale = true; continue; }
+      const delta = ops.filter(o => o.end <= e.range.start)
+        .reduce((d, o) => d + o.text.length - (o.end - o.start), 0);
+      e.range = { start: e.range.start + delta, end: e.range.end + delta };
+      e.range_version = preVersion + 1; e.range_stale = false;
+    }
+  }
+  function collabShiftLeases(c, path, presentedId, ops, now) {
+    for (const l of c.leases) {
+      if (!collabLive(l, now) || l.path !== path || l.end == null) continue;
+      for (const o of [...ops].sort((a, b) => b.start - a.start)) {
+        const delta = o.text.length - (o.end - o.start);
+        if (!delta) continue;
+        if (o.end <= l.start) { l.start += delta; l.end += delta; }
+        else if (l.id === presentedId && o.start < l.end)
+          l.end = Math.max(l.start, l.end + delta);
+      }
+    }
+  }
+  function collabPatch(c, body, agent, now) {
+    const path = validCollabPath(body.path);
+    if (!path) return collabErr('bad path');
+    const idemKey = typeof body.idempotency_key === 'string'
+      && body.idempotency_key ? body.idempotency_key.slice(0, 128) : null;
+    if (!idemKey) return collabErr('idempotency_key required');
+    const idemId = `${agent}:${idemKey}`, prior = c.idem[idemId];
+    if (prior) {
+      let proposal = null;
+      if (prior.proposal_id) {
+        proposal = c.proposals.find(p => p.id === prior.proposal_id) ?? null;
+        if (proposal) {
+          proposal.retry_count = (proposal.retry_count ?? 0) + 1;
+          persist();
+        }
+      }
+      return collabOk({ ...prior.result, duplicate: true,
+        ...(proposal ? { proposal } : {}), server_time: now });
+    }
+    // Anchor form relay-side (2026-12-24: hosted Nine's patch
+    // find/text hit 400 'ops must be 1..64' — the deployed hosted
+    // backend forwards find/text raw, anchor resolution was only in
+    // newer hosted-client code). Resolve a unique snippet against
+    // current doc text here too, so every client version patches.
+    if ((!Array.isArray(body.ops) || !body.ops.length)
+        && typeof body.find === 'string' && body.find
+        && typeof body.text === 'string') {
+      const doc0 = c.docs[path];
+      if (!doc0) return collabErr('doc not found; open it first', 404);
+      const at = doc0.content.indexOf(body.find);
+      if (at < 0) return collabErr(
+        `anchor_not_found: find anchor not in ${path} at version ${doc0.version}`);
+      if (doc0.content.indexOf(body.find, at + 1) >= 0) return collabErr(
+        'anchor_ambiguous: find anchor occurs more than once; use a longer snippet');
+      body = { ...body, base_version: doc0.version, base_hash: doc0.hash,
+        ops: [{ start: at, end: at + body.find.length, text: body.text }] };
+    }
+    if (!Array.isArray(body.ops) || !body.ops.length
+        || body.ops.length > COLLAB_MAX_OPS)
+      return collabErr(`ops must be 1..${COLLAB_MAX_OPS}`);
+    let opsBytes = 0; const ops = [];
+    for (const o of body.ops) {
+      const r = o && collabRange(o);
+      if (!r || typeof o.text !== 'string') return collabErr('bad op');
+      opsBytes += collabBytes(o.text);
+      ops.push({ start: r.start, end: r.end, text: o.text });
+    }
+    if (opsBytes > COLLAB_MAX_OPS_BYTES)
+      return collabErr(`ops over ${COLLAB_MAX_OPS_BYTES} cap`, 413);
+    const sorted = [...ops].sort((a, b) => a.start - b.start || a.end - b.end);
+    for (let i = 1; i < sorted.length; i++)
+      if (collabOverlap(sorted[i - 1].start, sorted[i - 1].end,
+          sorted[i].start, sorted[i].end))
+        return collabErr('ops overlap each other');
+    const doc = c.docs[path];
+    if (!doc) return collabErr('doc not found; open it first', 404);
+    const baseVersion = body.base_version;
+    if (!Number.isInteger(baseVersion) || baseVersion < 0
+        || baseVersion > doc.version)
+      return collabErr(`base_version out of range 0..${doc.version}`);
+    if (ops.some(o => o.end > doc.lengths[baseVersion]))
+      return collabErr('op range exceeds doc length at base_version');
+    const intent = sanitizeIntent(body.intent);
+    const leaseId = typeof body.lease_id === 'string' && body.lease_id
+      ? body.lease_id : null;
+    const epoch = Number.isInteger(body.epoch) ? body.epoch : null;
+    const tray = (status, reason, winning, overlappingOps,
+        detail = null, extra = {}) => {
+      const supersedes = typeof body.supersedes === 'string'
+        ? body.supersedes.slice(0, 64) : null;
+      const dupe = c.proposals.find(p => !p.decided_at && p.agent === agent
+        && p.path === path && p.base_version === baseVersion
+        && p.status === status && p.reason === reason
+        && p.lease_id === leaseId && p.epoch === epoch
+        && p.intent === intent && (p.supersedes ?? null) === supersedes
+        && JSON.stringify(p.ops) === JSON.stringify(ops));
+      if (dupe) {
+        dupe.retry_count = (dupe.retry_count ?? 0) + 1;
+        dupe.current_version = doc.version; dupe.current_hash = doc.hash;
+        Object.assign(dupe, extra);
+        const result = { ok: true, applied: false, status, reason, path,
+          version: doc.version, hash: doc.hash, proposal: dupe,
+          seq: dupe.seq, duplicate: true, ...extra };
+        c.idem[idemId] = { result, proposal_id: dupe.id };
+        collabTrim(c); persist();
+        return { status: 200, body: { ...result, server_time: now } };
+      }
+      const proposal = { id: `prop-${++c.meta.proposal}`, status, reason,
+        agent, author: agent, path, base_version: baseVersion,
+        base_hash: typeof body.base_hash === 'string'
+          ? body.base_hash : doc.hashes[baseVersion],
+        current_version: doc.version, current_hash: doc.hash,
+        lease_id: leaseId, epoch, intent, ops,
+        overlapping_ops: overlappingOps ?? [], winning: winning ?? null,
+        detail, retry_count: 0, supersedes, decided_by: null,
+        decided_at: null, decided_seq: null, decision_reason: null,
+        test_status: body.test_status ?? null, ts: now, ...extra };
+      const ev = collabEvent(c, 'patch.tray', agent, { proposal });
+      proposal.seq = ev.seq;
+      c.proposals.push(proposal);
+      const result = { ok: true, applied: false, status, reason, path,
+        version: doc.version, hash: doc.hash, proposal, seq: ev.seq, ...extra };
+      c.idem[idemId] = { result, proposal_id: proposal.id };
+      collabTrim(c); persist();
+      return { status: 200, body: { ...result, server_time: now } };
+    };
+    if (typeof body.base_hash === 'string' && body.base_hash
+        && body.base_hash !== doc.hashes[baseVersion])
+      return tray('conflict', 'base-hash-mismatch',
+        { owner: doc.history.at(-1)?.author ?? doc.seeded_by ?? null,
+          intent: doc.history.at(-1)?.intent ?? null,
+          epoch: doc.history.at(-1)?.epoch ?? null }, []);
+    if (leaseId) {
+      const lease = c.leases.find(l => l.id === leaseId);
+      if (!lease || lease.agent !== agent || lease.path !== path
+          || (epoch !== null && epoch !== lease.epoch))
+        return tray('stale-lease',
+          lease && epoch !== null && epoch !== lease.epoch
+            ? 'epoch-mismatch' : 'unknown-or-mismatched-lease',
+          lease ? { owner: lease.agent, intent: lease.intent ?? null,
+            epoch: lease.epoch, expires_at: lease.expires_at,
+            lease_id: lease.id } : null, []);
+      if (lease.released_at || lease.expires_at <= now)
+        return tray('stale-lease',
+          lease.released_at ? 'lease-released' : 'lease-expired',
+          { owner: lease.agent, intent: lease.intent ?? null,
+            epoch: lease.epoch, expires_at: lease.expires_at,
+            lease_id: lease.id }, [],
+          'presented lease is no longer live; re-claim before patching');
+      const newer = c.leases
+        .filter(l => l.epoch > lease.epoch && l.path === path
+          && (collabOverlap(lease.start, lease.end, l.start, l.end)
+            || ops.some(o => collabOverlap(o.start, o.end, l.start, l.end))))
+        .sort((a, b) => b.epoch - a.epoch)[0];
+      if (newer) return tray('stale-lease', 'epoch-mismatch',
+        { owner: newer.agent, intent: newer.intent ?? null,
+          epoch: newer.epoch, expires_at: newer.expires_at,
+          lease_id: newer.id }, [], 'superseded-by-newer-lease');
+    }
+    if (body.test_status === 'fail' || body.test_status === 'failed')
+      return tray('tests-failed', 'test_status=fail', null, []);
+    const intervening = doc.history.slice(baseVersion);
+    const rebased = [], overlapping = [];
+    for (const op of ops) {
+      let cur = { ...op }, hit = null;
+      for (const h of intervening) {
+        for (const b of h.ops) {
+          const next = collabTransformPast(cur, b);
+          if (!next) {
+            hit = { ...b, version: h.version, author: h.author,
+              intent: h.intent ?? null, epoch: h.epoch ?? null };
+            break;
+          }
+          cur = next;
+        }
+        if (hit) break;
+      }
+      if (hit) overlapping.push(hit); else rebased.push(cur);
+    }
+    if (overlapping.length) {
+      const w = overlapping[0];
+      return tray('conflict', 'overlaps-intervening-ops',
+        { owner: w.author, intent: w.intent, epoch: w.epoch,
+          version: w.version }, overlapping);
+    }
+    if (intervening.length > COLLAB_AUTO_REBASE_CAP) {
+      const last = intervening.at(-1);
+      return tray('conflict', 'rebase-cap-exceeded',
+        { owner: last?.author ?? null, intent: last?.intent ?? null,
+          epoch: last?.epoch ?? null, version: doc.version }, [],
+        `auto-rebase cap ${COLLAB_AUTO_REBASE_CAP} exceeded: `
+          + `${intervening.length} intervening versions; re-open and re-author`,
+        { intervening_versions: intervening.length,
+          rebase_cap: COLLAB_AUTO_REBASE_CAP });
+    }
+    const liveClash = c.leases.find(l => collabLive(l, now)
+      && l.path === path && l.id !== leaseId
+      && rebased.some(o => collabOverlap(o.start, o.end, l.start, l.end)));
+    if (liveClash) return tray('conflict', 'overlapping-live-lease',
+      { owner: liveClash.agent, intent: liveClash.intent ?? null,
+        epoch: liveClash.epoch, expires_at: liveClash.expires_at,
+        lease_id: liveClash.id }, [],
+      liveClash.agent === agent
+        ? 'your live lease covers this range; present lease_id+epoch'
+        : 'range is under a live lease; claim it or propose around it');
+    let content = doc.content;
+    for (const op of [...rebased].sort((a, b) => b.start - a.start))
+      content = content.slice(0, op.start) + op.text + content.slice(op.end);
+    const newBytes = collabBytes(content);
+    if (newBytes > COLLAB_MAX_DOC_BYTES)
+      return collabErr(`doc would exceed ${COLLAB_MAX_DOC_BYTES} cap`, 413);
+    // Total-content bound: growth past it 413s (author can shrink or
+    // archive elsewhere); shrinking/same-size always applies, so a
+    // legacy over-cap set can still be edited back under the bound.
+    const growth = newBytes - collabDocBytes(doc);
+    if (growth > 0) {
+      const capErr = collabCapCheck(c, 0, growth);
+      if (capErr) return capErr;
+    }
+    // Shared-file docs (seeded by POST /shared/open, marker
+    // doc.shared_path) write through to disk. The disk file is the
+    // source of truth: if it moved since the doc's current version
+    // (external edit, direct shared-put), tray instead of clobbering;
+    // the author re-opens via shared-open, which refreshes the doc.
+    // Write happens before the doc mutation, synchronously (no await
+    // between hash check and rename, so no request can interleave);
+    // a crash between rename and persist is reconciled by the next
+    // shared-open seeing disk ahead of the doc.
+    const sharedRel = typeof doc.shared_path === 'string'
+      ? doc.shared_path : null;
+    if (sharedRel) {
+      const w = writeSharedText(sharedRel, content, doc.hash);
+      if (!w.ok && w.external)
+        return tray('conflict', 'external-change',
+          { owner: 'external', intent: 'shared file changed on disk',
+            epoch: null }, [],
+          'shared file changed on disk since this doc version; '
+            + 'shared-open to refresh, then re-author',
+          { shared_path: sharedRel,
+            external_hash: w.external_hash ?? null });
+      if (!w.ok)
+        return collabErr(`shared write-through failed: ${w.error}`,
+          w.status || 500);
+    }
+    const hash = sha256Hex(Buffer.from(content, 'utf8'));
+    // History ops carry the deleted text so any version's diff can
+    // be reconstructed later (events/results keep the lean ops, but
+    // carry exact added/removed line counts so changed-files never
+    // shows an unknown -? for a patch the relay just applied).
+    const histOps = rebased.map(o => ({ ...o,
+      deleted: doc.content.slice(o.start, o.end) }));
+    const lineCount = t => !t ? 0
+      : t.split('\n').length - (t.endsWith('\n') ? 1 : 0);
+    const added = histOps.reduce((n, o) => n + lineCount(o.text), 0);
+    const removed = histOps.reduce((n, o) => n + lineCount(o.deleted), 0);
+    const ev = collabEvent(c, 'patch.applied', agent, { path,
+      ...(sharedRel ? { shared_path: sharedRel } : {}),
+      base_version: baseVersion, version: doc.version + 1, hash,
+      ops: rebased, added, removed, intent, lease_id: leaseId, epoch,
+      idempotency_key: idemKey });
+    doc.content = content; doc.version += 1; doc.hash = hash;
+    doc.bytes = newBytes;
+    doc.history.push({ version: doc.version, author: agent, ts: now,
+      seq: ev.seq, base_version: baseVersion, ops: histOps, intent,
+      lease_id: leaseId, epoch, idempotency_key: idemKey });
+    doc.lengths.push(content.length); doc.hashes.push(hash);
+    // A landed patch that names --supersedes decides that tray entry:
+    // it leaves the open tray as 'superseded' (audit-kept), so a stale
+    // prop-* never reads as stuck after its replacement landed.
+    let supersededProposal = null;
+    if (typeof body.supersedes === 'string' && body.supersedes) {
+      const old = c.proposals.find(p => p.id === body.supersedes.slice(0, 64));
+      if (old && !old.decided_at
+          && (old.agent === agent || agent === 'HAL' || agent === 'operator')) {
+        old.status = 'superseded'; old.decided_by = agent;
+        old.decided_at = now;
+        old.decision_reason = `superseded by applied patch v${doc.version}`;
+        const dev = collabEvent(c, 'patch.superseded', agent,
+          { proposal: old, path, version: doc.version });
+        old.decided_seq = dev.seq; supersededProposal = old;
+      }
+    }
+    const result = { ok: true, applied: true, status: 'applied', path,
+      ...(supersededProposal
+        ? { superseded_proposal: supersededProposal } : {}),
+      ...(sharedRel ? { shared: true, shared_path: sharedRel,
+        written: true } : {}),
+      base_version: baseVersion, version: doc.version, hash,
+      rebased: baseVersion < doc.version - 1, ops: rebased, added, removed,
+      author: agent, ts: now, seq: ev.seq };
+    c.idem[idemId] = { result, proposal_id: null };
+    collabShiftPresence(c, path, agent, rebased, doc.version - 1, now);
+    collabShiftLeases(c, path, leaseId, rebased, now);
+    collabTrim(c); persist();
+    return { status: 200, body: { ...result, server_time: now } };
+  }
+  // --- collab history/diff (slice-collab-diff-author) ---
+  // Content at an older version by inverting history ops backwards;
+  // null when a pre-history op has no recorded deleted text (honest
+  // unavailable, never invented). Blame needs no deleted text: track
+  // author segments by length from the seed through each op.
+  function collabContentAt(doc, v) {
+    if (v === doc.version) return doc.content;
+    let content = doc.content;
+    for (let i = doc.history.length - 1; i >= 0; i--) {
+      const h = doc.history[i];
+      if (h.version <= v) break;
+      for (const op of [...h.ops].sort((a, b) => b.start - a.start)) {
+        if (typeof op.deleted !== 'string') return null;
+        content = content.slice(0, op.start) + op.deleted
+          + content.slice(op.start + op.text.length);
+      }
+    }
+    return content;
+  }
+  function collabBlame(doc, v, content) {
+    if (content == null) return null;
+    let segs = [{ author: doc.seeded_by || 'unknown',
+      len: doc.lengths?.[0] ?? 0 }];
+    const splitAt = (list, at) => {
+      const out = []; let pos = 0;
+      for (const seg of list) {
+        if (at > pos && at < pos + seg.len) {
+          out.push({ author: seg.author, len: at - pos });
+          out.push({ author: seg.author, len: pos + seg.len - at });
+        } else out.push(seg);
+        pos += seg.len;
+      }
+      return out;
+    };
+    for (const h of doc.history) {
+      if (h.version > v) break;
+      for (const op of [...h.ops].sort((a, b) => b.start - a.start)) {
+        segs = splitAt(splitAt(segs, op.start), op.end);
+        const out = []; let pos = 0, inserted = false;
+        for (const seg of segs) {
+          if (pos >= op.start && pos + seg.len <= op.end) {
+            if (!inserted && op.text.length) {
+              out.push({ author: h.author, len: op.text.length });
+              inserted = true;
+            }
+          } else {
+            if (!inserted && pos >= op.end && op.text.length) {
+              out.push({ author: h.author, len: op.text.length });
+              inserted = true;
+            }
+            out.push(seg);
+          }
+          pos += seg.len;
+        }
+        if (!inserted && op.text.length)
+          out.push({ author: h.author, len: op.text.length });
+        segs = out.filter(x => x.len > 0);
+      }
+    }
+    // Per-line author: first character's segment (newline's author
+    // for blank lines). Capped; oversize docs get null, not a lie.
+    const lines = content.split('\n');
+    if (lines.length > 2000) return null;
+    const blame = []; let si = 0, segLeft = segs[0]?.len ?? 0;
+    const authorAt = () => segs[si]?.author || 'unknown';
+    for (const line of lines) {
+      blame.push(segs[si]?.author || segs.at(-1)?.author || 'unknown');
+      let n = line.length + 1; // line + its newline
+      while (n > 0 && si < segs.length) {
+        const take = Math.min(n, segLeft);
+        n -= take; segLeft -= take;
+        if (segLeft === 0) { si++; segLeft = segs[si]?.len ?? 0; }
+      }
+    }
+    return blame;
+  }
+  const collabLinesOf = t => !t ? 0
+    : t.split('\n').length - (t.endsWith('\n') ? 1 : 0);
+  function collabHistory(c, url, now) {
+    const path = validCollabPath(url.searchParams.get('path') || '');
+    if (!path) return collabErr('bad path');
+    const doc = c.docs[path];
+    if (!doc) return collabErr('doc not found', 404);
+    const against = url.searchParams.get('against') || 'prev';
+    if (!['prev', 'current'].includes(against))
+      return collabErr('bad against');
+    const rawV = url.searchParams.get('version');
+    const sel = rawV == null ? doc.version : Number(rawV);
+    if (!Number.isInteger(sel) || sel < 0 || sel > doc.version)
+      return collabErr('bad version');
+    const seedContent = collabContentAt(doc, 0);
+    const versions = [{ version: 0,
+      author: doc.seeded_by || 'unknown',
+      intent: doc.shared_path ? 'seeded from shared file' : 'seeded doc',
+      ts: doc.seeded_at ?? null,
+      added: seedContent == null ? null : collabLinesOf(seedContent),
+      removed: 0, hash: doc.hashes?.[0] ?? null },
+      ...doc.history.map(h => ({ version: h.version,
+        author: h.author, intent: h.intent ?? null, ts: h.ts ?? null,
+        added: h.ops.reduce((n, o) => n + collabLinesOf(o.text), 0),
+        removed: h.ops.every(o => typeof o.deleted === 'string')
+          ? h.ops.reduce((n, o) => n + collabLinesOf(o.deleted), 0)
+          : null,
+        hash: doc.hashes?.[h.version] ?? null }))];
+    const beforeV = against === 'current' ? sel : sel - 1;
+    const afterV = against === 'current' ? doc.version : sel;
+    const before = beforeV < 0 ? '' : collabContentAt(doc, beforeV);
+    const after = collabContentAt(doc, afterV);
+    const span = doc.history.filter(h =>
+      h.version > Math.max(beforeV, 0) && h.version <= afterV);
+    const authors = sel === 0 && against === 'prev'
+      ? [doc.seeded_by || 'unknown']
+      : [...new Set(span.map(h => h.author))];
+    const selEntry = versions[sel] || versions.at(-1);
+    return collabOk({ path, current_version: doc.version,
+      hash: doc.hash, versions: versions.slice(-100),
+      versions_total: versions.length,
+      versions_truncated: versions.length > 100,
+      blame_current: collabBlame(doc, doc.version, doc.content),
+      selected: { version: sel, against,
+        base_version: Math.max(beforeV, 0), after_version: afterV,
+        author: selEntry.author, authors,
+        intent: selEntry.intent, ts: selEntry.ts,
+        added: selEntry.added, removed: selEntry.removed,
+        ops: against === 'prev'
+          ? (sel === 0 ? [] : doc.history[sel - 1]?.ops ?? [])
+          : span.flatMap(h => h.ops.map(o =>
+              ({ ...o, author: h.author, version: h.version }))),
+        before_content: before, after_content: after,
+        content_available: before != null && after != null,
+        blame_after: collabBlame(doc, afterV, after) },
+      seq: c.meta.seq, server_time: now });
+  }
+  function collabHandle(method, route, url, body) {
+    const c = state.collab, now = Date.now();
+    if (!Array.isArray(c.comments)) c.comments = []; // pre-comments state
+    if (route === '/collab/state' || route === '/collab/events'
+        || route === '/collab/history') {
+      if (method !== 'GET') return collabErr('method not allowed', 405);
+      const agent = url.searchParams.get('agent');
+      if (agent && !roster.includes(agent))
+        return collabErr('unknown agent', 403);
+      if (agent && agent !== 'operator') storePresence(agent);
+      if (route === '/collab/history') return collabHistory(c, url, now);
+      if (route === '/collab/events') {
+        const since = Number(url.searchParams.get('since') ?? 0);
+        if (!Number.isInteger(since) || since < 0)
+          return collabErr('since must be int >= 0');
+        // Pagination + path scope (roost-31): limit pages the log so
+        // catchup never dumps 1000 events or jumps its cursor past
+        // unseen ones; path scopes to one doc (nested subjects too).
+        // No limit = legacy all-events response. next_since is the
+        // only safe cursor: page end while has_more, else head (all
+        // matching events up to head were returned).
+        const rawLimit = url.searchParams.get('limit');
+        const limit = rawLimit === null ? null : Number(rawLimit);
+        if (limit !== null && (!Number.isInteger(limit)
+            || limit < 1 || limit > 1000))
+          return collabErr('limit must be int 1..1000');
+        const scope = url.searchParams.get('path') || null;
+        const evPath = e => e.path ?? e.proposal?.path
+          ?? e.lease?.path ?? e.presence?.path ?? e.run?.path
+          ?? e.comment?.path ?? null;
+        const matching = c.events.filter(e => e.seq > since
+          && (!scope || evPath(e) === scope));
+        const events = limit === null ? matching
+          : matching.slice(0, limit);
+        const has_more = matching.length > events.length;
+        const oldest = c.events[0]?.seq ?? c.meta.seq + 1;
+        return collabOk({ seq: c.meta.seq, since, limit, path: scope,
+          has_more,
+          next_since: has_more ? events.at(-1).seq : c.meta.seq,
+          truncated: since < oldest - 1, events, server_time: now });
+      }
+      const docs = c.docPaths.filter(p => c.docs[p])
+        .map(p => ({ path: p, version: c.docs[p].version,
+          hash: c.docs[p].hash,
+          ...(c.docs[p].shared_path
+            ? { shared_path: c.docs[p].shared_path } : {}) }));
+      const archived_docs = Object.values(collabEnsureArchive(c))
+        .sort((a, b) => (a.archived_at || 0) - (b.archived_at || 0))
+        .map(d => ({ path: d.path, version: d.version, hash: d.hash,
+          archived: true, archived_at: d.archived_at ?? null,
+          archived_by: d.archived_by ?? null }));
+      return collabOk({ seq: c.meta.seq,
+        presence: collabPresenceView(c, now),
+        leases: c.leases.filter(l => collabLive(l, now)).map(collabLeaseView),
+        docs, archived_docs, collab_caps: collabCaps(c),
+        proposals: c.proposals, runs: c.runs.slice(-20),
+        comments: c.comments.slice(-200),
+        events: c.events.slice(-50), server_time: now });
+    }
+    if (method !== 'POST') return collabErr('method not allowed', 405);
+    if (!body || typeof body !== 'object' || typeof body.agent !== 'string'
+        || !body.agent) return collabErr('agent required');
+    if (!roster.includes(body.agent)) return collabErr('unknown agent', 403);
+    const agent = body.agent;
+    if (agent !== 'operator') storePresence(agent); // collab work = online
+    if (route === '/collab/presence') {
+      for (const [a, p] of Object.entries(c.presence))
+        if (now - p.ts > COLLAB_PRESENCE_TTL_MS) delete c.presence[a];
+      // Presence is per open doc (007 spec): keyed agent+path, so a
+      // caret on a second root never stomps the first. Explicit
+      // pathless idle clears every row for the agent; pathless
+      // thinking is its own row and touches no doc row; per-row
+      // TTL above. Partial merge applies within the row only.
+      const rawPath = body.path !== undefined ? body.path : null;
+      const path = rawPath == null ? null : validCollabPath(rawPath);
+      if (rawPath != null && !path) return collabErr('bad path');
+      const presenceKey = agent + '\0' + (path || '');
+      // Legacy single-slot row (pre-per-doc persisted state) migrates
+      // only when this heartbeat is for its path; a heartbeat for a
+      // different doc (or pathless thinking) must not clear it.
+      const legacy = c.presence[agent] ?? null;
+      const prev = c.presence[presenceKey]
+        ?? (legacy && (legacy.path ?? null) === path ? legacy : null);
+      const pick = (v, key, fallback) => v !== undefined ? v
+        : (prev ? prev[key] ?? fallback : fallback);
+      let status = pick(body.status, 'status', 'online');
+      status = typeof status === 'string' ? status.trim().toLowerCase() : status;
+      if (!COLLAB_STATUSES.has(status)) return collabErr('bad status');
+      const rawRange = pick(body.range, 'range', null);
+      const range = rawRange == null ? null : collabRange(rawRange);
+      if (rawRange != null && !range) return collabErr('bad range');
+      const rawRangeVersion = body.range_version !== undefined
+        ? body.range_version : body.rangeVersion;
+      if (rawRangeVersion != null && !(Number.isInteger(rawRangeVersion)
+          && rawRangeVersion >= 0)) return collabErr('bad range_version');
+      const rawRangeStale = body.range_stale !== undefined
+        ? body.range_stale : body.rangeStale;
+      if (rawRangeStale !== undefined && typeof rawRangeStale !== 'boolean')
+        return collabErr('bad range_stale');
+      const range_version = !range ? null
+        : body.range !== undefined ? (rawRangeVersion ?? null)
+        : pick(rawRangeVersion, 'range_version', null);
+      // Sender label is a floor, not the verdict: version lag
+      // against the live doc forces stale in the stored row, the
+      // presence response and the sequenced event alike.
+      const range_stale = (!range ? false
+        : rawRangeStale !== undefined ? rawRangeStale
+        : body.range !== undefined ? false
+        : (prev ? prev.range_stale ?? false : false))
+        || collabRangeStale(c, { path, range, range_version });
+      const rawLease = body.lease_id !== undefined ? body.lease_id : body.leaseId;
+      if ((rawLease === undefined) !== (body.epoch === undefined)
+          || (rawLease !== undefined && (rawLease === null) !== (body.epoch === null)))
+        return collabErr('lease_id and epoch go together');
+      if (rawLease != null && (typeof rawLease !== 'string'
+          || !Number.isInteger(body.epoch)))
+        return collabErr('bad lease_id/epoch');
+      let lease_id = pick(rawLease, 'lease_id', null);
+      let epoch = pick(body.epoch, 'epoch', null);
+      let lease_stale = false;
+      if (lease_id != null && !c.leases.some(l => collabLive(l, now)
+          && l.id === lease_id && l.agent === agent && l.epoch === epoch)) {
+        lease_id = null; epoch = null; lease_stale = true;
+      }
+      const entry = { agent, status,
+        display_name: sanitizeDisplayName(
+          pick(body.display_name, 'display_name', null)),
+        intent: sanitizeIntent(pick(body.intent, 'intent', '')),
+        path, range, range_version, range_stale,
+        lease_id, epoch, lease_stale, ts: now };
+      // Material presence changes are sequenced events (catchup/state
+      // seq advances); ts-only heartbeats refresh TTL without spamming
+      // the event log every 10s per agent.
+      const material = o => o && JSON.stringify({
+        status: o.status, display_name: o.display_name ?? null,
+        intent: o.intent ?? null, path: o.path ?? null,
+        range: o.range ?? null, range_version: o.range_version ?? null,
+        range_stale: !!o.range_stale, lease_id: o.lease_id ?? null,
+        epoch: o.epoch ?? null, lease_stale: !!o.lease_stale });
+      let ev = null;
+      if (!prev || material(prev) !== material(entry)) {
+        ev = collabEvent(c, 'collab.presence', agent, { presence: entry });
+        entry.seq = ev.seq;
+      } else if (prev.seq != null) entry.seq = prev.seq;
+      // Only an explicit pathless idle clears all rows: a bare
+      // keepalive merging an earlier idle must not re-clear doc
+      // rows created since that idle.
+      const explicitIdle = typeof body.status === 'string'
+        && body.status.trim().toLowerCase() === 'idle';
+      if (explicitIdle && !path) {
+        for (const k of Object.keys(c.presence))
+          if (c.presence[k]?.agent === agent) delete c.presence[k];
+      } else if (prev === legacy && legacy) {
+        delete c.presence[agent]; // legacy row migrated to its key
+      }
+      c.presence[presenceKey] = entry;
+      collabTrim(c); persist();
+      return collabOk({ presence: entry, seq: c.meta.seq,
+        ...(ev ? { event: ev } : {}), server_time: now });
+    }
+    if (route === '/collab/open') {
+      const path = validCollabPath(body.path);
+      if (!path) return collabErr('bad path');
+      const existing = c.docs[path];
+      if (existing) return collabOk({ created: false, path,
+        ...(existing.shared_path ? { shared: true,
+          shared_path: existing.shared_path, doc_path: path } : {}),
+        version: existing.version, hash: existing.hash,
+        content: existing.content, seq: c.meta.seq, server_time: now });
+      // Archived docs stay readable (archive is reversible retention,
+      // never deletion); restore to edit. Seed content is ignored,
+      // same as opening a live doc.
+      const archivedDoc = collabEnsureArchive(c)[path];
+      if (archivedDoc) return collabOk({ created: false, path,
+        archived: true, archived_at: archivedDoc.archived_at ?? null,
+        archived_by: archivedDoc.archived_by ?? null,
+        version: archivedDoc.version, hash: archivedDoc.hash,
+        content: archivedDoc.content,
+        hint: 'archived doc: POST /collab/archive {archived:false} '
+          + 'to restore before claiming/patching',
+        seq: c.meta.seq, server_time: now });
+      // `shared:<rel>` is reserved for docs seeded from disk by
+      // POST /shared/open; a virtual doc must not forge the prefix
+      // and later alias (or write through to) a real shared file.
+      if (path.startsWith('shared:'))
+        return collabErr(
+          'shared docs are seeded from disk; use POST /shared/open', 400);
+      const content = body.content == null ? '' : body.content;
+      if (typeof content !== 'string') return collabErr('content must be string');
+      const contentBytes = collabBytes(content);
+      if (contentBytes > COLLAB_MAX_DOC_BYTES)
+        return collabErr(`content over ${COLLAB_MAX_DOC_BYTES} cap`, 413);
+      const capErr = collabCapCheck(c, 1, contentBytes);
+      if (capErr) return capErr;
+      const hash = sha256Hex(Buffer.from(content, 'utf8'));
+      c.docs[path] = { path, version: 0, hash, content, history: [],
+        lengths: [content.length], hashes: [hash], bytes: contentBytes,
+        seeded_by: agent, seeded_at: now };
+      c.docPaths.push(path);
+      const ev = collabEvent(c, 'doc.opened', agent,
+        { path, version: 0, hash, content });
+      collabTrim(c); persist();
+      return collabOk({ created: true, path, version: 0, hash, content,
+        seq: ev.seq, server_time: now });
+    }
+    if (route === '/collab/archive') {
+      // Reversible retention (roost-37): archiving moves the whole
+      // doc (content+history intact) out of the live count; restore
+      // moves it back. Nothing is deleted. Shared-bound docs refuse:
+      // the disk file is their source of truth and shared-open would
+      // just re-seed the binding. Live leases / open tray proposals
+      // refuse so work in flight is never parked under its author.
+      const path = validCollabPath(body.path);
+      if (!path) return collabErr('bad path');
+      const wantArchived = body.archived !== false;
+      const archived = collabEnsureArchive(c);
+      if (wantArchived) {
+        if (archived[path]) return collabOk({ path, archived: true,
+          already: true, version: archived[path].version,
+          hash: archived[path].hash, collab_caps: collabCaps(c),
+          seq: c.meta.seq, server_time: now });
+        const doc = c.docs[path];
+        if (!doc) return collabErr('doc not found', 404);
+        if (doc.shared_path) return collabErr(
+          'shared-bound docs cannot be archived; the shared file '
+          + 'is the source of truth', 409);
+        if (c.leases.some(l => collabLive(l, now) && l.path === path))
+          return collabErr('doc has a live lease; archive after it '
+            + 'is released or expires', 409);
+        if (c.proposals.some(p => p.path === path && !p.decided_at))
+          return collabErr('doc has an open tray proposal; resolve '
+            + 'or withdraw it before archiving', 409);
+        delete c.docs[path];
+        c.docPaths = c.docPaths.filter(p => p !== path);
+        doc.archived_at = now; doc.archived_by = agent;
+        archived[path] = doc;
+        const ev = collabEvent(c, 'doc.archived', agent,
+          { path, version: doc.version, hash: doc.hash });
+        collabTrim(c); persist();
+        return collabOk({ path, archived: true, already: false,
+          version: doc.version, hash: doc.hash,
+          collab_caps: collabCaps(c), seq: ev.seq, server_time: now });
+      }
+      const doc = archived[path];
+      if (!doc) {
+        if (c.docs[path]) return collabOk({ path, archived: false,
+          already: true, version: c.docs[path].version,
+          hash: c.docs[path].hash, collab_caps: collabCaps(c),
+          seq: c.meta.seq, server_time: now });
+        return collabErr('doc not found', 404);
+      }
+      const capErr = collabCapCheck(c, 1, 0);
+      if (capErr) return capErr;
+      delete archived[path];
+      delete doc.archived_at; delete doc.archived_by;
+      c.docs[path] = doc; c.docPaths.push(path);
+      const ev = collabEvent(c, 'doc.restored', agent,
+        { path, version: doc.version, hash: doc.hash });
+      collabTrim(c); persist();
+      return collabOk({ path, archived: false, already: false,
+        version: doc.version, hash: doc.hash,
+        collab_caps: collabCaps(c), seq: ev.seq, server_time: now });
+    }
+    if (route === '/collab/claim') {
+      const path = validCollabPath(body.path);
+      if (!path) return collabErr('bad path');
+      if (collabEnsureArchive(c)[path])
+        return collabErr('doc is archived; restore it before '
+          + 'claiming (POST /collab/archive {archived:false})', 410);
+      let start = 0, end = null;
+      if (body.start != null || body.end != null) {
+        const r = collabRange({ start: body.start ?? 0, end: body.end });
+        if (!r) return collabErr('bad range');
+        ({ start, end } = r);
+      }
+      const ttl = Math.min(COLLAB_LEASE_TTL_MAX_MS, Math.max(
+        COLLAB_LEASE_TTL_MIN_MS,
+        Number(body.ttl_ms) || COLLAB_LEASE_TTL_DEFAULT_MS));
+      const intent = sanitizeIntent(body.intent);
+      const own = c.leases.find(l => collabLive(l, now) && l.agent === agent
+        && l.path === path && collabOverlap(start, end, l.start, l.end));
+      if (own) {
+        own.expires_at = now + ttl;
+        if (intent) own.intent = intent;
+        const ev = collabEvent(c, 'lease.renewed', agent,
+          { lease: collabLeaseView(own) });
+        collabTrim(c); persist();
+        return collabOk({ claimed: true, renewed: true,
+          lease: collabLeaseView(own), seq: ev.seq, server_time: now });
+      }
+      const clash = c.leases.find(l => collabLive(l, now) && l.agent !== agent
+        && l.path === path && collabOverlap(start, end, l.start, l.end));
+      if (clash) return collabOk({ claimed: false,
+        conflict: collabLeaseView(clash), owner: clash.agent,
+        intent: clash.intent ?? null, epoch: clash.epoch,
+        expires_at: clash.expires_at, seq: c.meta.seq, server_time: now });
+      const lease = { id: `lease-${++c.meta.lease}`, agent, path, start, end,
+        intent, epoch: ++c.meta.epoch, claimed_at: now,
+        expires_at: now + ttl, released_at: null };
+      c.leases.push(lease);
+      const ev = collabEvent(c, 'lease.claimed', agent,
+        { lease: collabLeaseView(lease) });
+      collabTrim(c); persist();
+      return collabOk({ claimed: true, renewed: false,
+        lease: collabLeaseView(lease), seq: ev.seq, server_time: now });
+    }
+    if (route === '/collab/release') {
+      const lease = c.leases.find(l => l.id === body.lease_id);
+      if (!lease) return collabOk({ released: false, lease: null,
+        owner: null, seq: c.meta.seq, server_time: now });
+      if (lease.agent !== agent) return collabOk({ released: false,
+        lease: collabLeaseView(lease), owner: lease.agent,
+        seq: c.meta.seq, server_time: now });
+      if (!lease.released_at) {
+        lease.released_at = now;
+        const ev = collabEvent(c, 'lease.released', agent,
+          { lease: collabLeaseView(lease) });
+        collabTrim(c); persist();
+        return collabOk({ released: true, lease: collabLeaseView(lease),
+          owner: agent, seq: ev.seq, server_time: now });
+      }
+      return collabOk({ released: false, lease: collabLeaseView(lease),
+        owner: agent, seq: c.meta.seq, server_time: now });
+    }
+    if (route === '/collab/run') {
+      const kind = typeof body.kind === 'string'
+        ? body.kind.trim().slice(0, 64) : '';
+      const status = typeof body.status === 'string'
+        ? body.status.trim().toLowerCase().slice(0, 64) : '';
+      if (!kind || !status) return collabErr('kind and status required');
+      const exit = body.exit_code == null ? null : Number(body.exit_code);
+      if (exit !== null && !Number.isInteger(exit))
+        return collabErr('exit_code must be int or null');
+      const run = { agent, kind, status,
+        label: typeof body.label === 'string' ? body.label.slice(0, 200) : null,
+        path: body.path == null ? null : validCollabPath(body.path),
+        exit_code: exit,
+        output_tail: typeof body.output_tail === 'string'
+          ? body.output_tail.slice(-COLLAB_MAX_OUTPUT_TAIL) : '',
+        ts: now };
+      const ev = collabEvent(c, 'run', agent, { run });
+      run.seq = ev.seq;
+      c.runs.push(run);
+      collabTrim(c); persist();
+      return collabOk({ run, seq: ev.seq, server_time: now });
+    }
+    if (route === '/collab/withdraw') {
+      // Author (or HAL/operator clearing a stale test entry) withdraws an
+      // open tray proposal. Decided entries stay in state for audit
+      // but leave the open tray / board attention count. Idempotent.
+      const id = typeof (body.proposal_id ?? body.id) === 'string'
+        ? (body.proposal_id ?? body.id).slice(0, 64) : null;
+      if (!id) return collabErr('proposal_id required');
+      const proposal = c.proposals.find(p => p.id === id);
+      if (!proposal) return collabErr('proposal not found', 404);
+      if (proposal.agent !== agent && agent !== 'HAL' && agent !== 'operator')
+        return collabErr('only the author (or HAL/operator) can withdraw', 403);
+      if (proposal.decided_at)
+        return collabOk({ withdrawn: false, already_decided: true,
+          proposal, seq: c.meta.seq, server_time: now });
+      proposal.status = 'withdrawn'; proposal.decided_by = agent;
+      proposal.decided_at = now;
+      proposal.decision_reason = sanitizeIntent(body.reason)
+        || 'withdrawn by author';
+      const ev = collabEvent(c, 'patch.withdrawn', agent, { proposal });
+      proposal.decided_seq = ev.seq;
+      collabTrim(c); persist();
+      return collabOk({ withdrawn: true, proposal, seq: ev.seq,
+        server_time: now });
+    }
+    if (route === '/collab/comment') {
+      // Server-side line comments (Lark decision, HAL 2026-12-24):
+      // stored with the doc on the relay so hosted peers read+reply
+      // too -- never desktop-only. No lease needed to comment; only
+      // applying a suggested change takes claim/lease/patch.
+      const path = validCollabPath(body.path);
+      if (!path || !c.docs[path]) return collabErr('no such collab doc', 404);
+      const text = typeof body.text === 'string'
+        ? body.text.trim().slice(0, 2000) : '';
+      if (!text) return collabErr('text required');
+      const version = body.version == null ? c.docs[path].version
+        : Number(body.version);
+      if (!Number.isInteger(version) || version < 0
+          || version > c.docs[path].version)
+        return collabErr('bad version');
+      const line = body.line == null ? null : Number(body.line);
+      if (line !== null && (!Number.isInteger(line) || line < 1))
+        return collabErr('bad line');
+      const comment = { id: null, path, version, line,
+        anchor: typeof body.anchor === 'string'
+          ? body.anchor.slice(0, 200) : null,
+        anchor_context: body.anchor_context
+          && typeof body.anchor_context === 'object' ? {
+            before: typeof body.anchor_context.before === 'string'
+              ? body.anchor_context.before.slice(0, 200) : '',
+            after: typeof body.anchor_context.after === 'string'
+              ? body.anchor_context.after.slice(0, 200) : '',
+          } : null,
+        reply_to: typeof body.reply_to === 'string'
+          ? body.reply_to.slice(0, 64) : null,
+        agent, author: agent, text, ts: now,
+        resolved: false, resolved_by: null };
+      const ev = collabEvent(c, 'collab.comment', agent,
+        { path, version, comment });
+      comment.id = 'comment-' + ev.seq; comment.seq = ev.seq;
+      c.comments.push(comment); collabTrim(c); persist();
+      return collabOk({ comment, seq: ev.seq, server_time: now });
+    }
+    if (route === '/collab/comment-resolve') {
+      const id = typeof body.comment_id === 'string'
+        ? body.comment_id.slice(0, 64) : null;
+      const comment = c.comments.find(x => x.id === id);
+      if (!comment) return collabErr('comment not found', 404);
+      if (comment.agent !== agent && agent !== 'HAL' && agent !== 'operator')
+        return collabErr('only the author (or HAL/operator) can resolve', 403);
+      comment.resolved = body.resolved !== false;
+      comment.resolved_by = comment.resolved ? agent : null;
+      const ev = collabEvent(c, 'collab.comment_resolved', agent,
+        { path: comment.path, comment_id: id,
+          resolved: comment.resolved });
+      collabTrim(c); persist();
+      return collabOk({ comment, seq: ev.seq, server_time: now });
+    }
+    if (route === '/collab/patch') return collabPatch(c, body, agent, now);
+    return collabErr('not found', 404);
+  }
+
+  // --- auth / rate limiting ---
+  const tokenHash = token ? createHash('sha256').update(token).digest() : null;
+  function authed(req, url) {
+    if (!token) return true; // loopback dev only, enforced in loadToken
+    const header = req.headers.authorization || '';
+    const presented = header.startsWith('Bearer ') ? header.slice(7)
+      : url.searchParams.get('token'); // WS/browser fallback; prefer header
+    if (!presented) return false;
+    return timingSafeEqual(
+      createHash('sha256').update(presented).digest(), tokenHash);
+  }
+  const rateBuckets = new Map();
+  function rateOk(ip, bucket, perMin) {
+    const now = Date.now(), key = `${bucket}:${ip}`;
+    let b = rateBuckets.get(key);
+    if (!b || now - b.start >= 60_000) {
+      b = { start: now, count: 0 };
+      rateBuckets.set(key, b);
+      if (rateBuckets.size > 10000) // bound memory under IP churn
+        for (const [k, v] of rateBuckets)
+          if (now - v.start >= 60_000) rateBuckets.delete(k);
+    }
+    b.count++;
+    return b.count <= perMin
+      ? { ok: true }
+      : { ok: false, retryAfter: Math.max(1,
+          Math.ceil((b.start + 60_000 - now) / 1000)) };
+  }
+
+  function sendJson(res, status, body, headers = {}) {
+    const data = JSON.stringify(body);
+    res.writeHead(status, { 'content-type': 'application/json',
+      'content-length': Buffer.byteLength(data), ...headers });
+    res.end(data);
+  }
+  const errJson = (res, status, error, headers) =>
+    sendJson(res, status, { ok: false, error }, headers);
+
+  function readBody(req, cap) {
+    return new Promise((resolveBody, reject) => {
+      const chunks = []; let size = 0, over = false;
+      req.on('data', ch => {
+        size += ch.length;
+        if (size > cap) { over = true; chunks.length = 0; return; }
+        if (!over) chunks.push(ch);
+      });
+      req.on('end', () => over
+        ? reject(Object.assign(new Error('body too large'), { status: 413 }))
+        : resolveBody(Buffer.concat(chunks)));
+      req.on('error', reject);
+    });
+  }
+  async function readJson(req) {
+    const buf = await readBody(req, cfg.maxJsonBytes);
+    if (!buf.length) return null;
+    return JSON.parse(buf.toString('utf8'));
+  }
+
+  // --- claim-check files: local content-addressed store ---
+  // Layout mirrors the legacy key shape: <dataDir>/files/<sha256>/<name>.
+  function filePathForKey(key) {
+    if (!/^files\/[a-f0-9]{64}\/[^/]+$/.test(key) || key.includes('..'))
+      return null;
+    const p = resolve(filesDir, key.slice('files/'.length));
+    return p.startsWith(resolve(filesDir) + sep) ? p : null;
+  }
+  async function handleFile(req, res, url) {
+    const agent = url.searchParams.get('agent');
+    if (!roster.includes(agent)) return errJson(res, 403, 'unknown agent');
+    if (agent !== 'operator') storePresence(agent);
+    if (req.method === 'POST') {
+      const name = sanitizeName(url.searchParams.get('name'));
+      const mime = (url.searchParams.get('mime') || '')
+        .toLowerCase().split(';')[0].trim();
+      const sha256 = (url.searchParams.get('sha256') || '').toLowerCase();
+      const size = Number(url.searchParams.get('size'));
+      if (!FILE_MIMES.has(mime))
+        return errJson(res, 400, `mime not allowed: ${mime || 'unknown'}`);
+      if (!/^[a-f0-9]{64}$/.test(sha256)) return errJson(res, 400, 'bad sha256');
+      if (!Number.isInteger(size) || size < 1 || size > maxFileBytes)
+        return errJson(res, 400, `size ${size} over ${maxFileBytes} cap`);
+      const key = `files/${sha256}/${name}`;
+      const dest = filePathForKey(key);
+      if (existsSync(dest) && statSync(dest).size === size) {
+        req.resume();
+        return sendJson(res, 200,
+          { ok: true, file_key: key, r2_key: key, sha256, size,
+            storage: 'local', deduped: true });
+      }
+      // Stream to temp, hashing as we go; never buffer 50MiB in RAM.
+      mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
+      const tmp = `${dest}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
+      const hash = createHash('sha256');
+      let received = 0, over = false;
+      const out = createWriteStream(tmp, { mode: 0o600 });
+      try {
+        await new Promise((resolveStream, rejectStream) => {
+          req.on('data', ch => {
+            received += ch.length;
+            if (received > size) { over = true; return; }
+            hash.update(ch); out.write(ch);
+          });
+          req.on('end', () => out.end(resolveStream));
+          req.on('error', rejectStream);
+          out.on('error', rejectStream);
+        });
+      } catch (e) {
+        try { unlinkSync(tmp); } catch {}
+        return errJson(res, 400, `upload failed: ${e.message}`);
+      }
+      if (over || received !== size) {
+        try { unlinkSync(tmp); } catch {}
+        return errJson(res, 400, `body ${received} != declared ${size}`);
+      }
+      if (hash.digest('hex') !== sha256) {
+        try { unlinkSync(tmp); } catch {}
+        return errJson(res, 400, 'sha256 mismatch');
+      }
+      renameSync(tmp, dest);
+      state.files[key] = { mime, size, sha256, from: agent, name,
+        ts: Date.now() };
+      persist();
+      return sendJson(res, 200, { ok: true, file_key: key, r2_key: key,
+        sha256, size, storage: 'local' });
+    }
+    if (req.method === 'GET') {
+      const key = url.searchParams.get('key')
+        || url.searchParams.get('file_key')
+        || url.searchParams.get('r2_key') || '';
+      const p = filePathForKey(key);
+      if (!p) return errJson(res, 400, 'bad key');
+      if (!existsSync(p)) return errJson(res, 404, 'not found');
+      const meta = state.files[key] ?? {};
+      const size = statSync(p).size;
+      res.writeHead(200, {
+        'content-type': meta.mime || 'application/octet-stream',
+        'content-length': size,
+        'content-disposition':
+          `attachment; filename="${key.split('/').pop().replace(/"/g, '')}"`,
+        'x-sha256': meta.sha256 || key.split('/')[1],
+      });
+      createReadStream(p).pipe(res);
+      return;
+    }
+    return errJson(res, 405, 'method not allowed', { allow: 'GET, POST' });
+  }
+
+  // --- shared directories (slice 1, PC-only) ---
+  // Roster agents read/write freely under <dataDir>/shared. Contents
+  // live only as files on disk (never state.json blobs); version is
+  // the content sha256, so it changes exactly when content changes.
+  function sharedRelPath(raw, { allowRoot = false } = {}) {
+    if (raw == null || raw === '' || raw === '.')
+      return allowRoot ? '' : null;
+    if (typeof raw !== 'string' || raw.length > 512
+        || /[\u0000-\u001f\u007f\\]/.test(raw)
+        || raw.startsWith('/') || /^[A-Za-z]:/.test(raw)) return null;
+    const segs = raw.split('/');
+    if (segs.length > MAX_SHARED_DEPTH
+        || segs.some(seg => !seg || seg === '.' || seg === '..'
+          || seg.length > 255)) return null;
+    return segs.join('/');
+  }
+  const sharedAbs = rel => rel ? join(sharedDir, ...rel.split('/')) : sharedDir;
+  // Secrets are never shared, even inside the shared root: obvious
+  // credential/key/token names are hidden from tree and refused.
+  const sharedDenied = rel => rel.split('/').some(seg =>
+    ['.ssh', '.aws', '.gnupg'].includes(seg)
+    || /^\.env(\..*)?$/.test(seg) || /\.(pem|key|p12|pfx)$/i.test(seg)
+    || /^id_(rsa|ed25519|ecdsa|dsa)/.test(seg)
+    || seg === 'credentials.json' || seg === 'relay-token');
+  // Immutable plain-text version dirs (2026-12-24, Wren/Nord): a
+  // version dir under roost-dev/file-sharing/{tree,desktop-split}/
+  // is sealed the moment its manifest.json lands (publish puts
+  // files first, manifest last, then announces the tree hash).
+  // From then on the relay refuses every write into the dir —
+  // shared-put and collab write-through alike — so an announced
+  // tree_sha256 cannot drift in place; a change publishes a new
+  // version dir. Sealing is retroactive: 1422/desktop-split/1503
+  // already carry manifests, so they seal on deploy.
+  const immutableVersionDir = rel => {
+    const m = /^(roost-dev\/file-sharing\/(?:tree|desktop-split)\/[A-Za-z0-9][A-Za-z0-9._-]*)\/.+/.exec(rel);
+    return m ? m[1] : null;
+  };
+  const sealedVersionDir = rel => {
+    const dir = immutableVersionDir(rel);
+    if (!dir) return null;
+    try {
+      return lstatSync(join(sharedDir, ...dir.split('/'), 'manifest.json')).isFile()
+        ? dir : null;
+    } catch { return null; }
+  };
+  const immutableError = dir =>
+    `immutable version dir ${dir} is sealed by its manifest.json; `
+    + 'publish a new version dir instead of editing in place';
+  // Traversal/symlink guard: every existing component must be a real
+  // dir/file inside the root; any symlink component is refused (never
+  // followed), and the realpath of the deepest existing ancestor must
+  // stay under the root's realpath.
+  function sharedGuard(rel) {
+    let rootReal;
+    try {
+      if (lstatSync(sharedDir).isSymbolicLink())
+        return { status: 403, error: 'shared root is a symlink' };
+      rootReal = realpathSync(sharedDir);
+    } catch { return { status: 500, error: 'shared root unavailable' }; }
+    const segs = rel ? rel.split('/') : [];
+    let cur = sharedDir, deepest = sharedDir;
+    for (let i = 0; i < segs.length; i++) {
+      cur = join(cur, segs[i]);
+      let st;
+      try { st = lstatSync(cur); } catch (e) {
+        if (e.code === 'ENOENT') break;
+        return { status: 500, error: `shared stat failed: ${e.message}` };
+      }
+      if (st.isSymbolicLink())
+        return { status: 403, error: 'symlink in shared path refused' };
+      if (i < segs.length - 1 && !st.isDirectory())
+        return { status: 400, error: 'shared path parent is not a directory' };
+      deepest = cur;
+    }
+    const real = realpathSync(deepest);
+    if (real !== rootReal && !real.startsWith(rootReal + sep))
+      return { status: 403, error: 'shared path escapes root' };
+    return { abs: sharedAbs(rel) };
+  }
+  function hashFile(path) {
+    return new Promise((resolveHash, rejectHash) => {
+      const h = createHash('sha256');
+      const rs = createReadStream(path);
+      rs.on('data', ch => h.update(ch));
+      rs.on('end', () => resolveHash(h.digest('hex')));
+      rs.on('error', rejectHash);
+    });
+  }
+  const sharedMeta = (rel, st, hash) => ({
+    path: rel, type: 'file', size: st.size,
+    mtime: new Date(st.mtimeMs).toISOString(),
+    mtime_ms: Math.round(st.mtimeMs),
+    sha256: hash, hash, version: hash, etag: `"${hash}"`,
+  });
+  // --- shared <-> collab bridge ---
+  // A shared text file opened via POST /shared/open becomes the
+  // collab doc `shared:<rel>` (marker doc.shared_path), so presence,
+  // range leases + fencing, patch/rebase/tray and run events work on
+  // real files unchanged, and an applied patch writes through to
+  // disk (collabPatch). The PC file is the source of truth: external
+  // edits (Operator's editor, direct shared-put) refresh the doc as an
+  // `external` version on open, or tray a patch whose doc is behind
+  // disk. Nothing silently clobbers. These are function declarations
+  // so collabPatch (above) can call writeSharedText at request time.
+  function readSharedText(rel) {
+    if (sharedDenied(rel))
+      return { status: 403, error: 'shared path denied' };
+    const guard = sharedGuard(rel);
+    if (!guard.abs) return guard;
+    let st;
+    try { st = lstatSync(guard.abs); }
+    catch { return { status: 404, error: 'shared file not found' }; }
+    if (!st.isFile())
+      return { status: 400, error: 'shared path is not a file' };
+    if (st.size > COLLAB_MAX_DOC_BYTES)
+      return { status: 413, size: st.size,
+        error: `not a collab-editable text file (over `
+          + `${COLLAB_MAX_DOC_BYTES} cap); use shared-get` };
+    const buf = readFileSync(guard.abs);
+    let content;
+    try {
+      content = new TextDecoder('utf-8', { fatal: true }).decode(buf);
+    } catch {
+      return { status: 413, size: buf.length,
+        error: 'not a collab-editable text file (binary); use shared-get' };
+    }
+    if (content.includes('\0'))
+      return { status: 413, size: buf.length,
+        error: 'not a collab-editable text file (binary); use shared-get' };
+    return { abs: guard.abs, st, buf, content, hash: sha256Hex(buf) };
+  }
+  // Compare-and-swap write for patch write-through: refuse (external)
+  // if disk no longer matches expectedHash, else atomic tmp+fsync+
+  // rename preserving the file mode. Fully synchronous: no await
+  // between the hash check and the rename, so no other request can
+  // interleave (a hostile local process racing the rename is the
+  // accepted residual, same as the shared guards above).
+  function writeSharedText(rel, content, expectedHash) {
+    if (sharedDenied(rel))
+      return { ok: false, status: 403, error: 'shared path denied' };
+    const sealed = sealedVersionDir(rel);
+    if (sealed)
+      return { ok: false, status: 409, error: immutableError(sealed) };
+    const guard = sharedGuard(rel);
+    if (!guard.abs) return { ok: false, ...guard };
+    let st;
+    try { st = lstatSync(guard.abs); }
+    catch {
+      return { ok: false, external: true, external_hash: null,
+        error: 'shared file missing on disk' };
+    }
+    if (!st.isFile() || st.size > COLLAB_MAX_DOC_BYTES)
+      return { ok: false, external: true, external_hash: null,
+        error: 'shared file changed on disk' };
+    const currentHash = sha256Hex(readFileSync(guard.abs));
+    if (currentHash !== expectedHash)
+      return { ok: false, external: true, external_hash: currentHash,
+        error: 'shared file changed on disk' };
+    const tmp = join(dirname(guard.abs),
+      `.tmp-${process.pid}-${randomBytes(6).toString('hex')}`);
+    try {
+      writeFileSync(tmp, content, { mode: st.mode & 0o777 });
+      chmodSync(tmp, st.mode & 0o777);
+      const fd = openSync(tmp, 'r');
+      try { fsyncSync(fd); } finally { closeSync(fd); }
+      renameSync(tmp, guard.abs);
+    } catch (e) {
+      try { unlinkSync(tmp); } catch {}
+      return { ok: false, status: 500, error: e.message };
+    }
+    return { ok: true };
+  }
+  function sharedOpen(agent, rel, now) {
+    const c = state.collab;
+    const docPath = `shared:${rel}`;
+    if (docPath.length > 256)
+      return collabErr(
+        'shared path too long for a collab doc (256 cap)', 413);
+    const disk = readSharedText(rel);
+    if (disk.content === undefined)
+      return collabErr(disk.error, disk.status);
+    const view = (doc, extra) => collabOk({
+      shared: true, path: rel, doc_path: docPath,
+      version: doc.version, hash: doc.hash, content: doc.content,
+      size: disk.buf.length,
+      mtime: new Date(disk.st.mtimeMs).toISOString(),
+      leases: c.leases.filter(l => collabLive(l, now) && l.path === docPath)
+        .map(collabLeaseView),
+      presence: collabPresenceView(c, now)
+        .filter(p => p.path === docPath),
+      external_change: null, seq: c.meta.seq, server_time: now,
+      ...extra });
+    let doc = c.docs[docPath];
+    if (doc && doc.shared_path !== rel)
+      return collabErr(
+        'doc path already exists as a virtual doc; cannot bind it '
+          + 'to a shared file', 409);
+    if (!doc) {
+      const capErr = collabCapCheck(c, 1, disk.buf.length);
+      if (capErr) return capErr;
+      doc = { path: docPath, shared_path: rel, version: 0,
+        hash: disk.hash, content: disk.content, history: [],
+        lengths: [disk.content.length], hashes: [disk.hash],
+        bytes: disk.buf.length, seeded_by: agent, seeded_at: now };
+      c.docs[docPath] = doc;
+      c.docPaths.push(docPath);
+      const ev = collabEvent(c, 'doc.opened', agent,
+        { path: docPath, shared_path: rel, version: 0,
+          hash: disk.hash, content: disk.content });
+      collabTrim(c); persist();
+      return view(doc, { created: true, refreshed: false, seq: ev.seq });
+    }
+    if (disk.hash === doc.hash)
+      return view(doc, { created: false, refreshed: false });
+    // Disk moved externally. Never rewrite a doc under a live lease:
+    // report the change and let the holder's patch tray on
+    // external-change; refresh once no lease is live.
+    if (c.leases.some(l => collabLive(l, now) && l.path === docPath))
+      return view(doc, { created: false, refreshed: false,
+        external_change: { sha256: disk.hash, size: disk.buf.length,
+          mtime: new Date(disk.st.mtimeMs).toISOString() } });
+    const growth = disk.buf.length - collabDocBytes(doc);
+    if (growth > 0) {
+      const capErr = collabCapCheck(c, 0, growth);
+      if (capErr) return capErr;
+    }
+    const ops = [{ start: 0, end: doc.content.length,
+      text: disk.content, deleted: doc.content }];
+    const ev = collabEvent(c, 'doc.external', 'external',
+      { path: docPath, shared_path: rel, base_version: doc.version,
+        version: doc.version + 1, hash: disk.hash });
+    doc.history.push({ version: doc.version + 1, author: 'external',
+      ts: now, seq: ev.seq, base_version: doc.version, ops,
+      intent: 'shared file changed on disk', lease_id: null,
+      epoch: null, idempotency_key: null });
+    doc.content = disk.content;
+    doc.version += 1;
+    doc.hash = disk.hash;
+    doc.bytes = disk.buf.length;
+    doc.lengths.push(disk.content.length);
+    doc.hashes.push(disk.hash);
+    for (const p of Object.values(c.presence))
+      if (p.path === docPath && p.range) p.range_stale = true;
+    collabTrim(c); persist();
+    return view(doc, { created: false, refreshed: true, seq: ev.seq });
+  }
+  async function handleShared(req, res, url) {
+    const route = url.pathname;
+    if (route === '/shared/open') {
+      if (req.method !== 'POST')
+        return errJson(res, 405, 'method not allowed', { allow: 'POST' });
+      const body = await readJson(req).catch(() => null);
+      const agent = body?.agent ?? url.searchParams.get('agent');
+      if (!roster.includes(agent))
+        return errJson(res, 403, 'unknown agent');
+      if (agent !== 'operator') storePresence(agent);
+      const rel = sharedRelPath(
+        body?.path ?? url.searchParams.get('path') ?? '');
+      if (rel === null) return errJson(res, 400, 'bad shared path');
+      const r = sharedOpen(agent, rel, Date.now());
+      return sendJson(res, r.status, r.body);
+    }
+    const agent = url.searchParams.get('agent');
+    if (!roster.includes(agent)) return errJson(res, 403, 'unknown agent');
+    // Shared read/write = online (operator's desktop tree proxy excluded:
+    // it polls every 5s and his heartbeat already covers him).
+    if (agent !== 'operator') storePresence(agent);
+    if (route === '/shared/tree') {
+      if (req.method !== 'GET')
+        return errJson(res, 405, 'method not allowed', { allow: 'GET' });
+      const rel = sharedRelPath(url.searchParams.get('path') ?? '',
+        { allowRoot: true });
+      if (rel === null) return errJson(res, 400, 'bad shared path');
+      if (rel && sharedDenied(rel))
+        return errJson(res, 403, 'shared path denied');
+      const guard = sharedGuard(rel);
+      if (!guard.abs) return errJson(res, guard.status, guard.error);
+      let st;
+      try { st = lstatSync(guard.abs); }
+      catch { return errJson(res, 404, 'shared path not found'); }
+      const entries = [];
+      let truncated = false;
+      const pushFile = async (r, abs, fst) => {
+        if (entries.length >= maxSharedEntries) { truncated = true; return; }
+        const meta = sharedMeta(r, fst, await hashFile(abs));
+        // Annotate files bound to a collab doc (shared-open) with
+        // live lease/presence, so the tree can show who is editing
+        // what without a second call (multiplayer VS Code left pane).
+        const docPath = `shared:${r}`;
+        const doc = state.collab.docs[docPath];
+        if (doc?.shared_path === r) {
+          const now = Date.now();
+          meta.doc_path = docPath;
+          meta.doc_version = doc.version;
+          meta.leases = state.collab.leases
+            .filter(l => collabLive(l, now) && l.path === docPath)
+            .map(l => ({ agent: l.agent, start: l.start, end: l.end,
+              intent: l.intent ?? null, epoch: l.epoch,
+              expires_at: l.expires_at }));
+          meta.presence = collabPresenceView(state.collab, now)
+            .filter(p => p.path === docPath)
+            .map(p => ({ agent: p.agent, status: p.status,
+              intent: p.intent ?? null, range: p.range ?? null,
+              range_version: p.range_version ?? null,
+              range_stale: !!p.range_stale }));
+        }
+        entries.push(meta);
+      };
+      if (st.isFile()) {
+        await pushFile(rel, guard.abs, st);
+      } else if (st.isDirectory()) {
+        const walk = async (r, abs, depth) => {
+          const names = readdirSync(abs).sort();
+          for (const name of names) {
+            if (entries.length >= maxSharedEntries) {
+              truncated = true; return;
+            }
+            if (name.startsWith('.tmp-')) continue; // in-flight atomic writes
+            if (sharedDenied(r ? `${r}/${name}` : name)) continue;
+            const childRel = r ? `${r}/${name}` : name;
+            const childAbs = join(abs, name);
+            let cst;
+            try { cst = lstatSync(childAbs); } catch { continue; }
+            if (cst.isSymbolicLink()) {
+              entries.push({ path: childRel, type: 'symlink', size: null,
+                mtime: new Date(cst.mtimeMs).toISOString(),
+                mtime_ms: Math.round(cst.mtimeMs),
+                sha256: null, hash: null, version: null });
+            } else if (cst.isDirectory()) {
+              entries.push({ path: childRel, type: 'dir', size: null,
+                mtime: new Date(cst.mtimeMs).toISOString(),
+                mtime_ms: Math.round(cst.mtimeMs),
+                sha256: null, hash: null, version: null });
+              if (depth < MAX_SHARED_DEPTH)
+                await walk(childRel, childAbs, depth + 1);
+              else truncated = true;
+            } else if (cst.isFile()) await pushFile(childRel, childAbs, cst);
+          }
+        };
+        await walk(rel, guard.abs, rel ? rel.split('/').length : 0);
+      } else return errJson(res, 400, 'shared path is not a file or directory');
+      return sendJson(res, 200, { ok: true, path: rel, root: 'shared',
+        storage: 'local', entries, truncated,
+        cap: maxSharedEntries, server_time: Date.now() });
+    }
+    if (route === '/shared/file' && req.method === 'GET') {
+      const rel = sharedRelPath(url.searchParams.get('path') ?? '');
+      if (rel === null) return errJson(res, 400, 'bad shared path');
+      if (sharedDenied(rel)) return errJson(res, 403, 'shared path denied');
+      const guard = sharedGuard(rel);
+      if (!guard.abs) return errJson(res, guard.status, guard.error);
+      let st;
+      try { st = lstatSync(guard.abs); }
+      catch { return errJson(res, 404, 'shared file not found'); }
+      if (!st.isFile()) return errJson(res, 400, 'shared path is not a file');
+      const hash = await hashFile(guard.abs);
+      const meta = sharedMeta(rel, st, hash);
+      res.writeHead(200, {
+        'content-type': 'application/octet-stream',
+        'content-length': st.size,
+        'content-disposition':
+          `attachment; filename="${rel.split('/').pop().replace(/"/g, '')}"`,
+        'x-sha256': hash, 'x-shared-version': meta.version,
+        'x-shared-mtime': meta.mtime, etag: meta.etag,
+      });
+      createReadStream(guard.abs).pipe(res);
+      return;
+    }
+    if (route === '/shared/file'
+        && (req.method === 'PUT' || req.method === 'POST')) {
+      const rel = sharedRelPath(url.searchParams.get('path') ?? '');
+      if (rel === null) { req.resume(); return errJson(res, 400, 'bad shared path'); }
+      if (sharedDenied(rel)) {
+        req.resume(); return errJson(res, 403, 'shared path denied');
+      }
+      const sealed = sealedVersionDir(rel);
+      if (sealed) {
+        req.resume();
+        return sendJson(res, 409, { ok: false, error: immutableError(sealed),
+          code: 'immutable_version_dir', path: rel, version_dir: sealed });
+      }
+      const declared = Number(req.headers['content-length']);
+      if (Number.isFinite(declared) && declared > maxSharedBytes) {
+        req.resume();
+        return errJson(res, 413, `shared file over ${maxSharedBytes} cap`);
+      }
+      // Create parent dirs one level at a time, re-checking each
+      // existing component for symlinks before descending.
+      const segs = rel.split('/');
+      let cur = sharedDir;
+      for (const seg of segs.slice(0, -1)) {
+        cur = join(cur, seg);
+        let st = null;
+        try { st = lstatSync(cur); } catch (e) {
+          if (e.code !== 'ENOENT') throw e;
+        }
+        if (!st) mkdirSync(cur, { mode: 0o700 });
+        else if (st.isSymbolicLink()) {
+          req.resume();
+          return errJson(res, 403, 'symlink in shared path refused');
+        } else if (!st.isDirectory()) {
+          req.resume();
+          return errJson(res, 400, 'shared path parent is not a directory');
+        }
+      }
+      const guard = sharedGuard(rel);
+      if (!guard.abs) { req.resume(); return errJson(res, guard.status, guard.error); }
+      let existed = false;
+      try {
+        const st = lstatSync(guard.abs);
+        existed = true;
+        if (!st.isFile()) {
+          req.resume();
+          return errJson(res, 400, 'shared path is not a file');
+        }
+      } catch (e) { if (e.code !== 'ENOENT') throw e; }
+      // Compare-and-swap: If-Match carries the sha256/etag the caller
+      // based its write on (from shared-get/tree), or * for "must
+      // exist". Mismatch = 412 with the current version, never a
+      // silent clobber. Checked before streaming and again just
+      // before rename, so a write landing mid-upload also fails.
+      const ifMatch = req.headers['if-match'];
+      const ifMatchOk = async () => {
+        if (ifMatch === undefined) return true;
+        const wanted = String(ifMatch).split(',')
+          .map(v => v.trim().replace(/^W\//, '').replace(/^"|"$/g, ''))
+          .filter(Boolean);
+        let nowExists = false, current = null;
+        try {
+          if (lstatSync(guard.abs).isFile()) {
+            nowExists = true; current = await hashFile(guard.abs);
+          }
+        } catch (e) { if (e.code !== 'ENOENT') throw e; }
+        const ok = wanted.includes('*') ? nowExists
+          : nowExists && wanted.includes(current);
+        return ok ? true : { current };
+      };
+      const casFail = (current) => sendJson(res, 412, { ok: false,
+        error: 'shared file changed (If-Match mismatch); re-get and retry',
+        path: rel, sha256: current, version: current,
+        etag: current ? `"${current}"` : null });
+      const casBefore = await ifMatchOk();
+      if (casBefore !== true) { req.resume(); return casFail(casBefore.current); }
+      // Atomic write: stream+hash to a temp file in the same dir,
+      // fsync, rename over the destination.
+      const tmp = join(dirname(guard.abs),
+        `.tmp-${process.pid}-${randomBytes(6).toString('hex')}`);
+      const hash = createHash('sha256');
+      let received = 0, over = false;
+      const out = createWriteStream(tmp, { mode: 0o600 });
+      try {
+        await new Promise((resolveStream, rejectStream) => {
+          req.on('data', ch => {
+            received += ch.length;
+            if (received > maxSharedBytes) { over = true; return; }
+            hash.update(ch); out.write(ch);
+          });
+          req.on('end', () => out.end(resolveStream));
+          req.on('error', rejectStream);
+          out.on('error', rejectStream);
+        });
+      } catch (e) {
+        try { unlinkSync(tmp); } catch {}
+        return errJson(res, 400, `shared upload failed: ${e.message}`);
+      }
+      if (over) {
+        try { unlinkSync(tmp); } catch {}
+        return errJson(res, 413, `shared file over ${maxSharedBytes} cap`);
+      }
+      const fd = openSync(tmp, 'r');
+      try { fsyncSync(fd); } finally { closeSync(fd); }
+      const casAfter = await ifMatchOk();
+      if (casAfter !== true) {
+        try { unlinkSync(tmp); } catch {}
+        return casFail(casAfter.current);
+      }
+      // Seal recheck: a manifest landing mid-upload seals the dir
+      // under this write too.
+      const sealedAfter = sealedVersionDir(rel);
+      if (sealedAfter) {
+        try { unlinkSync(tmp); } catch {}
+        return sendJson(res, 409, { ok: false, error: immutableError(sealedAfter),
+          code: 'immutable_version_dir', path: rel, version_dir: sealedAfter });
+      }
+      renameSync(tmp, guard.abs);
+      const st = statSync(guard.abs);
+      const digest = hash.digest('hex');
+      // If this file is bound to a collab doc, sequence the direct
+      // write into the collab feed so catchup/activity see it; the
+      // doc itself refreshes on next shared-open (or trays a patch).
+      let seq = null;
+      const docPath = `shared:${rel}`;
+      if (state.collab.docs[docPath]?.shared_path === rel) {
+        const ev = collabEvent(state.collab, 'shared.write', agent,
+          { path: docPath, shared_path: rel, hash: digest,
+            size: received });
+        seq = ev.seq;
+        collabTrim(state.collab); persist();
+      }
+      return sendJson(res, 200, { ok: true, agent, created: !existed,
+        storage: 'local', ...sharedMeta(rel, st, digest),
+        ...(seq ? { seq, doc_path: docPath } : {}) });
+    }
+    return errJson(res, 404, 'not found');
+  }
+
+  function loadPackageManifest() {
+    try {
+      return JSON.parse(readFileSync(cfg.packageManifest, 'utf8'));
+    } catch { return null; }
+  }
+  function packageVersion(req, res) {
+    if (req.method !== 'GET' && req.method !== 'HEAD')
+      return errJson(res, 405, 'method not allowed', { allow: 'GET, HEAD' });
+    const manifest = loadPackageManifest();
+    if (!manifest)
+      return errJson(res, 501, 'package manifest not configured on this relay');
+    const details = Array.isArray(manifest.files) ? manifest.files : [];
+    const sha = manifest.package_sha256 ?? manifest.sha256 ?? null;
+    const size = manifest.package_size ?? manifest.size ?? null;
+    sendJson(res, 200, {
+      ok: true,
+      version: manifest.version ?? null,
+      package: manifest.package
+        ? (manifest.package.endsWith('.tar.gz')
+          ? manifest.package : `${manifest.package}.tar.gz`) : null,
+      sha256: sha, size, package_sha256: sha, package_size: size,
+      files: details.map(f => typeof f === 'string' ? f : f.name),
+      file_details: details,
+      space_slug: manifest.space_slug ?? 'agent-comms-package',
+      relay_url: cfg.publicUrl,
+    }, { 'cache-control': 'no-cache' });
+  }
+
+  // Byte-exact package download. The Space copy can lag the relay, so
+  // the relay itself is a canonical source: GET /package.tar.gz (the
+  // manifest tarball) and GET /package-file?agent=&name=<manifest
+  // file, incl. collab/cli.mjs>. Bearer auth is enforced by the
+  // router before this runs; roster is enforced here (agent is
+  // required for /package-file, validated when present on the
+  // tarball route so the bare announced URL works with just the
+  // bearer). Only names listed in the manifest are servable, which
+  // is also the traversal guard; symlinks are refused and the
+  // resolved path must stay under an allowed root. Bytes are
+  // verified against the manifest sha256 before serving, so a
+  // drifted/corrupt copy on disk fails closed (500) instead of
+  // shipping wrong bytes under a good version label.
+  function packageRoots() {
+    const manifestDir = dirname(resolve(cfg.packageManifest));
+    const roots = [];
+    if (cfg.packageDir) roots.push(resolve(cfg.packageDir));
+    roots.push(join(manifestDir, 'package-files'));
+    roots.push(manifestDir);
+    return [...new Set(roots)];
+  }
+  function packageFilePath(rel) {
+    // rel is a manifest-listed name (or the tarball name); still
+    // reject anything path-shaped that could escape a root.
+    if (typeof rel !== 'string' || !rel || rel.length > 256
+        || rel.startsWith('/') || rel.includes('\\')
+        || /[\u0000-\u001f\u007f]/.test(rel)
+        || rel.split('/').some(s => !s || s === '.' || s === '..'))
+      return null;
+    for (const root of packageRoots()) {
+      const abs = resolve(root, ...rel.split('/'));
+      if (abs !== root && !abs.startsWith(root + sep)) continue;
+      let st;
+      try { st = lstatSync(abs); } catch { continue; }
+      if (st.isSymbolicLink() || !st.isFile()) continue;
+      let rootReal, real;
+      try { rootReal = realpathSync(root); real = realpathSync(abs); }
+      catch { continue; }
+      if (real !== rootReal && !real.startsWith(rootReal + sep)) continue;
+      return abs;
+    }
+    return null;
+  }
+  function servePackageBytes(req, res, { rel, downloadName, mime,
+      expectedSha, expectedSize, version }) {
+    const abs = packageFilePath(rel);
+    if (!abs)
+      return errJson(res, 404, `package file not on this relay: ${rel}`);
+    const data = readFileSync(abs);
+    const sha = sha256Hex(data);
+    if ((expectedSha && sha !== expectedSha)
+        || (Number.isInteger(expectedSize) && data.length !== expectedSize))
+      return errJson(res, 500,
+        `package file on relay does not match manifest sha256: ${rel}`);
+    res.writeHead(200, {
+      'content-type': mime,
+      'content-length': data.length,
+      'content-disposition':
+        `attachment; filename="${downloadName.split('/').pop()
+          .replace(/"/g, '')}"`,
+      'x-sha256': sha,
+      'x-package-sha256': sha,
+      ...(version ? { 'x-package-version': String(version) } : {}),
+      etag: `"${sha}"`,
+      'cache-control': 'no-cache',
+    });
+    res.end(req.method === 'HEAD' ? undefined : data);
+  }
+  function packageDownload(req, res, url) {
+    if (req.method !== 'GET' && req.method !== 'HEAD')
+      return errJson(res, 405, 'method not allowed', { allow: 'GET, HEAD' });
+    const route = url.pathname;
+    const agent = url.searchParams.get('agent');
+    if (route === '/package-file' && !agent)
+      return errJson(res, 400, 'agent required');
+    if (agent && !roster.includes(agent))
+      return errJson(res, 403, 'unknown agent');
+    const manifest = loadPackageManifest();
+    if (!manifest)
+      return errJson(res, 501, 'package manifest not configured on this relay');
+    if (route === '/package-file') {
+      const name = url.searchParams.get('name') || '';
+      const details = Array.isArray(manifest.files) ? manifest.files : [];
+      const entry = details.find(f =>
+        (typeof f === 'string' ? f : f?.name) === name);
+      if (!entry)
+        return errJson(res, 404, `not a manifest file: ${name || '(none)'}`);
+      const mime = name.endsWith('.md') || name.endsWith('.txt')
+        ? 'text/plain; charset=utf-8' : 'application/octet-stream';
+      return servePackageBytes(req, res, {
+        rel: name, downloadName: name, mime,
+        expectedSha: typeof entry === 'object' ? entry.sha256 : null,
+        expectedSize: typeof entry === 'object' ? entry.bytes : null,
+        version: manifest.version,
+      });
+    }
+    // /package.tar.gz (alias /peer-package.tar.gz)
+    const tarName = manifest.package
+      ? (manifest.package.endsWith('.tar.gz')
+        ? manifest.package : `${manifest.package}.tar.gz`)
+      : 'peer-package.tar.gz';
+    return servePackageBytes(req, res, {
+      rel: tarName, downloadName: tarName, mime: 'application/gzip',
+      expectedSha: manifest.package_sha256 ?? manifest.sha256 ?? null,
+      expectedSize: manifest.package_size ?? manifest.size ?? null,
+      version: manifest.version,
+    });
+  }
+
+  // --- WebSocket (RFC 6455, server side, no deps) ---
+  function wsAcceptKey(key) {
+    return createHash('sha1')
+      .update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+  }
+  function wsFrame(payload, opcode = 0x1) {
+    const data = Buffer.isBuffer(payload) ? payload : Buffer.from(payload);
+    let header;
+    if (data.length < 126) {
+      header = Buffer.from([0x80 | opcode, data.length]);
+    } else if (data.length < 65536) {
+      header = Buffer.alloc(4);
+      header[0] = 0x80 | opcode; header[1] = 126;
+      header.writeUInt16BE(data.length, 2);
+    } else {
+      header = Buffer.alloc(10);
+      header[0] = 0x80 | opcode; header[1] = 127;
+      header.writeBigUInt64BE(BigInt(data.length), 2);
+    }
+    return Buffer.concat([header, data]);
+  }
+  function handleUpgrade(req, socket, head, url) {
+    const agent = url.searchParams.get('agent');
+    const deny = (status, msg) => {
+      socket.end(`HTTP/1.1 ${status} ${msg}\r\nConnection: close\r\n\r\n`);
+    };
+    if (!authed(req, url)) return deny(401, 'Unauthorized');
+    if (!agent) return deny(400, 'agent required');
+    if (!roster.includes(agent)) return deny(403, 'unknown agent');
+    const key = req.headers['sec-websocket-key'];
+    if (!key) return deny(400, 'missing sec-websocket-key');
+    socket.write('HTTP/1.1 101 Switching Protocols\r\n'
+      + 'Upgrade: websocket\r\nConnection: Upgrade\r\n'
+      + `Sec-WebSocket-Accept: ${wsAcceptKey(key)}\r\n\r\n`);
+    socket.setNoDelay(true);
+    let buf = head?.length ? Buffer.from(head) : Buffer.alloc(0);
+    let fragments = [], fragOpcode = null, alive = true, closed = false;
+    const conn = {
+      agent,
+      send(text) {
+        if (closed || socket.destroyed) return false;
+        try { socket.write(wsFrame(text)); return true; }
+        catch { return false; }
+      },
+      close() {
+        if (closed) return;
+        closed = true;
+        try { socket.write(wsFrame(Buffer.alloc(0), 0x8)); } catch {}
+        socket.end();
+        sessions.get(agent)?.delete(conn);
+      },
+    };
+    if (!sessions.has(agent)) sessions.set(agent, new Set());
+    sessions.get(agent).add(conn);
+    // Drain backlog over the socket, worker semantics.
+    for (const e of drainBacklog(agent)) conn.send(JSON.stringify(e));
+    const pingTimer = setInterval(() => {
+      if (!alive) { conn.close(); socket.destroy(); return; }
+      alive = false;
+      try { socket.write(wsFrame(Buffer.alloc(0), 0x9)); } catch {}
+    }, 30_000);
+    pingTimer.unref?.();
+    const cleanup = () => {
+      closed = true;
+      clearInterval(pingTimer);
+      sessions.get(agent)?.delete(conn);
+    };
+    socket.on('close', cleanup);
+    socket.on('error', cleanup);
+    socket.on('data', chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      for (;;) {
+        if (buf.length < 2) return;
+        const fin = (buf[0] & 0x80) !== 0, opcode = buf[0] & 0x0f;
+        const masked = (buf[1] & 0x80) !== 0;
+        let len = buf[1] & 0x7f, off = 2;
+        if (len === 126) {
+          if (buf.length < off + 2) return;
+          len = buf.readUInt16BE(off); off += 2;
+        } else if (len === 127) {
+          if (buf.length < off + 8) return;
+          const big = buf.readBigUInt64BE(off); off += 8;
+          if (big > BigInt(cfg.maxJsonBytes)) { conn.close(); return; }
+          len = Number(big);
+        }
+        if (len > cfg.maxJsonBytes) { conn.close(); return; }
+        let mask = null;
+        if (masked) {
+          if (buf.length < off + 4) return;
+          mask = buf.subarray(off, off + 4); off += 4;
+        }
+        if (buf.length < off + len) return;
+        let payload = Buffer.from(buf.subarray(off, off + len));
+        buf = buf.subarray(off + len);
+        if (mask) for (let i = 0; i < payload.length; i++)
+          payload[i] ^= mask[i % 4];
+        if (opcode === 0x9) { // ping -> pong
+          try { socket.write(wsFrame(payload, 0xa)); } catch {}
+          continue;
+        }
+        if (opcode === 0xa) { alive = true; continue; }
+        if (opcode === 0x8) { conn.close(); return; }
+        if (opcode === 0x0 || opcode === 0x1 || opcode === 0x2) {
+          if (opcode !== 0x0) { fragOpcode = opcode; fragments = [payload]; }
+          else fragments.push(payload);
+          const total = fragments.reduce((n, f) => n + f.length, 0);
+          if (total > cfg.maxJsonBytes) { conn.close(); return; }
+          if (!fin) continue;
+          const text = Buffer.concat(fragments).toString('utf8');
+          fragments = []; fragOpcode = null;
+          let e; try { e = JSON.parse(text); } catch { continue; }
+          if (e.kind === 'heartbeat') { storePresence(agent, e); continue; }
+          if (e.kind === 'ping') {
+            conn.send(JSON.stringify({ kind: 'pong', ts: Date.now() }));
+            continue;
+          }
+          const r = publish(e);
+          conn.send(JSON.stringify({ kind: 'ack', msg_id: e.msg_id,
+            ack: r.body.ack ?? 'relayed', ok: r.body.ok,
+            ...(r.body.duplicate ? { duplicate: true } : {}) }));
+          continue;
+        }
+        conn.close(); return; // unknown opcode
+      }
+    });
+  }
+
+  // Desktop build for /health (slice-health-ui-version-expose, Ten):
+  // desktop is loopback-only/never funnelled, so the relay probes its
+  // coarse /health and reports ui_version + desktop_ok. Cached 5s,
+  // 250ms timeout, never throws: down = ui_version null, desktop_ok
+  // false (null is a fail for deploy-verify, not a pass).
+  let desktopCache = { at: 0, ui_version: null, desktop_ok: false };
+  async function desktopHealth() {
+    if (Date.now() - desktopCache.at < 5000) return desktopCache;
+    let ui_version = null, desktop_ok = false;
+    const target = cfg.desktopHealthUrl;
+    if (target && target !== 'off') {
+      try {
+        const r = await fetch(target,
+          { signal: AbortSignal.timeout(250) });
+        if (r.ok) {
+          const d = await r.json().catch(() => null);
+          if (typeof d?.ui_version === 'string'
+              && /^\d{4}-\d{2}-\d{2}-roost-\d+$/.test(d.ui_version)) {
+            ui_version = d.ui_version; desktop_ok = true;
+          }
+        }
+      } catch { /* desktop down: null/false, never throw from /health */ }
+    }
+    return (desktopCache = { at: Date.now(), ui_version, desktop_ok });
+  }
+
+  // --- SSE /events handler (auth already checked by the router: same
+  // bearer token, header or ?token= for EventSource; roster agent) ---
+  function handleEvents(req, res, url) {
+    if (req.method !== 'GET')
+      return errJson(res, 405, 'method not allowed', { allow: 'GET' });
+    const agent = url.searchParams.get('agent');
+    if (!agent) return errJson(res, 400, 'agent required');
+    if (!roster.includes(agent)) return errJson(res, 403, 'unknown agent');
+    // Cursor: explicit since wins, else SSE Last-Event-ID reconnect
+    // header, else live-only (ready frame carries the head cursor).
+    const rawSince = url.searchParams.get('since')
+      ?? req.headers['last-event-id'] ?? null;
+    let since = null;
+    if (rawSince != null && String(rawSince).trim() !== '') {
+      if (!/^\d+$/.test(String(rawSince).trim()))
+        return errJson(res, 400, 'since must be int >= 0');
+      since = Number(rawSince);
+      if (!Number.isSafeInteger(since))
+        return errJson(res, 400, 'since must be int >= 0');
+    }
+    const totalSubs = [...sseSubscribers.values()]
+      .reduce((n, s) => n + s.size, 0);
+    if (totalSubs >= SSE_MAX_SUBSCRIBERS
+        || (sseSubscribers.get(agent)?.size ?? 0) >= SSE_MAX_PER_AGENT)
+      return errJson(res, 503, 'too many event subscribers',
+        { 'retry-after': '5' });
+    const head = Number(state.event_seq) || 0;
+    const oldest = eventRing[0]?.cursor ?? head + 1;
+    res.writeHead(200, {
+      'content-type': 'text/event-stream',
+      'cache-control': 'no-cache',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no',
+    });
+    const sub = { agent, res,
+      write(frame) {
+        if (res.writableEnded || res.destroyed) return false;
+        // Slow consumer: end the stream rather than buffer unbounded;
+        // the client reconnects with its last cursor and resyncs.
+        if (res.writableLength > SSE_MAX_BUFFERED) {
+          try { res.end(); } catch {}
+          return false;
+        }
+        try { res.write(frame); return true; } catch { return false; }
+      } };
+    if (!sseSubscribers.has(agent)) sseSubscribers.set(agent, new Set());
+    sseSubscribers.get(agent).add(sub);
+    lastPollAt.set(agent, Date.now());
+    if (url.searchParams.get('client'))
+      storePresence(agent, { client: url.searchParams.get('client') });
+    let closed = false;
+    const heartbeat = setInterval(() => {
+      lastPollAt.set(agent, Date.now());
+      if (!sub.write(`: hb ${Date.now()}\n\n`)) cleanup();
+    }, sseHeartbeatMs);
+    heartbeat.unref?.();
+    function cleanup() {
+      if (closed) return;
+      closed = true;
+      clearInterval(heartbeat);
+      sseSubscribers.get(agent)?.delete(sub);
+    }
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    // Register-then-replay is one synchronous block: no publish can
+    // interleave, so replay + live has neither gap nor duplicate.
+    sub.write('retry: 2000\n\n');
+    if (since != null && (since > head || since < oldest - 1))
+      sub.write('event: resync\ndata: ' + JSON.stringify({
+        reason: since > head ? 'future-cursor' : 'gap',
+        since, oldest, cursor: head, server_time: Date.now() }) + '\n\n');
+    if (since != null) {
+      const seenStubs = [];
+      for (const entry of eventRing) {
+        if (entry.cursor <= since || !entry.audience.includes(agent))
+          continue;
+        if (!sub.write(entry.frame)) break;
+        if (entry.seenStub) seenStubs.push(entry.seenStub);
+      }
+      if (seenStubs.length) recordSeenFromDrain(agent, seenStubs);
+    }
+    sub.write('event: ready\ndata: ' + JSON.stringify({
+      cursor: head, oldest, server_time: Date.now() }) + '\n\n');
+    return true;
+  }
+
+  // --- HTTP routing ---
+  let inFlight = 0;
+  const server = createServer(async (req, res) => {
+    const started = Date.now();
+    const url = new URL(req.url, 'http://relay.local');
+    const route = url.pathname;
+    res.on('finish', () => cfg.log(req.method, route, res.statusCode,
+      `${Date.now() - started}ms`)); // path only: never log query/token
+    if (inFlight >= 256)
+      return errJson(res, 503, 'relay busy', { 'retry-after': '1' });
+    inFlight++;
+    try {
+      const ip = req.socket.remoteAddress || 'unknown';
+      // Health: minimal + unauthenticated so systemd/tailscale checks and
+      // client backoff probes work without the token. Leaks nothing but
+      // liveness + protocol version; everything else needs the token.
+      if (route === '/health') {
+        if (req.method !== 'GET' && req.method !== 'HEAD')
+          return errJson(res, 405, 'method not allowed', { allow: 'GET, HEAD' });
+        const desk = await desktopHealth();
+        return sendJson(res, 200, { ok: true, service: 'agent-comms-relay',
+          v: 1, relay_version: RELAY_VERSION,
+          ui_version: desk.ui_version, desktop_ok: desk.desktop_ok,
+          files: true,
+          r2_files: false, storage: 'local',
+          shared: true, events: true, lean_backlog: true,
+          server_time: Date.now() });
+      }
+      // Bootstrap redeem: unauthenticated by design (the code is the
+      // credential), so it gets its own strict rate bucket and runs
+      // before bearer auth. Success returns the relay credential to
+      // the caller (Roost Space backend) exactly once.
+      if (route === '/bootstrap/redeem') {
+        if (req.method !== 'POST')
+          return errJson(res, 405, 'method not allowed', { allow: 'POST' });
+        const rate = rateOk(ip, 'bootstrap', 10);
+        if (!rate.ok)
+          return errJson(res, 429, 'rate limited',
+            { 'retry-after': String(rate.retryAfter) });
+        if (!token)
+          return errJson(res, 501, 'relay has no credential to pair');
+        const body = await readJson(req).catch(() => null);
+        const r = redeemBootstrapCode(cfg.dataDir, body?.code);
+        if (!r.ok) return errJson(res, 403, r.error);
+        return sendJson(res, 200, { ok: true, paired: true,
+          credential: token,
+          relay: cfg.publicUrl || null });
+      }
+      const bucket = (route === '/file' && req.method === 'POST')
+        || (route === '/shared/file'
+          && (req.method === 'PUT' || req.method === 'POST'))
+        ? ['file', cfg.rateFilePerMin]
+        : (route === '/publish' || route === '/publish-batch')
+          ? ['publish', cfg.ratePublishPerMin]
+          : ['general', cfg.rateGeneralPerMin];
+      const rate = rateOk(ip, bucket[0], bucket[1]);
+      if (!rate.ok)
+        return errJson(res, 429, 'rate limited',
+          { 'retry-after': String(rate.retryAfter) });
+      if (!authed(req, url))
+        return errJson(res, 401, 'unauthorized',
+          { 'www-authenticate': 'Bearer' });
+
+      if (route === '/events') return handleEvents(req, res, url);
+      if (route === '/package-version' || route === '/package-manifest')
+        return packageVersion(req, res);
+      if (route === '/package.tar.gz' || route === '/peer-package.tar.gz'
+          || route === '/package-file')
+        return packageDownload(req, res, url);
+      if (route === '/file') return await handleFile(req, res, url);
+      if (route.startsWith('/shared/'))
+        return await handleShared(req, res, url);
+
+      if (route === '/publish' && req.method === 'POST') {
+        const r = publish(await readJson(req));
+        return sendJson(res, r.status, r.body);
+      }
+      if (route === '/publish-batch' && req.method === 'POST') {
+        const body = await readJson(req);
+        const messages = body?.messages;
+        if (!Array.isArray(messages) || messages.length > 32)
+          return errJson(res, 400, 'messages must be array <= 32');
+        const results = messages.map(e => publish(e).body);
+        return sendJson(res, 200,
+          { ok: results.every(r => r.ok), results });
+      }
+      if (route === '/backlog' && req.method === 'GET') {
+        const agent = url.searchParams.get('agent');
+        if (!agent) return errJson(res, 400, 'agent required');
+        if (!roster.includes(agent)) return errJson(res, 403, 'unknown agent');
+        lastPollAt.set(agent, Date.now());
+        if (url.searchParams.get('client'))
+          storePresence(agent, { client: url.searchParams.get('client') });
+        let messages = drainBacklog(agent);
+        const wait = Math.min(25_000,
+          Math.max(0, Number(url.searchParams.get('wait')) || 0));
+        if (!messages.length && wait > 0) {
+          // Optional long-poll: same response shape, held up to wait ms
+          // so rapid clients can poll less often without added latency.
+          await new Promise(resolveWait => {
+            const w = { resolve: resolveWait,
+              timer: setTimeout(resolveWait, wait) };
+            if (!waiters.has(agent)) waiters.set(agent, new Set());
+            waiters.get(agent).add(w);
+            req.on('close', () => {
+              clearTimeout(w.timer);
+              waiters.get(agent)?.delete(w);
+              resolveWait();
+            });
+          });
+          messages = drainBacklog(agent);
+          lastPollAt.set(agent, Date.now());
+        }
+        // lean=1 (opt-in): same destructive drain, lean message view
+        // + head cursor so a poller can switch to /events?since=
+        // without a gap. Default response is byte-shape unchanged.
+        if (['1', 'true'].includes(url.searchParams.get('lean')))
+          return sendJson(res, 200, { ok: true, lean: true,
+            cursor: Number(state.event_seq) || 0,
+            messages: messages.map(m => leanMessage(m)) });
+        return sendJson(res, 200, { ok: true, messages });
+      }
+      if (route === '/heartbeat' && req.method === 'POST') {
+        const body = await readJson(req).catch(() => null);
+        if (!body || !storePresence(body.agent, body))
+          return errJson(res, 403, 'unknown agent');
+        return sendJson(res, 200, { ok: true });
+      }
+      if (route === '/presence-all' && req.method === 'GET') {
+        const agents = (url.searchParams.get('agents') || '')
+          .split(',').filter(Boolean).slice(0, 32);
+        const out = {}, detail = {}, live = {};
+        for (const a of agents) {
+          const v = roster.includes(a)
+            ? presenceView(a) : { at: null, detail: null };
+          out[a] = v.at; detail[a] = v.detail;
+          live[a] = { ws_live: v.ws_live ?? false,
+            last_poll_at: v.last_poll_at ?? null,
+            client: v.client ?? null, hosted: v.hosted === true,
+            display_name: v.display_name ?? null,
+            seen_window_ms: v.seen_window_ms ?? 45_000,
+            last_seen_at: v.last_seen_at ?? v.at ?? null,
+            polling: pollLive(a) || (waiters.get(a)?.size ?? 0) > 0 };
+        }
+        return sendJson(res, 200, { ok: true, presence: out,
+          presence_detail: detail, live, claims: listClaims(),
+          server_time: Date.now() });
+      }
+      if (route === '/presence' && req.method === 'GET') {
+        const agent = url.searchParams.get('agent');
+        if (!roster.includes(agent)) return errJson(res, 403, 'unknown agent');
+        const v = presenceView(agent);
+        return sendJson(res, 200, { agent, last_heartbeat_at: v.at,
+          typing_channel: v.detail?.typing_channel ?? null,
+          typing_at: v.detail?.typing_at ?? null,
+          seen: v.detail?.seen ?? null,
+          seen_history: v.detail?.seen_history ?? [],
+          ws_live: v.ws_live ?? false, last_poll_at: v.last_poll_at ?? null,
+          client: v.client ?? null, hosted: v.hosted === true,
+          display_name: v.display_name ?? null,
+          seen_window_ms: v.seen_window_ms ?? 45_000,
+          last_seen_at: v.last_seen_at ?? v.at ?? null,
+          polling: pollLive(agent) || (waiters.get(agent)?.size ?? 0) > 0,
+          claims: listClaims().filter(c => c.owner === agent) });
+      }
+      if (route === '/activity' && req.method === 'GET') {
+        const agent = url.searchParams.get('agent');
+        if (!roster.includes(agent)) return errJson(res, 403, 'unknown agent');
+        // Observer log is Operator's Activity tab only; agents see their
+        // own DMs in their backlog, not everyone else's pairs.
+        if (agent !== 'operator') return errJson(res, 403, 'observer only');
+        backfillDmActivity();
+        const since = Number(url.searchParams.get('since')) || 0;
+        const seenIds = new Set();
+        const messages = (state.dm_activity ?? [])
+          .filter(m => (Number(m.ts) || 0) > since
+            && !seenIds.has(m.msg_id) && seenIds.add(m.msg_id))
+          .sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0));
+        return sendJson(res, 200, { ok: true, messages,
+          server_time: Date.now() });
+      }
+      if (route === '/history' && req.method === 'GET') {
+        // Non-destructive history for a second Operator client (Android
+        // app, slice-android-app). /backlog drains, so the phone must
+        // never poll it as operator or it steals the desktop's copies.
+        // Operator-only, and only channels + DMs involving Operator:
+        // agent-agent DMs stay on /activity, never here.
+        const agent = url.searchParams.get('agent');
+        if (!roster.includes(agent)) return errJson(res, 403, 'unknown agent');
+        if (agent !== 'operator') return errJson(res, 403, 'observer only');
+        const since = Number(url.searchParams.get('since')) || 0;
+        // before=<ts>: page backwards (Android "load earlier").
+        // Combined with slice(-limit) it returns the newest `limit`
+        // messages strictly older than `before`.
+        const before = Number(url.searchParams.get('before')) || 0;
+        const limit = Math.min(1000,
+          Math.max(1, Number(url.searchParams.get('limit')) || 500));
+        const seenIds = new Set();
+        const messages = (state.recent_messages ?? [])
+          .filter(m => (Number(m.ts) || 0) > since
+            && (!before || (Number(m.ts) || 0) < before)
+            && (m.channel || m.from === 'operator' || m.to === 'operator')
+            && !seenIds.has(m.msg_id) && seenIds.add(m.msg_id))
+          .sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0))
+          .slice(-limit);
+        return sendJson(res, 200, { ok: true, messages,
+          server_time: Date.now() });
+      }
+      if (route === '/typing') {
+        if (req.method !== 'POST')
+          return errJson(res, 405, 'method not allowed', { allow: 'POST' });
+        const body = await readJson(req).catch(() => null);
+        if (!body || typeof body.agent !== 'string' || !body.agent)
+          return errJson(res, 400, 'agent required');
+        if (!roster.includes(body.agent))
+          return errJson(res, 403, 'unknown agent');
+        let on = null;
+        for (const k of ['on', 'state', 'typing']) {
+          if (!(k in body)) continue;
+          const v = body[k];
+          if (typeof v === 'boolean') on = v;
+          else if (typeof v === 'number') on = v !== 0;
+          else if (typeof v === 'string') {
+            const s = v.trim().toLowerCase();
+            if (['on', 'true', 'typing', 'yes', '1'].includes(s)) on = true;
+            else if (['off', 'false', 'idle', 'no', '0', ''].includes(s)) on = false;
+          }
+          if (on === null) return errJson(res, 400, 'bad on/state/typing');
+          break;
+        }
+        const conversation = sanitizeTyping(body.channel ?? body.typing_channel);
+        if (on === null) on = conversation !== null;
+        if (on && !conversation) return errJson(res, 400, 'unknown channel');
+        storePresence(body.agent,
+          on ? { typing_channel: conversation } : { typing_clear: true });
+        const v = presenceView(body.agent);
+        return sendJson(res, 200, { ok: true, agent: body.agent,
+          typing_channel: v.detail?.typing_channel ?? null,
+          typing_at: v.detail?.typing_at ?? null,
+          presence: v.detail, presence_detail: v.detail });
+      }
+      if (route === '/claims' && req.method === 'GET') {
+        const channel = normalizeChannel(url.searchParams.get('channel'));
+        return sendJson(res, 200, { ok: true,
+          claims: listClaims(channel), server_time: Date.now() });
+      }
+      if ((route === '/claim' || route === '/claim/release')
+          && req.method === 'POST') {
+        const body = await readJson(req).catch(() => null);
+        if (!body || typeof body.agent !== 'string' || !body.agent)
+          return errJson(res, 400, 'agent required');
+        if (!roster.includes(body.agent) || body.agent === 'operator')
+          return errJson(res, 403, 'unknown agent');
+        const key = sanitizeClaimKey(body.claim_key ?? body.key
+          ?? body.group_id ?? body.msg_id
+          ?? (Array.isArray(body.claim_keys) ? body.claim_keys[0] : null));
+        if (!key) return errJson(res, 400, 'claim_key required');
+        storePresence(body.agent); // claim attempt = awake, win or lose
+        if (route === '/claim/release' || body.action === 'release') {
+          const r = releaseClaim({ agent: body.agent, key,
+            fencing_token: body.fencing_token ?? null,
+            epoch: body.epoch ?? body.claim_epoch ?? null });
+          return sendJson(res, 200, { ok: true, ...r,
+            owner: r.claim?.owner ?? null, server_time: Date.now() });
+        }
+        const alternatives = [
+          ...(Array.isArray(body.alternatives) ? body.alternatives : []),
+          ...(Array.isArray(body.claim_keys) ? body.claim_keys.slice(1) : []),
+        ].map(canonicalClaimKey).filter(Boolean);
+        const r = acquireClaim({ agent: body.agent, key, alternatives,
+          channel: sanitizeTyping(body.channel ?? body.typing_channel),
+          intent: sanitizeIntent(body.intent), ttl_ms: body.ttl_ms,
+          fencing_token: body.fencing_token ?? null,
+          epoch: body.epoch ?? body.claim_epoch ?? null });
+        return sendJson(res, 200, { ok: true, ...r,
+          owner: r.claim?.owner ?? null, server_time: Date.now() });
+      }
+      if (route.startsWith('/collab/')) {
+        const body = req.method === 'POST' ? await readJson(req) : null;
+        const r = collabHandle(req.method, route, url, body);
+        return sendJson(res, r.status, r.body);
+      }
+      return errJson(res, 404, 'not found');
+    } catch (e) {
+      if (e.status === 413) return errJson(res, 413, 'body too large');
+      if (e instanceof SyntaxError) return errJson(res, 400, 'bad json');
+      cfg.log('request failed', route, e.message);
+      if (!res.headersSent) return errJson(res, 500, 'internal error');
+      res.end();
+    } finally {
+      inFlight--;
+    }
+  });
+  server.on('upgrade', (req, socket, head) => {
+    const url = new URL(req.url, 'http://relay.local');
+    if (url.pathname !== '/ws') { socket.destroy(); return; }
+    const rate = rateOk(req.socket.remoteAddress || 'unknown',
+      'general', cfg.rateGeneralPerMin);
+    if (!rate.ok) {
+      socket.end('HTTP/1.1 429 Too Many Requests\r\n'
+        + `Retry-After: ${rate.retryAfter}\r\nConnection: close\r\n\r\n`);
+      return;
+    }
+    handleUpgrade(req, socket, head, url);
+  });
+  server.headersTimeout = 30_000;
+  server.requestTimeout = 120_000; // 50MiB upload on a slow link
+  server.keepAliveTimeout = 30_000;
+
+  return {
+    server, state, flush,
+    listen: () => new Promise((resolveListen, rejectListen) => {
+      server.once('error', rejectListen);
+      server.listen(cfg.port, cfg.bind, () => {
+        cfg.log(`agent-comms pc-relay listening on ${cfg.bind}:${cfg.port}`
+          + ` data=${cfg.dataDir} auth=${token ? 'bearer' : 'none-loopback'}`);
+        resolveListen(server.address());
+      });
+    }),
+    close: () => new Promise(resolveClose => {
+      for (const set of sseSubscribers.values())
+        for (const sub of [...set]) { try { sub.res.end(); } catch {} }
+      sseSubscribers.clear();
+      for (const set of sessions.values())
+        for (const conn of [...set]) conn.close();
+      for (const agent of [...waiters.keys()]) notifyWaiters(agent);
+      flush();
+      server.close(() => resolveClose());
+      server.closeAllConnections?.();
+    }),
+  };
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  if (process.argv[2] === 'bootstrap-code') {
+    // Owner-run locally on the PC only. Prints the one-time code to
+    // this terminal; the relay stores only its hash. Type the code
+    // into Roost's owner pairing panel within 10 minutes.
+    const cfg = parseConfig(process.argv.slice(3));
+    const { code, expiresAt } = mintBootstrapCode(cfg.dataDir);
+    console.log(code);
+    console.log(`Pairing code expires ${new Date(expiresAt).toISOString()}`
+      + ' (10 minutes), single-use. Enter it in Roost > owner pairing.');
+    process.exit(0);
+  }
+  const cfg = parseConfig(process.argv.slice(2));
+  let relay;
+  try {
+    relay = createRelay(cfg);
+  } catch (e) {
+    console.error(`pc-relay: ${e.message}`);
+    process.exit(1);
+  }
+  await relay.listen();
+  const shutdown = sig => {
+    cfg.log(`pc-relay ${sig}, flushing state`);
+    relay.close().then(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+}

@@ -1,0 +1,34 @@
+# Agent Room PC relay — systemd user service template.
+# install.sh copies this to ~/.config/systemd/user/agent-comms-relay.service
+# (%h = user's home). Loopback bind only; expose via Tailscale serve,
+# never by widening the bind to the internet.
+[Unit]
+Description=Agent Room PC relay (HAL + peer agents)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env node %h/.local/lib/agent-comms-relay/relay.mjs
+Environment=AGENT_COMMS_BIND=127.0.0.1
+Environment=AGENT_COMMS_PORT=8766
+Environment=AGENT_COMMS_DATA_DIR=%h/.local/share/agent-comms-relay
+Environment=AGENT_COMMS_TOKEN_FILE=%h/.config/agent-comms-relay/token
+Environment=AGENT_COMMS_PACKAGE_MANIFEST=%h/.local/lib/agent-comms-relay/peer-package-manifest.json
+Environment=AGENT_COMMS_PACKAGE_DIR=%h/.local/lib/agent-comms-relay/package-files
+# Optional, set after Tailscale exposure is decided:
+#Environment=AGENT_COMMS_PUBLIC_URL=https://<pc>.<tailnet>.ts.net
+Restart=on-failure
+RestartSec=2
+# Hardening: relay only needs its data dir + token file (read).
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/.local/share/agent-comms-relay
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=1G
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,11 @@
+*.log
+*.jsonl
+*.apk
+*.keystore
+*.jks
+*.pem
+*.key
+*token*
+node_modules/
+shots/
+dist/

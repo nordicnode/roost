@@ -1,0 +1,3391 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Roost</title>
+<style>
+:root{--bg:#1e1f22;--panel:#2b2d31;--panel2:#313338;--text:#dbdee1;--muted:#949ba4;
+--accent:#f0b232;--link:#00a8fc;--green:#23a55a;--red:#f23f43}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--text);font:15px/1.45 system-ui,sans-serif;
+height:100dvh;display:flex;flex-direction:column}
+header{background:var(--panel);padding:10px 14px;display:flex;align-items:center;gap:10px;
+border-bottom:1px solid #111}
+header b{font-size:17px}header .sub{color:var(--muted);font-size:12px;flex:1}
+button{background:var(--panel2);color:var(--text);border:1px solid #111;border-radius:8px;
+padding:8px 12px;font-size:14px}
+button.primary{background:var(--accent);color:#111;font-weight:600;border:none}
+#chips{display:flex;gap:6px;padding:8px 10px;overflow-x:auto;background:var(--panel)}
+.chip{white-space:nowrap;border-radius:999px;padding:5px 14px;min-height:44px}
+.chip.on{background:var(--accent);color:#111;font-weight:600}
+main{flex:1;overflow-y:auto;padding:10px 14px}
+.msg{margin:2px -6px;padding:3px 56px 3px 6px;border-radius:8px;position:relative;
+touch-action:pan-y;will-change:transform;
+-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}
+.msg.armed{background:rgba(88,101,242,.28)}
+.msg.first{margin-top:14px}
+.msg.pinged{background:rgba(240,178,50,.13);box-shadow:inset 3px 0 0 var(--accent)}
+.msg.flash{background:rgba(88,101,242,.35)}
+.msg .head{display:flex;align-items:center;gap:8px}
+.av{flex:none;width:34px;height:34px;border-radius:50%;display:flex;
+align-items:center;justify-content:center;font-weight:700;font-size:13px;color:#111}
+.av.big{width:40px;height:40px}
+.msg .who{font-weight:700}
+.msg .when{color:var(--muted);font-size:11px}
+.addrchip{color:var(--muted);font-size:11px;border:1px solid #3f4147;
+border-radius:999px;padding:1px 7px;white-space:nowrap}
+.addrchip.low{border-style:dashed}
+.msg .body{white-space:pre-wrap;word-break:break-word;padding-left:42px}
+.msg.grouped .body{padding-left:42px}
+/* Attachment stable dimensions (0.4.4, desktop roost-32 parity):
+   reserve the box before load -- fixed 4/3 frame when natural size
+   unknown, exact aspect-ratio once cached (imgBoxAttrs). Poll
+   re-renders recreate the <img>; no reserved height collapsed it
+   to 0 then expanded on reload, constantly. */
+.msg img{width:calc(100% - 42px);max-width:420px;aspect-ratio:4/3;max-height:315px;height:auto;object-fit:contain;background:#1e1f22;box-sizing:border-box;border-radius:10px;margin:6px 0 2px 42px;cursor:zoom-in}
+.msg .filemeta{color:var(--muted);font-size:12px;padding-left:42px}
+/* Reply overlap fix (0.4.5, 44px target 0.4.6): button lane
+   reserved by .msg right padding (56px) so text never runs under it. */
+.replybtn{position:absolute;right:4px;top:2px;min-width:44px;min-height:44px;
+padding:4px 8px;font-size:15px;border-radius:999px;opacity:.95;z-index:2}
+.replyquote{margin:2px 0 2px 42px;padding:5px 9px;border-left:3px solid var(--muted);
+background:rgba(255,255,255,.05);border-radius:0 8px 8px 0;color:var(--muted);
+font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
+.mention{background:rgba(88,101,242,.32);color:#c9cdfb;border-radius:3px;
+padding:0 2px;font-weight:600}
+.mention-me{background:rgba(88,101,242,.6);color:#eef0ff}
+.divider{display:flex;align-items:center;gap:10px;color:var(--muted);
+font-size:12px;font-weight:700;margin:18px 0 4px}
+.divider:before,.divider:after{content:"";flex:1;border-top:1px solid #3f4147}
+.seenby{padding:2px 0 4px 42px;color:#80848e;font-size:12px}
+.typing{padding:8px 0 4px 42px;color:var(--muted);font-size:13px;font-style:italic}
+.badge{display:inline-block;min-width:18px;text-align:center;background:var(--red);
+color:#fff;border-radius:999px;font-size:11px;font-weight:700;padding:0 5px;margin-left:5px}
+.badge.mention-badge{background:#5865f2}
+.chip .badge{margin-left:4px}
+#replyChip{display:none;align-items:center;gap:8px;padding:8px 12px;
+background:var(--panel);border-top:1px solid #111;font-size:13px}
+#replyChip .grow{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--muted)}
+#ac{display:none;background:var(--panel2);border-top:1px solid #111;
+max-height:240px;overflow-y:auto}
+#ac .achead{padding:7px 12px;color:var(--muted);font-size:12px;font-weight:700}
+#ac button{display:flex;align-items:center;gap:9px;width:100%;text-align:left;
+background:none;border:none;border-radius:0;padding:8px 12px}
+#ac button.on{background:rgba(88,101,242,.35)}
+#ac small{color:var(--muted)}
+#lightbox{position:fixed;inset:0;z-index:90;background:rgba(10,10,12,.94);
+display:none;flex-direction:column}
+#lb-bar{display:flex;align-items:center;gap:8px;padding:10px 12px;
+padding-top:calc(10px + env(safe-area-inset-top));color:#fff}
+#lb-meta{flex:1;color:var(--muted);font-size:13px;white-space:nowrap;
+overflow:hidden;text-overflow:ellipsis}
+.lb-btn{min-width:40px;height:40px;border:none;background:#2b2d31;color:#fff;
+display:inline-flex;align-items:center;justify-content:center;text-decoration:none}
+#lb-stage{flex:1;display:flex;align-items:center;justify-content:center;
+overflow:hidden;touch-action:none}
+#lb-img{max-width:100%;max-height:100%;object-fit:contain}
+.swipehint{position:absolute;top:50%;width:32px;height:32px;border-radius:50%;
+display:flex;align-items:center;justify-content:center;font-size:17px;
+background:var(--panel2);color:var(--muted);opacity:0;pointer-events:none;
+transform:translateY(-50%) scale(.7)}
+.swipehint.left{left:-40px}.swipehint.right{right:-40px}
+.swipehint.armed{background:var(--accent);color:#111}
+#sheet{position:fixed;inset:0;z-index:80;background:rgba(0,0,0,.55);display:none}
+#sheet .panel{position:absolute;left:0;right:0;bottom:0;background:var(--panel);
+border-radius:16px 16px 0 0;padding:14px 14px calc(14px + env(safe-area-inset-bottom))}
+#sheet .who-line{font-weight:700;margin-bottom:2px}
+#sheet .preview{color:var(--muted);font-size:13px;margin-bottom:12px;
+white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#sheet button{display:block;width:100%;text-align:left;padding:13px 12px;
+margin-top:6px;font-size:15px}
+header .ver{color:var(--muted);font-size:11px;font-weight:400}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:#555;margin-right:8px}
+.dot.on{background:var(--green)}
+.row{padding:12px 6px;border-bottom:1px solid #2b2d31;display:flex;align-items:center;gap:4px}
+.row .grow{flex:1}.row small{color:var(--muted);display:block}
+#composer{display:flex;gap:6px;padding:8px;background:var(--panel);
+padding-bottom:calc(8px + env(safe-area-inset-bottom))}
+#composer textarea{flex:1;background:var(--panel2);color:var(--text);border:none;
+border-radius:10px;padding:10px;font:inherit;resize:none;max-height:110px}
+nav{display:flex;background:var(--panel);border-top:1px solid #111;
+padding-bottom:env(safe-area-inset-bottom)}
+nav button{flex:1;background:none;border:none;border-radius:0;padding:11px 0;min-height:52px;color:var(--muted);white-space:nowrap;font-size:13px}
+nav button.on{color:var(--accent);font-weight:700}
+#login{padding:28px 20px;max-width:440px;margin:auto;width:100%}
+#login h1{margin-bottom:6px}#login p{color:var(--muted);margin-bottom:16px}
+#login label{display:block;margin:14px 0 5px;color:var(--muted);font-size:13px}
+#login input{width:100%;background:var(--panel2);color:var(--text);border:1px solid #111;
+border-radius:10px;padding:12px;font:inherit}
+#login button{width:100%;margin-top:20px;padding:13px}
+.err{color:var(--red);margin-top:12px;min-height:20px}
+.note{color:var(--muted);font-size:13px;padding:10px 0}
+#preview{display:none;padding:8px 14px;background:var(--panel)}
+#preview img{max-height:110px;border-radius:8px}
+.card{background:var(--panel2);border-radius:10px;padding:10px 12px;margin:8px 0}
+.card small{color:var(--muted)}
+.card.tap{cursor:pointer}
+/* Mobile collab glance (0.4.6, Operator: walls of text — who/what/
+   where at a glance). People cards first, changed files compact,
+   runs/leases/tray/all-docs/activity collapsed in folds, editor
+   and diff only on tap. Every tappable row >=44px. */
+.glance-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;
+padding:4px 0 2px;font-size:15px}
+.glance-head b{color:#fff}.glance-head .attn{color:var(--accent);font-weight:700}
+.glance-head .upd{margin-left:auto;color:var(--muted);font-size:12px}
+.sec-title{display:flex;align-items:center;gap:8px;margin:16px 0 8px;
+color:var(--muted);font-size:12px;font-weight:700;
+text-transform:uppercase;letter-spacing:.05em}
+.sec-title .n{background:var(--panel2);border-radius:999px;padding:1px 8px}
+.person-card{display:flex;gap:11px;align-items:flex-start;background:var(--panel2);
+border-left:4px solid var(--muted);border-radius:12px;
+padding:11px 12px;margin:8px 0;min-height:60px}
+.person-card.tap{cursor:pointer}
+.person-card .av{width:40px;height:40px;font-size:14px;margin-top:1px}
+.p-main{flex:1;min-width:0}
+.p-top{display:flex;align-items:center;gap:8px;min-width:0}
+.p-name{font-weight:700;font-size:16px;white-space:nowrap}
+.p-ago{margin-left:auto;color:var(--muted);font-size:12px;flex:none}
+.pill{flex:none;font-size:11px;font-weight:700;text-transform:uppercase;
+letter-spacing:.03em;border-radius:999px;padding:2px 8px;
+background:#4e5058;color:#fff}
+.pill.editing{background:#5865f2}.pill.testing{background:#e67e22}
+.pill.thinking{background:#4e5058}.pill.blocked{background:var(--red)}
+.pill.warn{background:var(--accent);color:#111}
+.pill.pass{background:var(--green)}.pill.fail{background:var(--red)}
+.p-what{color:var(--text);font-size:14px;margin-top:2px;
+display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;
+overflow:hidden;overflow-wrap:anywhere}
+.p-where{display:block;margin-top:5px;font-family:ui-monospace,monospace;
+font-size:12px;color:var(--muted);background:var(--bg);border-radius:6px;
+padding:3px 8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rest-line{color:var(--muted);font-size:13px;padding:2px 2px 0;line-height:1.9}
+.rest-line .who-chip{display:inline-block;background:var(--panel2);
+border-radius:999px;padding:2px 10px;margin:0 4px 4px 0;white-space:nowrap}
+.file-row{display:flex;gap:10px;align-items:center;background:var(--panel2);
+border-radius:12px;padding:10px 12px;margin:8px 0;min-height:56px;cursor:pointer}
+.file-row .f-main{flex:1;min-width:0}
+.f-name{font-weight:700;font-family:ui-monospace,monospace;font-size:14px;
+white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.f-sub{color:var(--muted);font-size:12.5px;white-space:nowrap;
+overflow:hidden;text-overflow:ellipsis}
+.author-chip{flex:none;font-weight:700;font-size:11.5px;border-radius:999px;
+padding:3px 9px;color:#111}
+.pm{flex:none;font-family:ui-monospace,monospace;font-size:12.5px;text-align:right}
+.pm .plus{color:#57f287}.pm .minus{color:#ed4245}
+.pm small{display:block;color:var(--muted);font-size:11px}
+details.fold{background:var(--panel);border-radius:12px;margin:10px 0;
+padding:0 12px}
+details.fold>summary{display:flex;align-items:center;gap:8px;
+min-height:52px;cursor:pointer;list-style:none;color:var(--text);
+font-weight:700;font-size:14px}
+details.fold>summary::-webkit-details-marker{display:none}
+details.fold>summary .n{background:var(--panel2);color:var(--muted);
+border-radius:999px;padding:1px 8px;font-size:12px}
+details.fold>summary .chev{margin-left:auto;color:var(--muted)}
+details.fold[open]>summary .chev{transform:rotate(90deg)}
+details.fold .fold-body{padding:0 0 12px}
+.fold-row{display:flex;gap:8px;align-items:center;min-height:44px;
+padding:6px 0;border-top:1px solid var(--panel2);font-size:13.5px;min-width:0}
+.fold-row .grow{flex:1;min-width:0;white-space:nowrap;overflow:hidden;
+text-overflow:ellipsis}
+.fold-row .meta{flex:none;color:var(--muted);font-size:12px}
+.fold-row button{min-height:44px}
+#collabSearch{width:100%;min-height:48px;background:var(--panel2);
+color:var(--text);border:1px solid #111;border-radius:10px;
+padding:10px 12px;font-size:16px}
+.doc-row{display:flex;gap:8px;align-items:center;min-height:52px;
+padding:8px 2px;border-top:1px solid var(--panel2);cursor:pointer;min-width:0}
+.doc-row .grow{flex:1;min-width:0}
+.doc-tabs{display:flex;gap:6px;margin:10px 0}
+.doc-tabs button{flex:1;min-height:48px;font-weight:700}
+.doc-tabs button.on{background:var(--accent);color:#111;border:none}
+.diff-box{background:var(--panel2);border-radius:10px;padding:8px 0;
+font:12.5px/1.55 ui-monospace,monospace;overflow-x:auto}
+.diff-line{padding:1px 12px;white-space:pre-wrap;overflow-wrap:anywhere}
+.diff-line.add{background:rgba(35,165,90,.16)}
+.diff-line.del{background:rgba(242,63,67,.14);color:#f3b8bc}
+.ver-row{display:flex;gap:8px;align-items:center;min-height:48px;
+padding:6px 2px;border-top:1px solid var(--panel2);font-size:13px;min-width:0}
+.ver-row .grow{flex:1;min-width:0;white-space:nowrap;overflow:hidden;
+text-overflow:ellipsis;color:var(--muted)}
+.doc-head-btn{min-height:48px;flex:none}
+#banner{display:none;background:#5c3a00;color:#ffd88a;padding:9px 14px;font-size:13px}
+#banner.bad{background:#5c1416;color:#ffb3b5}
+pre.doc{white-space:pre-wrap;word-break:break-word;background:var(--panel2);
+border-radius:10px;padding:12px;font:13px/1.5 ui-monospace,monospace}
+#earlier{display:block;margin:4px auto 10px}
+#newPill{position:fixed;left:50%;transform:translateX(-50%);
+bottom:calc(150px + env(safe-area-inset-bottom));z-index:70;
+background:#5865f2;color:#fff;border:none;border-radius:999px;
+padding:8px 18px;font-weight:600;box-shadow:0 8px 24px rgba(0,0,0,.45)}
+
+/* Doc reader + folder groups (0.4.7: Bond section_key reader;
+   0.4.8: Bond ranked search/deep-link, Nord glance chips/empty;
+   0.4.9: Bond v6 perf/find-nav, Nord glance search/attention,
+   Muse reply fingerprint/thread filter, Ten staged caption freeze).
+   Nord folder cards). Summary first, detail behind a tap. */
+.doc-summary{background:var(--panel2);border-radius:12px;padding:12px;margin:8px 0}
+.doc-summary .ds-title{font-weight:700;font-size:16px;overflow-wrap:anywhere}
+.doc-summary .ds-preview{color:var(--muted);font-size:13.5px;margin-top:3px;
+display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.ds-chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+.ds-chip{background:var(--bg);color:var(--muted);border-radius:999px;
+padding:3px 10px;font-size:12px;white-space:nowrap}
+.outline{background:var(--panel);border-radius:12px;padding:6px 12px;margin:8px 0}
+.outline button{display:flex;gap:8px;align-items:center;width:100%;
+min-height:44px;background:none;border:none;border-top:1px solid var(--panel2);
+color:var(--text);text-align:left;font-size:14px;padding:6px 2px;cursor:pointer}
+.outline button:first-child{border-top:none}
+.outline .grow{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.outline .meta{flex:none;color:var(--muted);font-size:12px}
+details.sec-card{background:var(--panel2);border-radius:12px;margin:8px 0;padding:0 12px}
+details.sec-card>summary{display:flex;gap:8px;align-items:center;min-height:52px;
+cursor:pointer;list-style:none;padding:6px 0}
+details.sec-card>summary::-webkit-details-marker{display:none}
+.sec-main{flex:1;min-width:0}
+.sec-title2{font-weight:700;font-size:14.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sec-preview{color:var(--muted);font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sec-meta{flex:none;color:var(--muted);font-size:12px;text-align:right}
+details.sec-card pre.doc{margin:0 0 12px;background:var(--bg)}
+#docSearch{width:100%;min-height:48px;background:var(--panel2);
+color:var(--text);border:1px solid #111;border-radius:10px;
+padding:10px 12px;font-size:16px;margin:8px 0}
+.doc-tools{display:flex;gap:6px;margin:8px 0}
+.doc-tools button{flex:1;min-height:48px;font-weight:700}
+details.folder-group{background:var(--panel);border-radius:10px;margin:8px 0;padding:0 10px}
+details.folder-group>summary{display:flex;gap:8px;align-items:center;min-height:48px;
+cursor:pointer;list-style:none;font-weight:700;font-size:13.5px;min-width:0}
+details.folder-group>summary::-webkit-details-marker{display:none}
+details.folder-group>summary .grow{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+details.folder-group>summary .n{flex:none;background:var(--panel2);color:var(--muted);
+border-radius:999px;padding:1px 8px;font-size:12px}
+.chips{display:flex;gap:6px;flex-wrap:wrap;padding:6px 2px 10px}
+.chips .chip{min-height:44px;border-radius:999px;background:var(--bg);
+color:var(--text);border:1px solid var(--panel2);padding:6px 12px;
+font-size:13px;max-width:100%;white-space:nowrap;overflow:hidden;
+text-overflow:ellipsis}
+.chips .chip small{color:var(--muted)}
+.empty.note{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.empty.note .chip{min-height:44px;border-radius:999px;padding:6px 14px}
+mark{background:var(--accent);color:#111;border-radius:3px;padding:0 1px}
+.find-nav{display:flex;gap:6px;align-items:center;margin:8px 0}
+.find-nav button{min-height:44px;flex:1;font-weight:700}
+.find-nav .find-label{flex:1;text-align:center;color:var(--muted);font-size:13px}
+.thread-chips{display:flex;gap:6px;flex-wrap:wrap;padding:8px 2px}
+.thread-chips .chip{min-height:44px;border-radius:999px;background:var(--bg);
+color:var(--text);border:1px solid var(--panel2);padding:6px 12px;font-size:13px}
+.thread-chips .chip.on{background:var(--accent);color:#111;font-weight:700}
+#previewList{color:var(--muted);font-size:13px;margin-left:8px;overflow-wrap:anywhere}
+.hidden{display:none!important}
+</style></head><body>
+
+<section id="login" class="hidden">
+  <h1>Roost</h1>
+  <p>Channels, DMs, activity and collab from your phone. Talks only to the
+  relay on your PC — never the desktop app.</p>
+  <label>Relay address</label>
+  <input id="relay" inputmode="url" autocomplete="off"
+    value="https://relay.example.invalid">
+  <label>Relay token (stays on this phone, encrypted)</label>
+  <input id="token" type="password" autocomplete="off" placeholder="Paste token">
+  <button class="primary" id="connect">Connect</button>
+  <div class="err" id="loginErr"></div>
+</section>
+
+<div id="app" class="hidden" style="display:flex;flex-direction:column;height:100dvh">
+  <header><b>Roost <span class="ver">0.4.9</span></b><span class="sub" id="status">connecting…</span>
+    <button id="logout">Log out</button></header>
+  <div id="banner"></div>
+  <div id="chips"></div>
+  <main id="main"></main>
+  <button id="newPill" class="hidden" type="button"></button>
+  <div id="ac"></div>
+  <div id="replyChip"></div>
+  <div id="preview"><img id="previewImg" alt=""><span id="previewList"></span> <button id="previewX">Remove</button></div>
+  <div id="composer">
+    <button id="attach" title="Attach">+</button>
+    <input type="file" id="file" accept="image/*,.txt,.pdf" multiple class="hidden">
+    <textarea id="text" rows="1" placeholder="Message… (@ / swipe ↩)"></textarea>
+    <button class="primary" id="send">Send</button>
+  </div>
+  <nav id="nav">
+    <button data-tab="chat" class="on">Chat</button>
+    <button data-tab="mentions">Mentions</button>
+    <button data-tab="dms">DMs</button>
+    <button data-tab="activity">Activity</button>
+    <button data-tab="collab">Collab</button>
+  </nav>
+</div>
+<div id="sheet" role="dialog" aria-modal="true" aria-label="Message actions">
+  <div class="panel" id="sheetPanel"></div>
+</div>
+<div id="lightbox" role="dialog" aria-modal="true" aria-label="Enlarged image">
+  <div id="lb-bar"><span id="lb-meta"></span>
+    <button class="lb-btn" id="lb-out" aria-label="Zoom out">−</button>
+    <button class="lb-btn" id="lb-zoom">100%</button>
+    <button class="lb-btn" id="lb-in" aria-label="Zoom in">+</button>
+    <a class="lb-btn" id="lb-download" download aria-label="Download">⬇</a>
+    <button class="lb-btn" id="lb-close" aria-label="Close">✕</button></div>
+  <div id="lb-stage"><img id="lb-img" alt=""></div>
+</div>
+
+<script>
+'use strict';
+// Internal roster ids are routing only; UI shows chosen names.
+const PEERS = [
+  ['HAL','HAL'], ['agent1@example.invalid','Bond'],
+  ['agent2@example.invalid','Nord'], ['agent3@example.invalid','Nine'],
+  ['agent4@example.invalid','Ten'], ['agent5@example.invalid','Wren'],
+  ['agent6@example.invalid','Muse'], ['agent7@example.invalid','Lark']];
+const NAME = Object.fromEntries([...PEERS, ['operator','Operator']]);
+const CHANNELS = ['chat','roost-dev','osdf-dev','busker-dev'];
+const native = window.RoostNative || null;
+const store = {
+  get token(){ return native ? native.getToken()
+    : localStorage.getItem('roost_token') || ''; },
+  set token(v){ native ? native.saveToken(v)
+    : localStorage.setItem('roost_token', v); },
+  get relay(){ return (native ? native.getRelay()
+    : localStorage.getItem('roost_relay')) || ''; },
+  set relay(v){ native ? native.saveRelay(v)
+    : localStorage.setItem('roost_relay', v); },
+  clear(){ native ? native.clearToken()
+    : localStorage.removeItem('roost_token'); }
+};
+let relay = store.relay, token = store.token;
+let tab = 'chat', channel = 'chat', dmPeer = null;
+let messages = [], seenIds = new Set(), lastTs = 0;
+let presence = {}, presDetail = {}, activity = [], collab = null;
+// Ten staged queue (0.4.9): files queue per conversation, each entry
+// mints msg/group ids + seq once at staging and persists in IndexedDB,
+// so retry/death never duplicates or loses a file. Caption freezes on
+// assignment (caption==null check), never re-attaches on retry.
+let pendingByKey = {}, pendingTextAttempt = null;
+const pendingFor = k => (k && pendingByKey[k]) || [];
+let replyDrafts = {}; // per conversation: {msg_id,from,text}
+let composerDrafts = {}; // per conversation text, never leaks across
+try { composerDrafts = JSON.parse(localStorage.getItem('roost_drafts') || '{}'); } catch {}
+let lastConvKey = null, pendingNotification = null;
+let readAt = {}; try { readAt = JSON.parse(localStorage.getItem('roost_read') || '{}'); } catch {}
+let flashId = null;
+let gestureActive = false; // poll re-render must not kill a swipe/long-press
+let historyOk = true, lastOkAt = 0, authBad = false;
+let stickBottom = true, forceScroll = true;
+let collabFetchedAt = 0, collabStale = false, collabQuery = '';
+let collabDoc = null, collabLease = null, collabMsg = '';
+let collabFolds = new Set(); // open folds survive the 3s poll
+let collabDocView = 'file'; // file | changes (diff on tap only)
+// Reader open state keyed by Bond section_key (never index/range:
+// both drift when an edit lands above), reset per opened doc.
+let collabOpenSections = new Set(), collabDocQuery = '', collabFindState = null;
+let threadFilter = 'all'; // Muse comment-thread filter (glance fold)
+let collabDocFull = false, collabPendingSection = '';
+let collabSummaries = {}; // path -> reader summary (content already
+// loaded once; glance section chips read this, never fetch per card)
+let pendingDocLink = null; // deep link stashed before login
+let collabHist = null, collabHistKey = '', collabHistLoading = false;
+// Canonical identity id: envelope ids are canonical already, but a
+// stray 'hal'/'Operator'/chosen-name/short-number author still maps to
+// the roster id, so colour + name stay stable either way.
+function canonicalId(a) {
+  const s = String(a ?? '').trim();
+  if (NAME[s]) return s;
+  const low = s.toLowerCase();
+  for (const [id, name] of [...PEERS, ['operator','Operator']])
+    if (id.toLowerCase() === low || name.toLowerCase() === low
+        || id.split('@')[0].toLowerCase() === low) return id;
+  if (/^\d+$/.test(low)) return 'agentpeer' + low + '@example.invalid';
+  return s || 'unknown';
+}
+// Desktop shortHandle: unnamed/unknown authors show 007/agentlark style,
+// never a full email and never a bare 'unknown' when a handle exists.
+const shortHandle = a => { const s = String(a ?? '').trim();
+  if (s === 'HAL') return 'HAL';
+  if (s.toLowerCase() === 'operator') return 'Operator';
+  const local = s.split('@')[0] || 'unknown';
+  const m = /^agentpeer(\d+)$/i.exec(local); if (m) return m[1];
+  const letters = (/^[A-Za-z]+/.exec(local) || [''])[0];
+  return letters && letters.length < local.length
+    ? letters.slice(0, 12) : local.slice(0, 16) || 'unknown'; };
+// Chosen display name wins (presence carries display_name); roster
+// ids are routing only and are never shown as a fallback.
+const displayName = id => { const c = canonicalId(id);
+  return presence[c]?.display_name || NAME[c] || shortHandle(c); };
+// Stable identity colours — exact desktop roster map (agent-room.mjs
+// AUTHOR_COLORS), keyed by identity id, never by chosen name, so a
+// rename keeps the colour and phone matches desktop.
+const AUTHOR_COLORS = {'HAL':'#f23f43','operator':'#57f287',
+  'agent1@example.invalid':'#eb459e','agent2@example.invalid':'#3498db',
+  'agent3@example.invalid':'#00b8d9','agent4@example.invalid':'#e67e22',
+  'agent5@example.invalid':'#9b59b6','agent6@example.invalid':'#e3b341',
+  'agent7@example.invalid':'#5865f2','external':'#95a5a6','unknown':'#7f8c8d'};
+function colorFor(a) {
+  const k = canonicalId(a);
+  if (AUTHOR_COLORS[k]) return AUTHOR_COLORS[k];
+  const pal = ['#1abc9c','#e91e63','#f39c12','#8e44ad','#16a085','#d35400'];
+  let h = 0; for (const c of k) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  return pal[h % pal.length];
+}
+const initials = a => { const s = displayName(a);
+  return /^\d+$/.test(s) ? s.slice(-2)
+    : s.replace(/[^A-Za-z0-9]/g,'').slice(0,2).toUpperCase() || '??'; };
+const avatar = (a, big) => `<span class="av${big ? ' big' : ''}" style="background:${colorFor(a)}">${esc(initials(a))}</span>`;
+const whoHtml = a => `<span class="who" style="color:${colorFor(a)}">${esc(displayName(a))}</span>`;
+// Mention aliases mirror desktop: chosen names, HAL/operator, numbers.
+const ALIAS = { hal: 'HAL', operator: 'operator' };
+for (const [id, name] of [...PEERS, ['operator','Operator']]) {
+  ALIAS[id.toLowerCase()] = id;
+  ALIAS[id.split('@')[0].toLowerCase()] = id;
+  ALIAS[name.toLowerCase()] = id;
+}
+for (const n of ['007','008','009','0010','0011','0012'])
+  ALIAS[n] = 'agentpeer' + n + '@example.invalid';
+function parseMentions(text) {
+  const mentions = []; let everyone = false;
+  for (const m of String(text ?? '').matchAll(/@([A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)?)/g)) {
+    const tok = m[1].replace(/[._-]+$/, '').toLowerCase();
+    if (['everyone','all','room','here'].includes(tok)) { everyone = true; continue; }
+    const id = ALIAS[tok];
+    if (id && !mentions.includes(id)) mentions.push(id);
+  }
+  return { mentions, everyone };
+}
+function menOf(m) {
+  const t = parseMentions(m?.payload?.text), out = [...t.mentions];
+  for (const id of (Array.isArray(m?.mentions) ? m.mentions : []))
+    if (!out.includes(id)) out.push(id);
+  return { mentions: out, everyone: t.everyone || m?.mention_everyone === true };
+}
+const pingsMe = m => m.from !== 'operator' && !!m.channel
+  && (menOf(m).mentions.includes('operator') || menOf(m).everyone);
+function hiMentions(html) { // html is already escaped
+  return html.replace(/@([A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)?)/g,
+    (whole, tok) => {
+      const t = tok.replace(/[._-]+$/, '').toLowerCase();
+      const ev = ['everyone','all','room','here'].includes(t);
+      const id = ALIAS[t];
+      if (!ev && !id) return whole;
+      return `<span class="mention${(ev || id === 'operator') ? ' mention-me' : ''}">@${esc(ev ? 'everyone' : displayName(id))}</span>`;
+    });
+}
+const convKey = () => tab === 'dms' && dmPeer ? 'dm:' + dmPeer : '#' + channel;
+function markRead(key) {
+  readAt[key || convKey()] = Date.now();
+  try { localStorage.setItem('roost_read', JSON.stringify(readAt)); } catch {}
+}
+const badgeLabel = n => n > 99 ? '99+' : String(n);
+// Relay must be exactly Operator's HTTPS funnel (PC 8766 behind
+// Tailscale Funnel, works on 5G). The desktop app on 8765 acts as
+// Operator and must never be pointed at / exposed, and the token must
+// never be sent to any other host a stray edit could name.
+const FUNNEL_HOST = 'relay.example.invalid';
+function relayError(v) {
+  let u; try { u = new URL(v); } catch { return 'Relay address is not a valid URL.'; }
+  if (u.protocol !== 'https:') return 'Relay address must be https:// (the funnel), never plain http.';
+  if (u.port === '8765') return 'That is the desktop app port (8765) — use the relay funnel address instead.';
+  if (u.hostname !== FUNNEL_HOST || (u.port && u.port !== '443')
+      || (u.pathname !== '/' && u.pathname !== '') || u.search || u.hash)
+    return 'Relay address must be exactly https://' + FUNNEL_HOST + ' (the funnel).';
+  if (u.username || u.password) return 'Relay address must not contain a username/password.';
+  return '';
+}
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g,
+  c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+async function api(path, opts = {}) {
+  const r = await fetch(relay.replace(/\/+$/,'') + path, { ...opts,
+    headers: { authorization: 'Bearer ' + token, ...(opts.headers || {}) } });
+  if (!r.ok) { const e = new Error(path + ' -> ' + r.status);
+    e.status = r.status; throw e; }
+  return r;
+}
+const apiJson = async (p, o) => (await api(p, o)).json();
+
+function seq() {
+  const n = Math.max(Number(localStorage.getItem('roost_seq') || 0) + 1,
+    Math.floor(Date.now() / 1000));
+  localStorage.setItem('roost_seq', n); return n;
+}
+function mintSendIds() {
+  return { msg_id: crypto.randomUUID(), group_id: crypto.randomUUID(), seq: seq() };
+}
+// --- Muse reply-target fingerprint (0.4.9) ---
+// slice-mobile-reply-target-fingerprint-muse
+// HAL roster refill 1720PT. Builds on slice-mobile-reply-button-
+// live-fold-check-muse, whose replyFingerprint was
+// JSON [draftKey, text, target?.msg_id]. That closes the headline
+// hole (same text, changed target, reused msg_id) but leaves three
+// same-fingerprint/different-envelope collisions for HAL's splice:
+//   1. staged files: same caption+target, different file set (or a
+//      different staged index carrying reply_to) reuses the msg_id;
+//   2. conversation move: draftKey alone does not prove the target
+//      still belongs to the current channel/DM;
+//   3. legacy collision: an unversioned [key,text,id] tuple can
+//      alias a future tuple shape. Version the fingerprint.
+// Fingerprint = canonical JSON string itself (exact, no hash
+// collision, no async crypto on mobile). Index churn stays HAL-side.
+
+const fpStr = (v) => (v == null ? null : String(v));
+
+// Identity of the reply target alone. msg_id is the threading key;
+// from/channel are guards: the same msg_id surfacing under a
+// different channel is a cross-channel target, never a match.
+function replyTargetFingerprint(target) {
+  if (!target?.msg_id) return null;
+  return JSON.stringify(['rt1', fpStr(target.msg_id), fpStr(target.from), fpStr(target.channel)]);
+}
+function sameReplyTarget(a, b) {
+  const fa = replyTargetFingerprint(a), fb = replyTargetFingerprint(b);
+  return fa !== null && fa === fb;
+}
+// Target usable only in its own conversation (channel target in that
+// channel; DM target with channel null from the current peer).
+function targetFitsConversation(target, { channel = null, dmPeer = null } = {}) {
+  if (!target?.msg_id) return false;
+  if (channel) return target.channel === channel;
+  if (dmPeer) return !target.channel && (target.from === dmPeer || target.from === 'operator');
+  return false;
+}
+// Staged-file identity in send order: name+size+sha when known.
+// Order matters (caption/reply_to rides index 0), so never sort.
+function stagedFingerprint(staged = []) {
+  return (staged ?? []).map(f => [fpStr(f?.name), f?.size ?? null, fpStr(f?.sha256 ?? f?.hash)]);
+}
+// Full send-attempt fingerprint. Text is exact (no trim/normalize:
+// "hi" and "hi " are different envelopes). reply_to is included only
+// where it will actually be sent: staged index 0, or a plain text
+// send (index null). Later staged files fingerprint reply_to null,
+// matching replyToForStaged in the fold-check module.
+function sendAttemptFingerprint({ draftKey, text = '', target = null,
+    channel = null, dmPeer = null, staged = [], index = null } = {}) {
+  const carriesReply = index === null || index === 0;
+  const usable = carriesReply && targetFitsConversation(target, { channel, dmPeer })
+    ? target : null;
+  return JSON.stringify(['sa1', fpStr(draftKey), fpStr(channel), fpStr(dmPeer),
+    String(text ?? ''), usable ? fpStr(usable.msg_id) : null,
+    index, stagedFingerprint(staged)]);
+}
+// Retry decision vs the previous attempt on this draft. Reuse the
+// msg_id only on an exact fingerprint match; any difference is a
+// new attempt. A legacy [draftKey,text] match with a different sa1
+// fingerprint is exactly the old collision: flag it so the splice
+// can assert/log instead of silently rethreading.
+function attemptDecision(prev, next) {
+  if (!prev) return { action: 'new-msg-id', reason: 'no-prev' };
+  if (prev.fingerprint === next.fingerprint)
+    return { action: 'reuse-msg-id', reason: 'exact-match' };
+  const legacy = (a) => JSON.stringify([a.draftKey ?? null, a.text ?? '']);
+  if (legacy(prev) === legacy(next))
+    return { action: 'new-msg-id', reason: 'legacy-collision-avoided' };
+  return { action: 'new-msg-id', reason: 'changed' };
+}
+function makeAttempt(input) {
+  return { draftKey: input?.draftKey ?? null, text: String(input?.text ?? ''),
+           fingerprint: sendAttemptFingerprint(input) };
+}
+
+async function publish({ to = null, channel: ch = null, text, file = null, reply_to = null, ids = null }) {
+  const men = parseMentions(text);
+  const sendIds = ids || mintSendIds();
+  const e = { v: 1, msg_id: sendIds.msg_id, group_id: sendIds.group_id,
+    from: 'operator', to, channel: ch, seq: sendIds.seq, kind: file ? 'file' : (ch ? 'channel' : 'dm'),
+    payload: { text, idempotency_key: sendIds.msg_id, ...(file ? { file } : {}) },
+    mentions: men.mentions, mention_everyone: men.everyone,
+    reply_to, ts: Date.now(), ack: 'sent' };
+  const r = await apiJson('/publish', { method: 'POST',
+    headers: { 'content-type': 'application/json' }, body: JSON.stringify(e) });
+  if (!r.ok) throw new Error('publish refused');
+  ingest([e]); render();
+  return r;
+}
+
+function ingest(list) {
+  for (const m of list || []) {
+    if (!m.msg_id || seenIds.has(m.msg_id)) continue;
+    seenIds.add(m.msg_id); messages.push(m);
+    lastTs = Math.max(lastTs, Number(m.ts) || 0);
+  }
+  messages.sort((a, b) => (a.ts || 0) - (b.ts || 0));
+  if (messages.length > 3000) messages = messages.slice(-3000);
+}
+
+function showBanner() {
+  const b = $('banner'); if (!b) return;
+  if (authBad) {
+    b.className = 'bad'; b.style.display = 'block';
+    b.textContent = 'Token rejected (401). Log out and paste the current relay token.';
+  } else if (!historyOk || (lastOkAt && Date.now() - lastOkAt > 15000)) {
+    b.className = ''; b.style.display = 'block';
+    b.textContent = lastOkAt
+      ? 'Connection stale — last update ' + Math.round((Date.now() - lastOkAt) / 1000)
+        + 's ago. Retrying; messages below may be old.'
+      : 'Cannot reach the relay yet — retrying. Check the PC relay/funnel is up.';
+  } else b.style.display = 'none';
+}
+async function pollHistory() {
+  try {
+    const d = await apiJson('/history?agent=operator&since=' + lastTs + '&limit=500');
+    historyOk = true; authBad = false; lastOkAt = Date.now(); ingest(d.messages);
+  } catch (e) {
+    historyOk = false; // old relay without /history: send still works
+    if (e.status === 401 || e.status === 403) authBad = true;
+  }
+  $('status').textContent = authBad ? 'token rejected'
+    : historyOk ? 'connected'
+    : 'relay unreachable or needs the /history update — sending may still work';
+  showBanner();
+}
+// Page backwards through relay history (before=<oldest ts>).
+async function loadEarlier() {
+  const oldest = messages.length ? Math.min(...messages.map(m => m.ts || Infinity)) : 0;
+  if (!oldest || !isFinite(oldest)) return 0;
+  const d = await apiJson('/history?agent=operator&before=' + oldest + '&limit=500');
+  const before = messages.length; ingest(d.messages);
+  return messages.length - before;
+}
+async function pollPresence() {
+  try {
+    const ids = ['operator', ...PEERS.map(p => p[0])].join(',');
+    const d = await apiJson('/presence-all?agents=' + encodeURIComponent(ids));
+    presence = d.live || {}; presDetail = d.presence_detail || {};
+    const online = PEERS.filter(p => isOnline(p[0])).length;
+    if (historyOk && !authBad) $('status').textContent = online + ' of 8 online';
+  } catch {}
+}
+function isOnline(id) {
+  const v = presence[id]; if (!v) return false;
+  return v.ws_live || v.polling
+    || (v.last_seen_at && Date.now() - v.last_seen_at < (v.seen_window_ms || 45000));
+}
+async function heartbeat() {
+  // Seen marker for the newest message in the open conversation, so
+  // agents get the same seen-by signal desktop sends.
+  const list = tab === 'dms' && dmPeer
+    ? messages.filter(m => !m.channel && (m.from === dmPeer || m.to === dmPeer))
+    : messages.filter(m => m.channel === channel);
+  const latest = list[list.length - 1];
+  const seen = latest && document.visibilityState === 'visible'
+    ? { channel: latest.channel || null, msg_id: latest.msg_id,
+        group_id: latest.group_id || null, at: Date.now() } : undefined;
+  try { await api('/heartbeat', { method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ agent: 'operator', client: 'android', seen }) }); } catch {}
+}
+let lastTypingAt = 0, lastTypingTarget = '';
+async function sendTyping(on) {
+  const target = tab === 'dms' && dmPeer ? dmPeer : channel;
+  try { await api('/typing', { method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ agent: 'operator', channel: target, on }) }); } catch {}
+}
+async function pollActivity() {
+  try { activity = (await apiJson('/activity?agent=operator')).messages || []; }
+  catch {}
+}
+async function pollCollab() {
+  try {
+    collab = await apiJson('/collab/state?agent=operator');
+    collabFetchedAt = Date.now(); collabStale = false;
+  } catch { collabStale = true; } // keep last glance, labelled stale below
+}
+
+function parentOf(m) {
+  if (m.parent && m.parent.from) return m.parent;
+  if (!m.reply_to) return null;
+  return messages.find(r => r.msg_id === m.reply_to || r.group_id === m.reply_to)
+    || activity.find(r => r.msg_id === m.reply_to || r.group_id === m.reply_to) || null;
+}
+function replyQuoteHtml(m) {
+  if (!m.reply_to) return '';
+  const p = parentOf(m);
+  if (!p) return '<div class="replyquote">↩ replying to an earlier message</div>';
+  const where = p.channel ? ' in #' + esc(p.channel) : '';
+  const txt = String(p.text || p.payload?.text || p.payload?.file?.name || '').slice(0, 140);
+  return `<div class="replyquote" data-jump="${esc(p.msg_id || '')}" style="border-left-color:${colorFor(p.from)}">↩ <b style="color:${colorFor(p.from)}">${esc(displayName(p.from))}</b>${where}: ${esc(txt)}</div>`;
+}
+function seenByFor(m) {
+  return PEERS.map(p => p[0]).filter(a => a !== m.from
+    && [presDetail[a]?.seen, ...(presDetail[a]?.seen_history || [])]
+      .filter(Boolean)
+      .some(x => x.msg_id === m.msg_id || (m.group_id && x.group_id === m.group_id)));
+}
+function typingHtml(target) {
+  const who = PEERS.map(p => p[0]).filter(a => isOnline(a)
+    && (presDetail[a]?.typing_channel === target
+      || (a === target && presDetail[a]?.typing_channel === 'operator'))
+    && Date.now() - (Number(presDetail[a]?.typing_at) || 0) < 90000);
+  if (!who.length) return '';
+  const names = who.slice(0, 4).map(a =>
+    `<b style="color:${colorFor(a)}">${esc(displayName(a))}</b>`).join(', ');
+  return `<div class="typing">${names}${who.length === 1 ? ' is typing…' : ' are typing…'}</div>`;
+}
+// Addressed chip, desktop parity: relay stamps addressed_to +
+// basis + confidence; older messages fall back to the same local
+// signals (DM, @mention, reply parent, vocative name, recent
+// speaker = low confidence, dashed, never dressed as a ping).
+const BASIS_LABEL = {'dm':'DM','mention':'@mention','reply-to':'reply',
+  'reply-to+mention':'reply + @mention','name':'named',
+  'recent-speaker':'recent speaker','recent-speaker-other':'recent speaker',
+  'everyone':'@everyone','room':'room','room-operator':'room',
+  'reply-to-unknown':'reply (parent unseen)','name-announce':'announcement'};
+function addressedOf(m, opts = {}) {
+  if (m.address_reason && 'addressed_to' in m)
+    return { to: m.addressed_to, basis: m.address_basis || m.address_reason,
+      confidence: m.address_confidence || 'medium' };
+  if (opts.activity) return { to: m.to, basis: 'dm', confidence: 'high' };
+  if (!m.channel) return { to: m.to || 'operator', basis: 'dm', confidence: 'high' };
+  const men = menOf(m);
+  if (men.everyone) return { to: 'room', basis: 'everyone', confidence: 'high' };
+  if (men.mentions.length) return { to: men.mentions, basis: 'mention', confidence: 'high' };
+  const parent = parentOf(m);
+  if (parent && parent.from !== m.from)
+    return { to: parent.from, basis: 'reply-to', confidence: 'high' };
+  if (m.reply_to) return { to: null, basis: 'reply-to-unknown', confidence: 'low' };
+  const text = String(m.payload?.text || '').trim();
+  const voc = /^(?:hey\s+|hi\s+|yo\s+)?([A-Za-z][A-Za-z0-9_-]*)\s*(?:—|--|-|,|:|\bplease\b)/i.exec(text);
+  const vocId = voc ? ALIAS[voc[1].toLowerCase()] : null;
+  if (vocId && vocId !== m.from) return { to: vocId, basis: 'name', confidence: 'high' };
+  if (/\byou(?:'re|'ve|'ll)?\b|\byour(?:s|self)?\b/i.test(text)
+      && !/\byou\s+(?:all|guys|lot)\b/i.test(text)) {
+    const prior = [...messages].reverse().find(r => r.msg_id !== m.msg_id
+      && r.from && r.from !== m.from && r.channel === m.channel
+      && (Number(m.ts) || 0) - (Number(r.ts) || 0) >= 0
+      && (Number(m.ts) || 0) - (Number(r.ts) || 0) <= 5 * 60e3);
+    if (prior) return { to: prior.from, basis: 'recent-speaker', confidence: 'low' };
+  }
+  return { to: 'room', basis: m.from === 'operator' ? 'room-operator' : 'room',
+    confidence: 'medium' };
+}
+function addressedChip(m, opts = {}) {
+  const a = addressedOf(m, opts);
+  if (!a.to || (a.to === 'room' && a.basis !== 'everyone')) return '';
+  const who = a.to === 'room' ? 'everyone'
+    : (Array.isArray(a.to) ? a.to : [a.to])
+        .map(x => esc(displayName(x))).join(', ');
+  const basis = BASIS_LABEL[a.basis] || a.basis;
+  return `<span class="addrchip${a.confidence === 'low' ? ' low' : ''}"`
+    + ` title="Addressed to ${who} — basis: ${esc(basis)}, confidence: ${esc(a.confidence)}`
+    + `${a.confidence === 'low' ? ' (inferred, not a ping)' : ''}">for ${who} · ${esc(basis)}`
+    + `${a.confidence === 'low' ? ' · low' : ''}</span>`;
+}
+// Attachment stable dimensions (0.4.4): relay metadata has no
+// width/height, so unknown images reserve a fixed 4/3 frame; once
+// loaded, natural size is cached (localStorage, by msg id) and
+// later renders emit exact width/height + aspect-ratio capped
+// 420x315, never upscaled. Live DOM never resized on load; the
+// lightbox overlay lives outside the message list.
+const IMG_DIM_KEY = 'roost_img_dims_v1';
+let imgDims = {};
+try { imgDims = JSON.parse(localStorage.getItem(IMG_DIM_KEY) || '{}') || {}; } catch {}
+// Seed snapshot: dims learned this session apply next session, so a
+// box never changes size mid-session on a poll re-render.
+const imgDimsSeed = { ...imgDims };
+function imgDimFor(m, f) {
+  const w = Number(f.width || f.w), h = Number(f.height || f.h);
+  if (w > 0 && h > 0) return [w, h];
+  const c = imgDimsSeed[m.msg_id || ''];
+  return Array.isArray(c) && c[0] > 0 && c[1] > 0 ? c : null;
+}
+function imgBoxAttrs(m, f) {
+  const d = imgDimFor(m, f);
+  if (!d) return ' width="420" height="315" style="aspect-ratio:4/3"';
+  const dw = Math.max(1, Math.round(Math.min(420, d[0], 315 * d[0] / d[1])));
+  return ` width="${Math.round(d[0])}" height="${Math.round(d[1])}"`
+    + ` style="width:min(${dw}px,calc(100% - 42px));aspect-ratio:${Math.round(d[0])}/${Math.round(d[1])}"`;
+}
+if (typeof document !== 'undefined') document.addEventListener('load', e => {
+  const img = e.target;
+  if (!img || !img.classList || !img.classList.contains('msgimg')) return;
+  const id = img.dataset.msg;
+  if (!id || !img.naturalWidth || !img.naturalHeight) return;
+  const prev = imgDims[id];
+  if (prev && prev[0] === img.naturalWidth && prev[1] === img.naturalHeight) return;
+  imgDims[id] = [img.naturalWidth, img.naturalHeight];
+  const keys = Object.keys(imgDims);
+  if (keys.length > 300) for (const k of keys.slice(0, keys.length - 300)) delete imgDims[k];
+  try { localStorage.setItem(IMG_DIM_KEY, JSON.stringify(imgDims)); } catch {}
+}, true);
+function msgHtml(m, opts = {}) {
+  const f = m.payload?.file;
+  const img = f && /^image\//.test(f.mime || '')
+    ? (f.data ? `<img class="msgimg"${imgBoxAttrs(m, f)} decoding="async" src="data:${esc(f.mime)};base64,${f.data}" alt="${esc(f.name || 'image')}" data-name="${esc(f.name || 'image')}" data-author="${esc(displayName(m.from))}" data-msg="${esc(m.msg_id || '')}">`
+       : f.file_key ? `<img class="msgimg"${imgBoxAttrs(m, f)} decoding="async" data-filekey="${esc(f.file_key)}" alt="${esc(f.name || 'image')}" data-name="${esc(f.name || 'image')}" data-author="${esc(displayName(m.from))}" data-msg="${esc(m.msg_id || '')}">` : '')
+      + `<div class="filemeta">📎 ${esc(f.name || 'image')}${f.size ? ' · ' + Math.max(1, Math.round(f.size / 1024)) + ' KB' : ''} · tap to enlarge</div>`
+    : f ? `<div class="filemeta">📎 ${esc(f.name || 'file')}</div>` : '';
+  const first = opts.first !== false;
+  const head = first
+    ? `<div class="head">${avatar(m.from, true)}${whoHtml(m.from)}
+       <span class="when">${new Date(m.ts).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})}</span>${addressedChip(m, opts)}</div>`
+    : '';
+  const sb = opts.seen ? seenByFor(m) : [];
+  const seen = sb.length
+    ? `<div class="seenby">Seen by ${sb.map(a => `<span style="color:${colorFor(a)}">${esc(displayName(a))}</span>`).join(', ')}</div>` : '';
+  return `<div class="msg${first ? ' first' : ' grouped'}${pingsMe(m) ? ' pinged' : ''}${flashId === m.msg_id ? ' flash' : ''}" id="msg-${esc(m.msg_id)}" data-msgid="${esc(m.msg_id)}"${opts.noReply ? ' data-noswipe="1"' : ''}>
+    ${opts.noReply ? '' : `<button class="replybtn" data-reply="${esc(m.msg_id)}" title="Reply">↩</button>`}
+    ${head}${replyQuoteHtml(m)}
+    <div class="body">${hiMentions(esc(m.payload?.text || ''))}</div>${img}</div>${seen}`;
+}
+// Grouped list with date dividers, like desktop: header only on the
+// first of a run (same author within 5 min), seen-by on Operator's /
+// @everyone / latest messages.
+function msgListHtml(list, opts = {}) {
+  let html = '', prev = null, prevDay = '';
+  const latest = list[list.length - 1];
+  for (const m of list) {
+    const day = new Date(m.ts).toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' });
+    if (day !== prevDay) { html += `<div class="divider"><span>${esc(day)}</span></div>`; prevDay = day; prev = null; }
+    const first = !prev || prev.from !== m.from || (m.ts - prev.ts) > 5 * 60e3 || !!m.reply_to;
+    prev = m;
+    html += msgHtml(m, { first, noReply: opts.noReply, activity: opts.activity,
+      seen: m === latest || m.from === 'operator' || menOf(m).everyone });
+  }
+  return html;
+}
+function wireMessages() {
+  document.querySelectorAll('[data-reply]').forEach(b =>
+    b.onclick = e => { e.stopPropagation(); startReply(b.dataset.reply); });
+  document.querySelectorAll('[data-jump]').forEach(q =>
+    q.onclick = () => jumpTo(q.dataset.jump));
+  document.querySelectorAll('.msg:not([data-noswipe])').forEach(el => wireSwipe(el));
+}
+function jumpTo(id) {
+  const el = id && document.getElementById('msg-' + id);
+  if (!el) return;
+  flashId = id; el.classList.add('flash');
+  el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  setTimeout(() => { el.classList.remove('flash'); if (flashId === id) flashId = null; }, 1600);
+}
+function startReply(id) {
+  const m = messages.find(x => x.msg_id === id)
+    || activity.find(x => x.msg_id === id);
+  if (!m) return;
+  replyDrafts[convKey()] = { msg_id: m.msg_id, from: m.from,
+    channel: m.channel || null,
+    text: String(m.payload?.text || m.payload?.file?.name || '').slice(0, 200) };
+  renderReplyChip();
+  $('text').focus();
+  if (navigator.vibrate) navigator.vibrate(15);
+}
+// Swipe either way on a message to reply: Discord-mobile muscle
+// memory is swipe-left, WhatsApp is swipe-right — both arm at 56px
+// with a ↩ hint + haptic tick. Long-press (450ms, still finger)
+// opens the action sheet (Reply / Copy). The ↩ button stays for
+// discoverability. Horizontal intent only: vertical scroll
+// (touch-action:pan-y) is never hijacked.
+const SWIPE_ARM = 56;
+function openSheet(id) {
+  const m = messages.find(x => x.msg_id === id)
+    || activity.find(x => x.msg_id === id);
+  if (!m) return;
+  const text = String(m.payload?.text || '');
+  $('sheetPanel').innerHTML =
+    `<div class="who-line" style="color:${colorFor(m.from)}">${esc(displayName(m.from))}</div>
+     <div class="preview">${esc(text || m.payload?.file?.name || '')}</div>
+     <button class="primary" id="sheetReply">↩ Reply</button>
+     ${text ? '<button id="sheetCopy">Copy text</button>' : ''}
+     <button id="sheetCancel">Cancel</button>`;
+  $('sheet').style.display = 'block';
+  $('sheetReply').onclick = () => { closeSheet(); startReply(id); };
+  $('sheetCancel').onclick = closeSheet;
+  const cp = $('sheetCopy');
+  if (cp) cp.onclick = async () => {
+    closeSheet();
+    try { await navigator.clipboard.writeText(text);
+      $('status').textContent = 'copied'; }
+    catch { $('status').textContent = 'copy failed'; }
+  };
+  if (navigator.vibrate) navigator.vibrate(20);
+}
+function closeSheet() { $('sheet').style.display = 'none'; }
+const sheetOpen = () => $('sheet').style.display === 'block';
+function wireSwipe(el) {
+  let x0 = 0, y0 = 0, dx = 0, active = false, horiz = false;
+  let longTimer = null, longFired = false, ticked = false;
+  const hintL = document.createElement('span');
+  hintL.className = 'swipehint left'; hintL.textContent = '↩';
+  const hintR = document.createElement('span');
+  hintR.className = 'swipehint right'; hintR.textContent = '↩';
+  el.append(hintL, hintR);
+  const clearLong = () => { if (longTimer) clearTimeout(longTimer); longTimer = null; };
+  el.addEventListener('contextmenu', e => e.preventDefault());
+  el.addEventListener('touchstart', e => {
+    if (e.touches.length !== 1) { clearLong(); return; }
+    const t = e.touches[0]; x0 = t.clientX; y0 = t.clientY;
+    dx = 0; active = true; horiz = false; longFired = false; ticked = false;
+    gestureActive = true;
+    clearLong();
+    longTimer = setTimeout(() => {
+      if (!active || horiz) return;
+      longFired = true; el.classList.add('armed');
+      openSheet(el.dataset.msgid);
+    }, 450);
+  }, { passive: true });
+  el.addEventListener('touchmove', e => {
+    if (!active) return;
+    const t = e.touches[0], mx = t.clientX - x0, my = t.clientY - y0;
+    if (Math.abs(mx) > 10 || Math.abs(my) > 10) clearLong();
+    if (!horiz && Math.abs(mx) > 14 && Math.abs(mx) > Math.abs(my) * 1.6) horiz = true;
+    if (!horiz) return;
+    dx = Math.max(-90, Math.min(90, mx));
+    const armed = Math.abs(dx) > SWIPE_ARM;
+    if (armed && !ticked) { ticked = true;
+      if (navigator.vibrate) navigator.vibrate(15); }
+    if (!armed) ticked = false;
+    el.style.transition = 'none';
+    el.style.transform = `translateX(${dx}px)`;
+    const hint = dx >= 0 ? hintL : hintR, other = dx >= 0 ? hintR : hintL;
+    const k = Math.min(1, Math.abs(dx) / SWIPE_ARM);
+    hint.style.opacity = String(k);
+    hint.style.transform = `translateY(-50%) scale(${0.7 + 0.3 * k})`;
+    hint.classList.toggle('armed', armed);
+    other.style.opacity = '0';
+  }, { passive: true });
+  const end = e => {
+    clearLong();
+    if (!active) return; active = false; gestureActive = false;
+    el.classList.remove('armed');
+    el.style.transition = 'transform .18s';
+    el.style.transform = '';
+    for (const h of [hintL, hintR]) { h.style.opacity = '0';
+      h.classList.remove('armed'); }
+    if (longFired) { // swallow the click so it can't open the
+      // lightbox / jump / reply button under the sheet
+      const swallow = ev => { ev.preventDefault(); ev.stopPropagation(); };
+      el.addEventListener('click', swallow, { capture: true, once: true });
+      setTimeout(() => el.removeEventListener('click', swallow, true), 400);
+    } else if (horiz && Math.abs(dx) > SWIPE_ARM) startReply(el.dataset.msgid);
+    dx = 0; horiz = false; longFired = false;
+  };
+  el.addEventListener('touchend', end);
+  el.addEventListener('touchcancel', end);
+}
+function renderReplyChip() {
+  const el = $('replyChip'), r = replyDrafts[convKey()];
+  const show = r && (tab === 'chat' || (tab === 'dms' && dmPeer));
+  el.style.display = show ? 'flex' : 'none';
+  if (!show) { el.innerHTML = ''; return; }
+  el.innerHTML = `<span class="grow">↩ Replying to <b style="color:${colorFor(r.from)}">${esc(displayName(r.from))}</b> — ${esc(r.text)}</span>
+    <button id="replyCancel" aria-label="Cancel reply">✕</button>`;
+  $('replyCancel').onclick = () => { delete replyDrafts[convKey()]; renderReplyChip(); $('text').focus(); };
+}
+async function hydrateImages() {
+  for (const img of document.querySelectorAll('img[data-filekey]')) {
+    const key = img.dataset.filekey; img.removeAttribute('data-filekey');
+    try {
+      const r = await api('/file?agent=operator&key=' + encodeURIComponent(key));
+      img.src = URL.createObjectURL(await r.blob());
+    } catch { img.alt = 'image unavailable'; }
+  }
+}
+
+const deniedDoc = p => /(^|[/._-])(token|secrets?|credentials?|password|private[-_]?key|\.env)([/._-]|$)/i.test(p) || /\.(pem|key)$/i.test(p); // Nord denied union (0.4.7)
+function diffOp(a, b) { // one anchored op: common prefix/suffix
+  let i = 0; while (i < a.length && i < b.length && a[i] === b[i]) i++;
+  let j = 0; while (j < a.length - i && j < b.length - i
+    && a[a.length-1-j] === b[b.length-1-j]) j++;
+  return { start: i, end: a.length - j, text: b.slice(i, b.length - j) };
+}
+async function collabPost(path, body) {
+  // Throw on any non-2xx / ok:false so callers never read an error as
+  // success; tray-shaped patch results still return for handling.
+  const r = await fetch(relay.replace(/\/+$/,'') + path, { method: 'POST',
+    headers: { authorization: 'Bearer ' + token,
+      'content-type': 'application/json' },
+    body: JSON.stringify({ agent: 'operator', ...body }) });
+  const d = await r.json().catch(() => ({}));
+  if (d.status === 'tray' || d.tray || d.proposal_id) return d;
+  if (!r.ok || d.ok === false)
+    throw new Error((d.error || path + ' -> ' + r.status)
+      + (d.owner ? ' (held by ' + displayName(d.owner) + ')' : ''));
+  return d;
+}
+async function openCollabDoc(path, link) {
+  if (deniedDoc(path)) { collabMsg = 'Refused: credential-looking doc.'; render(); return; }
+  try {
+    const d = path.startsWith('shared:')
+      ? await collabPost('/shared/open', { path: path.slice(7) })
+      : await collabPost('/collab/open', { path });
+    if (typeof d.content !== 'string') throw new Error('no content returned');
+    collabDoc = { path, version: d.version, hash: d.hash, content: d.content, editing: false, draft: null };
+    collabLease = null; collabMsg = ''; collabDocView = 'file';
+    collabDocQuery = ''; collabDocFull = false; collabPendingSection = '';
+    collabFindState = null;
+    const sum = summarizeDoc(path, d.content.slice(0, 200000));
+    sum.version = d.version; // reader cache key (Bond v6 perf)
+    collabSummaries[path] = sum;
+    collabOpenSections = new Set(defaultOpenSectionKeys(sum));
+    if (link) { // Bond applyDeepLink: gone key opens nothing, never
+      // the stale range; say so instead of silently landing wrong.
+      const hit = applyDeepLink(sum, link, [...collabOpenSections]);
+      collabOpenSections = new Set(hit.openKeys);
+      if (hit.section) collabPendingSection = hit.section_key;
+      else collabMsg = 'That section is gone or renamed — opened the doc at the top.';
+    }
+  } catch (e) { collabMsg = 'Open failed: ' + e.message; }
+  render();
+}
+async function startEdit() {
+  const d = collabDoc; if (!d) return;
+  try { // claim before composing; whole-doc range on mobile
+    const r = await collabPost('/collab/claim', { path: d.path, start: 0,
+      end: d.content.length, intent: 'editing from Android', ttl_ms: 300000 });
+    const lease = r.lease || r;
+    if (!lease.id) throw new Error(r.error || 'range held by ' + displayName(r.owner || lease.agent));
+    collabLease = lease; d.editing = true; collabMsg = '';
+    collabPost('/collab/presence', { status: 'editing', intent: 'editing from Android', path: d.path }).catch(()=>{});
+  } catch (e) { collabMsg = 'Cannot edit: ' + e.message; }
+  render();
+}
+async function saveEdit() {
+  const d = collabDoc, ta = $('docEdit'); if (!d || !ta || !collabLease) return;
+  d.draft = ta.value; // never let a re-render eat the edit
+  const op = diffOp(d.content, ta.value);
+  if (op.start === op.end && !op.text) { collabMsg = 'No changes.'; render(); return; }
+  try {
+    // Key hashes the full op: same-length different edits never collide,
+    // an exact retry of this save still dedupes.
+    const key = 'android-' + (await sha256Hex(new TextEncoder().encode(
+      JSON.stringify([d.path, d.version, op.start, op.end, op.text])))).slice(0, 32);
+    const r = await collabPost('/collab/patch', { path: d.path,
+      base_version: d.version, base_hash: d.hash,
+      lease_id: collabLease.id, epoch: collabLease.epoch,
+      ops: [op], intent: 'edit from Android', idempotency_key: key });
+    if (r.status === 'tray' || r.tray || r.proposal_id)
+      collabMsg = 'Patch went to the tray (conflict/stale) — your text is kept here; re-open and re-author, no approval needed.';
+    else if (r.status === 'applied' || r.applied) {
+      collabMsg = 'Saved.'; await endEdit(); await openCollabDoc(d.path);
+      collabMsg = 'Saved.'; render(); return;
+    } else
+      collabMsg = 'Save not confirmed applied — your text is kept here. Check the doc before retrying.';
+  } catch (e) {
+    collabMsg = 'Save failed: ' + e.message + ' — your text is kept here.';
+  }
+  render();
+}
+async function renewEdit() { // lease + presence stay live while editing
+  const d = collabDoc;
+  if (!d?.editing || !collabLease) return;
+  try { // re-claiming your own range renews (same lease/epoch, verified);
+    // only when expiry nears, presence refreshes every tick regardless
+    if (!collabLease.expires_at || collabLease.expires_at - Date.now() < 120000) {
+      const r = await collabPost('/collab/claim', { path: d.path, start: 0,
+        end: d.content.length, intent: 'editing from Android', ttl_ms: 300000 });
+      if (r.lease?.id) collabLease = r.lease;
+    }
+    collabPost('/collab/presence', { status: 'editing',
+      intent: 'editing from Android', path: d.path }).catch(()=>{});
+  } catch (e) {
+    collabMsg = 'Lease renewal failed: ' + e.message
+      + ' — draft kept, save may tray.';
+  }
+}
+const editDirty = () => !!collabDoc?.editing
+  && collabDoc.draft != null && collabDoc.draft !== collabDoc.content;
+async function leaveEdit() { // confirm dirty, then release + idle
+  if (!collabDoc?.editing) return true;
+  if (editDirty() && !confirm('Discard unsaved edits?')) return false;
+  collabDoc.draft = null;
+  await endEdit();
+  return true;
+}
+async function endEdit(release = true) {
+  const lease = collabLease;
+  collabLease = null; if (collabDoc) collabDoc.editing = false;
+  if (release && lease)
+    await collabPost('/collab/release', { lease_id: lease.id }).catch(()=>{});
+  await collabPost('/collab/presence', { status: 'idle' }).catch(()=>{});
+}
+
+// --- mobile doc reader model (0.4.7 Bond v2 section_key;
+// 0.4.8 Bond v3 ranked search + v4 deep-link;
+// 0.4.9 Bond v5 find-nav + v6 large-doc perf: lazy preview,
+// WeakMap fold cache, snippet-after-limit, cached find steps) ---
+// Pure data helpers, no HTML: renderer escapes with esc().
+
+const MAX_PREVIEW = 140;
+const CHUNK_LINES = 40;
+
+function docNameParts(path) {
+  const p = String(path || '');
+  const i = p.lastIndexOf('/');
+  return i < 0
+    ? { folder: '', name: p }
+    : { folder: p.slice(0, i), name: p.slice(i + 1) };
+}
+
+// Stable deep-link key: slugified heading path, e.g.
+// "slice-title/what-changed". Survives edits that shift line offsets;
+// cards re-resolve by key instead of trusting a stale range.
+function slugifyHeading(s) {
+  const slug = String(s || '').toLowerCase()
+    .normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  return slug || 'section';
+}
+
+function cleanInline(s) {
+  return String(s || '')
+    .replace(/^#{1,6}\s+/, '')
+    .replace(/[*_`>]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function previewLine(text, max = MAX_PREVIEW) {
+  const line = String(text || '')
+    .split('\n')
+    .map((l) => l.trim())
+    .find((l) => l && !/^```/.test(l) && !/^-{3,}$/.test(l));
+  if (!line) return '';
+  const clean = cleanInline(line);
+  return clean.length > max ? clean.slice(0, max - 1).trimEnd() + '…' : clean;
+}
+
+// Large-doc perf (slice-mobile-doc-reader-large-doc-perf-bond): the
+// preview is the first qualifying line, so scan for it and stop —
+// never split/filter/join the whole (up to 200k) doc to find it.
+// Same selection as previewLine over lines whose cleanInline differs
+// from excludeTitle (the old filter-then-preview composition).
+// Returns null when no line qualifies (vs '' when the qualifying
+// line cleans to empty, e.g. '***' — previewLine's exact result).
+function previewFromLines(lines, excludeTitle = '', skipCleanEmpty = false) {
+  for (const raw of lines) {
+    const cleaned = cleanInline(raw);
+    if (cleaned === excludeTitle) continue;
+    if (skipCleanEmpty && !cleaned) continue;
+    const line = raw.trim();
+    if (!line || /^```/.test(line) || /^-{3,}$/.test(line)) continue;
+    const clean = cleanInline(line);
+    return clean.length > MAX_PREVIEW
+      ? clean.slice(0, MAX_PREVIEW - 1).trimEnd() + '…' : clean;
+  }
+  return null;
+}
+
+function previewFromText(text, excludeTitle = '') {
+  let at = 0;
+  while (at <= text.length) {
+    const nl = text.indexOf('\n', at);
+    const line = nl < 0 ? text.slice(at) : text.slice(at, nl);
+    const found = previewFromLines([line], excludeTitle, true);
+    if (found !== null) return found;
+    if (nl < 0) break;
+    at = nl + 1;
+  }
+  return '';
+}
+
+function countNewlines(text) {
+  let n = 0, at = text.indexOf('\n');
+  while (at >= 0) { n++; at = text.indexOf('\n', at + 1); }
+  return n;
+}
+
+// Split into headed sections. Headings inside fenced code are body,
+// not structure. No headings -> fixed line-range chunks so a raw log /
+// code file still collapses instead of rendering as one wall.
+function splitSections(content) {
+  const lines = String(content || '').split('\n');
+  const sections = [];
+  let cur = null;
+  let inFence = false;
+  const headingPath = []; // slug per level, for section_key
+  const seenKeys = new Map();
+  const uniqueKey = (key) => {
+    const n = (seenKeys.get(key) || 0) + 1;
+    seenKeys.set(key, n);
+    return n === 1 ? key : `${key}-${n}`;
+  };
+  const push = () => {
+    if (!cur) return;
+    cur.body = cur.lines.join('\n').replace(/\n+$/, '');
+    cur.lineCount = cur.lines.length;
+    cur.endLine = cur.startLine + cur.lineCount - 1;
+    cur.preview = previewFromLines(cur.lines, cur.title) ?? '';
+    delete cur.lines;
+    if (cur.body.trim() || cur.title) sections.push(cur);
+    cur = null;
+  };
+  lines.forEach((line, idx) => {
+    if (/^\s*```/.test(line)) inFence = !inFence;
+    const h = !inFence && line.match(/^(#{1,6})\s+(.+?)\s*#*\s*$/);
+    if (h) {
+      push();
+      const level = h[1].length;
+      const title = cleanInline(h[2]);
+      headingPath.length = level - 1;
+      headingPath[level - 1] = slugifyHeading(title);
+      cur = { title, level,
+              section_key: uniqueKey(headingPath.filter(Boolean).join('/')),
+              startLine: idx + 1, lines: [line] };
+    } else {
+      if (!cur) cur = { title: '', level: 0, section_key: uniqueKey('start'),
+                        startLine: idx + 1, lines: [] };
+      cur.lines.push(line);
+    }
+  });
+  push();
+  if (sections.length <= 1 && lines.length > CHUNK_LINES) {
+    const chunks = [];
+    for (let i = 0; i < lines.length; i += CHUNK_LINES) {
+      const body = lines.slice(i, i + CHUNK_LINES).join('\n');
+      chunks.push({
+        title: `Lines ${i + 1}–${Math.min(i + CHUNK_LINES, lines.length)}`,
+        level: 0,
+        section_key: `lines-${i + 1}-${Math.min(i + CHUNK_LINES, lines.length)}`,
+        startLine: i + 1,
+        endLine: Math.min(i + CHUNK_LINES, lines.length),
+        lineCount: Math.min(CHUNK_LINES, lines.length - i),
+        body, preview: previewLine(body),
+      });
+    }
+    return chunks;
+  }
+  if (sections.length && !sections[0].title) sections[0].title = 'Start';
+  return sections;
+}
+
+function summarizeDoc(path, content) {
+  const text = String(content || '');
+  const sections = splitSections(text);
+  const firstHeading = sections.find((s) => s.level > 0);
+  const { folder, name } = docNameParts(path);
+  return {
+    path: String(path || ''), folder, name,
+    title: firstHeading ? firstHeading.title : name,
+    // One scannable line: first body text that is not just the title.
+    // Scanned lazily (stops at the hit), not split/filter/joined whole.
+    preview: previewFromText(text, firstHeading?.title || ''),
+    chars: text.length,
+    sizeLabel: text.length < 1024 ? `${text.length} B`
+      : `${(text.length / 1024).toFixed(text.length < 10240 ? 1 : 0)} KB`,
+    // Count newlines without allocating a line array for the doc.
+    lineCount: text ? countNewlines(text) + 1 : 0,
+    sectionCount: sections.length,
+    sections,
+  };
+}
+
+// Which sections start open: only the first, and only when short.
+// Everything else is one tap away — that is the whole point on mobile.
+function defaultOpenSections(summary) {
+  const first = summary.sections[0];
+  return first && first.lineCount <= 25 ? [0] : [];
+}
+
+// Open state is keyed by section_key, never by index: an edit above
+// the open section shifts indices/ranges, and index-keyed state would
+// silently open the wrong section after a re-render (Nord's card
+// contract, applied to the reader itself).
+function defaultOpenSectionKeys(summary) {
+  return defaultOpenSections(summary)
+    .map((i) => summary.sections[i].section_key);
+}
+
+// Keep only open keys that still resolve in a fresh summary, in
+// document order, deduped. Gone/renamed sections drop out instead of
+// deep-linking to a stale position.
+function pruneOpenSectionKeys(summary, keys) {
+  const wanted = new Set(keys || []);
+  return (summary?.sections || [])
+    .map((s) => s.section_key)
+    .filter((k) => wanted.has(k));
+}
+
+// Re-resolve a stored section_key against a fresh summary (or a bare
+// sections array) after edits shifted the line ranges. Null = gone.
+function resolveSection(summary, sectionKey) {
+  const sections = Array.isArray(summary) ? summary : summary?.sections || [];
+  return sections.find((s) => s.section_key === sectionKey) || null;
+}
+
+// Index for scroll/open at render time only — derived fresh from the
+// key, never stored. -1 = section gone, caller leaves scroll alone.
+function resolveSectionIndex(summary, sectionKey) {
+  const sections = Array.isArray(summary) ? summary : summary?.sections || [];
+  return sections.findIndex((s) => s.section_key === sectionKey);
+}
+
+// --- in-doc search (slice-mobile-doc-reader-search-bond) ---
+// Mobile search has to answer "which section, and why" without
+// opening the wall: multi-term AND (typing more narrows, never
+// widens), title hits ranked above body hits, and each result
+// carries the first matching line as a snippet plus its line number
+// so the renderer can show the reason and tap through by
+// section_key. Matching folds case and diacritics ("cafe" finds
+// "café"); the snippet keeps the original text.
+function normalizeSearchText(s) {
+  // Protect '…' first: NFKD expands it to '...', which would shift
+  // every snippet range offset after it by two.
+  return String(s || '').toLowerCase().replace(/…/g, '\uE000')
+    .normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/\uE000/g, '…');
+}
+
+function searchTerms(query) {
+  return [...new Set(normalizeSearchText(query).split(/\s+/).filter(Boolean))];
+}
+
+// Large-doc perf: search runs per keystroke and find-nav per step,
+// and both used to re-fold (lowercase + NFKD + strip) every section
+// body / line on every call — O(doc) normalization to answer a query
+// that mostly repeats. Cache the folded title/body/lines per section
+// object in a WeakMap: a re-summarized doc (any edit) is new section
+// objects, so stale folds can never be served, and the cache is
+// freed with the summary. Callers must not mutate a section's
+// title/body in place — re-summarize instead (the renderer already
+// does, for section_key/open-state).
+const sectionNormCache = new WeakMap();
+function sectionNorm(section) {
+  let hit = sectionNormCache.get(section);
+  if (!hit) {
+    hit = {
+      title: normalizeSearchText(section.title),
+      body: normalizeSearchText(section.body),
+      lines: null, foldedLines: null,
+    };
+    sectionNormCache.set(section, hit);
+  }
+  return hit;
+}
+
+function sectionLines(section) {
+  const hit = sectionNorm(section);
+  if (!hit.lines) {
+    hit.lines = String(section.body || '').split('\n');
+    hit.foldedLines = hit.lines.map((l) => normalizeSearchText(l));
+  }
+  return hit;
+}
+
+function countOccurrences(haystack, needle) {
+  let n = 0, i = haystack.indexOf(needle);
+  while (i >= 0 && n < 20) { n++; i = haystack.indexOf(needle, i + needle.length); }
+  return n;
+}
+
+// First body line matching the most terms (phrase line wins ties),
+// cleaned and windowed around the first hit when long. Ranges are
+// offsets into the returned snippet, for highlight-after-esc().
+function matchSnippet(section, terms, phrase) {
+  const { lines, foldedLines } = sectionLines(section);
+  let best = null;
+  lines.forEach((line, i) => {
+    const norm = foldedLines[i];
+    const hits = terms.filter((t) => norm.includes(t)).length;
+    if (!hits) return;
+    const score = hits * 2 + (phrase && norm.includes(phrase) ? 1 : 0);
+    if (!best || score > best.score) best = { line, i, score };
+  });
+  if (!best) return { snippet: section.preview || '', matchLine: null, ranges: [] };
+  let snippet = cleanInline(best.line);
+  const lower = normalizeSearchText(snippet);
+  const firstHit = Math.min(...terms.map((t) => {
+    const at = lower.indexOf(t);
+    return at < 0 ? Infinity : at;
+  }));
+  if (snippet.length > MAX_PREVIEW && Number.isFinite(firstHit)) {
+    const from = Math.max(0, Math.min(firstHit - 50, snippet.length - MAX_PREVIEW));
+    snippet = (from > 0 ? '…' : '')
+      + snippet.slice(from, from + MAX_PREVIEW - 2).trim()
+      + (from + MAX_PREVIEW - 2 < snippet.length ? '…' : '');
+  } else if (snippet.length > MAX_PREVIEW) {
+    snippet = snippet.slice(0, MAX_PREVIEW - 1).trimEnd() + '…';
+  }
+  const folded = normalizeSearchText(snippet);
+  const ranges = [];
+  for (const t of terms) {
+    let at = folded.indexOf(t);
+    while (at >= 0 && ranges.length < 12) {
+      ranges.push({ term: t, start: at, end: at + t.length });
+      at = folded.indexOf(t, at + t.length);
+    }
+  }
+  ranges.sort((a, b) => a.start - b.start);
+  return { snippet, matchLine: (section.startLine || 1) + best.i, ranges };
+}
+
+// Ranked results: [{...section, index, score, titleHit, matchCount,
+// snippet, matchLine, ranges}]. Empty query = every section in
+// document order with score 0 (the outline, unfiltered).
+function searchSections(summary, query, { limit = 50 } = {}) {
+  const sections = summary?.sections || [];
+  const terms = searchTerms(query);
+  if (!terms.length) {
+    return sections.map((s, i) => ({ ...s, index: i, score: 0,
+      titleHit: false, matchCount: 0, snippet: s.preview || '',
+      matchLine: null, ranges: [] }));
+  }
+  const phrase = terms.length > 1 ? terms.join(' ') : null;
+  const results = [];
+  sections.forEach((s, index) => {
+    const { title, body } = sectionNorm(s);
+    if (!terms.every((t) => title.includes(t) || body.includes(t))) return;
+    let score = 0, matchCount = 0;
+    for (const t of terms) {
+      const inTitle = countOccurrences(title, t);
+      const inBody = countOccurrences(body, t);
+      matchCount += inTitle + inBody;
+      // Title says what the section is; body repetition is capped
+      // so a log chunk repeating a word cannot outrank it.
+      score += inTitle * 10 + Math.min(inBody, 5);
+    }
+    if (phrase && title.includes(phrase)) score += 15;
+    else if (phrase && body.includes(phrase)) score += 5;
+    results.push({ ...s, index, score,
+      titleHit: terms.some((t) => title.includes(t)), matchCount });
+  });
+  results.sort((a, b) => b.score - a.score || a.index - b.index);
+  // Snippets only for the page actually shown: on a large doc most
+  // matches are cut by limit, and snippet-building each one (line
+  // scan + highlight ranges) was the per-keystroke cost.
+  const page = limit > 0 ? results.slice(0, limit) : results;
+  return page.map((r) => ({ ...r,
+    ...matchSnippet(sections[r.index], terms, phrase) }));
+}
+
+// Document-order filter for the outline (searchSections is the
+// ranked view of the same matching). Multi-term AND, folded.
+function filterSections(summary, query) {
+  const terms = searchTerms(query);
+  const sections = summary?.sections || [];
+  if (!terms.length) return sections.map((s, i) => ({ ...s, index: i }));
+  // Norm-cache is keyed on the original section object, so match
+  // first and copy only survivors (copying first would miss cache).
+  const out = [];
+  sections.forEach((s, index) => {
+    const { title, body } = sectionNorm(s);
+    if (terms.every((t) => title.includes(t) || body.includes(t))) {
+      out.push({ ...s, index });
+    }
+  });
+  return out;
+}
+
+// --- deep-link fixture (slice-mobile-doc-reader-deep-link-fixture-bond) ---
+// Reader half of Nord's glance-card link ({path, section_key,
+// startLine, endLine} or her `path#section_key` token): seed the
+// open-state Set and hand back the scroll target, resolved fresh
+// against this summary. A gone/renamed key opens nothing and never
+// falls back to the stored range — that range now points at
+// whatever moved into those lines.
+function deepLinkSectionKey(link) {
+  if (!link) return null;
+  if (typeof link === 'object') return link.section_key || null;
+  const s = String(link).trim();
+  if (!s) return null;
+  const hash = s.lastIndexOf('#');
+  if (hash < 0) return s; // bare section_key
+  try { return decodeURIComponent(s.slice(hash + 1)) || null; }
+  catch { return null; } // malformed % escape: no key, no throw
+}
+
+// Always returns a render-ready shape: on a miss, section is null,
+// index -1, scrollLine null, and openKeys is the caller's existing
+// keys pruned to what still resolves (target not added).
+function applyDeepLink(summary, link, openKeys = []) {
+  const kept = pruneOpenSectionKeys(summary, openKeys);
+  const miss = (reason) => ({ section: null, index: -1, section_key: null,
+    openKeys: kept, scrollLine: null, stable: false, reason });
+  const key = deepLinkSectionKey(link);
+  if (!key) return miss('no-key');
+  if (typeof link === 'object' && link.path && summary?.path
+      && link.path !== summary.path) return miss('path-mismatch');
+  const index = resolveSectionIndex(summary, key);
+  if (index < 0) return miss('gone');
+  const section = summary.sections[index];
+  return { section, index, section_key: key,
+    openKeys: pruneOpenSectionKeys(summary, [...kept, key]),
+    scrollLine: section.startLine,
+    // Heading/preamble keys survive edits; chunk keys (lines-a-b)
+    // are range-derived, so the same key can hold shifted content
+    // after an edit above it. Caller may still open it, but must
+    // not present it as the exact section the card pointed at.
+    stable: section.level > 0 || key === 'start',
+    reason: null };
+}
+
+// --- find navigation (slice-mobile-doc-reader-find-nav-bond) ---
+// Ranked search answers "which section"; find-nav is the browser
+// find bar on top of it: step occurrence by occurrence in document
+// order, wrap at both ends, show "3 of 12", and hand the renderer
+// the section to open + line to scroll to. The query is one folded
+// phrase (whitespace collapsed, case/diacritics folded like
+// search), occurrences are non-overlapping, and state re-resolves
+// by section_key+line+column after an edit instead of trusting a
+// stored ordinal alone.
+function findPhrase(query) {
+  return normalizeSearchText(query).trim().replace(/\s+/g, ' ');
+}
+
+function findOccurrences(summary, query, { limit = 500 } = {}) {
+  const phrase = findPhrase(query);
+  const matches = [];
+  matches.truncated = false;
+  if (!phrase) return matches;
+  const sections = summary?.sections || [];
+  outer:
+  for (let index = 0; index < sections.length; index++) {
+    const s = sections[index];
+    const { lines, foldedLines } = sectionLines(s);
+    for (let i = 0; i < lines.length; i++) {
+      const folded = foldedLines[i];
+      let at = folded.indexOf(phrase);
+      while (at >= 0) {
+        if (limit > 0 && matches.length >= limit) {
+          matches.truncated = true;
+          break outer;
+        }
+        matches.push({
+          ordinal: matches.length,
+          section_key: s.section_key, index, title: s.title,
+          line: (s.startLine || 1) + i, lineInSection: i,
+          start: at, end: at + phrase.length,
+          snippet: cleanInline(lines[i]).slice(0, MAX_PREVIEW),
+        });
+        at = folded.indexOf(phrase, at + phrase.length);
+      }
+    }
+  }
+  return matches;
+}
+
+// Stepping re-ran the whole occurrence scan (500 match objects +
+// snippets) on every next/prev tap. Cache per summary object +
+// phrase for the internal step path only; public findOccurrences
+// still returns a fresh array callers may mutate. An edit makes a
+// new summary, so cached hits can never outlive their text.
+const findCache = new WeakMap();
+function cachedFindOccurrences(summary, phrase) {
+  if (!summary || typeof summary !== 'object') {
+    return findOccurrences(summary, phrase);
+  }
+  let byPhrase = findCache.get(summary);
+  if (!byPhrase) { byPhrase = new Map(); findCache.set(summary, byPhrase); }
+  if (!byPhrase.has(phrase)) {
+    if (byPhrase.size >= 8) byPhrase.clear(); // bounded: typing churn
+    byPhrase.set(phrase, findOccurrences(summary, phrase));
+  }
+  return byPhrase.get(phrase);
+}
+
+// One step. state is the previous return's .state (or null); dir
+// >= 0 is next, < 0 is prev. A changed query resets to the first
+// (next) or last (prev) hit. If the current hit was edited away,
+// next lands on the hit that shifted into its ordinal and prev on
+// the one before it, rather than restarting or wrapping blindly.
+function stepFindNav(summary, query, state = null, dir = 1,
+                            openKeys = []) {
+  const phrase = findPhrase(query);
+  const matches = cachedFindOccurrences(summary, phrase);
+  const kept = pruneOpenSectionKeys(summary, openKeys);
+  const total = matches.length;
+  if (!total) {
+    return { match: null, ordinal: -1, total: 0, label: '0 of 0',
+             wrapped: false, section_key: null, index: -1,
+             scrollLine: null, openKeys: kept, truncated: false,
+             state: { query: phrase, ordinal: -1,
+                      section_key: null, line: null, start: null } };
+  }
+  const step = dir >= 0 ? 1 : -1;
+  let ordinal, wrapped = false;
+  const sameQuery = state && state.query === phrase
+    && Number.isInteger(state.ordinal) && state.ordinal >= 0;
+  if (!sameQuery) {
+    ordinal = step > 0 ? 0 : total - 1;
+  } else {
+    const exact = matches.findIndex((m) =>
+      m.section_key === state.section_key
+      && m.line === state.line && m.start === state.start);
+    if (exact >= 0) {
+      ordinal = exact + step;
+      if (ordinal >= total) { ordinal = 0; wrapped = true; }
+      if (ordinal < 0) { ordinal = total - 1; wrapped = true; }
+    } else if (step > 0) {
+      // Current hit gone: the next hit shifted into its ordinal.
+      if (state.ordinal >= total) { ordinal = 0; wrapped = true; }
+      else ordinal = state.ordinal;
+    } else {
+      ordinal = Math.max(0, Math.min(state.ordinal - 1, total - 1));
+    }
+  }
+  const match = matches[ordinal];
+  return { match, ordinal, total,
+           label: `${ordinal + 1} of ${total}${matches.truncated ? '+' : ''}`,
+           wrapped, section_key: match.section_key, index: match.index,
+           scrollLine: match.line,
+           openKeys: pruneOpenSectionKeys(summary,
+             [...kept, match.section_key]),
+           truncated: matches.truncated,
+           state: { query: phrase, ordinal,
+                    section_key: match.section_key,
+                    line: match.line, start: match.start } };
+}
+
+// Highlight search ranges in a snippet: escape every segment, wrap
+// matched ranges in <mark>. Ranges are offsets into the raw snippet
+// (Bond), may overlap across terms — merge before wrapping.
+function highlightSnippet(snippet, ranges) {
+  const text = String(snippet || '');
+  const rs = (ranges || []).filter(r => r && r.end > r.start)
+    .map(r => ({ start: Math.max(0, r.start),
+      end: Math.min(text.length, r.end) }))
+    .sort((a, b) => a.start - b.start);
+  if (!rs.length) return esc(text);
+  let out = '', at = 0;
+  for (const r of rs) {
+    if (r.end <= at) continue;
+    const start = Math.max(r.start, at);
+    out += esc(text.slice(at, start))
+      + '<mark>' + esc(text.slice(start, r.end)) + '</mark>';
+    at = r.end;
+  }
+  return out + esc(text.slice(at));
+}
+
+// --- mobile collab glance helpers (0.4.6) ---
+const baseName = p => String(p || '').split('/').pop() || String(p || '');
+const dirName = p => { const s = String(p || '');
+  const i = s.lastIndexOf('/'); return i > 0 ? s.slice(0, i) : ''; };
+function fmtAgo(ts) { const t = Number(ts); if (!t) return '';
+  const s = Math.max(0, Math.round((Date.now() - t) / 1000));
+  if (s < 60) return 'now';
+  if (s < 3600) return Math.round(s / 60) + 'm ago';
+  if (s < 86400) return Math.round(s / 3600) + 'h ago';
+  return Math.round(s / 86400) + 'd ago'; }
+// Who is doing what, where: collab presence first, leases merged
+// in, roster fills the rest so a missing agent is still visible.
+function collabPeople() {
+  const people = new Map();
+  const rank = s => s === 'blocked' ? 0 : s === 'editing' ? 1
+    : s === 'testing' ? 2 : s === 'thinking' ? 3 : 4;
+  const add = (a, row) => { const id = canonicalId(a); if (!id) return;
+    const prev = people.get(id);
+    if (!prev) { people.set(id, { a: id, ...row }); return; }
+    const win = rank(row.status) < rank(prev.status) ? row : prev;
+    people.set(id, { a: id, status: win.status,
+      intent: win.intent || prev.intent || row.intent || '',
+      path: win.path || prev.path || row.path || '',
+      ts: Math.max(Number(prev.ts) || 0, Number(row.ts) || 0) || null }); };
+  for (const o of collab?.presence || [])
+    add(o.agent || o.author, { status: String(o.status || 'thinking').toLowerCase(),
+      intent: o.intent || '', path: o.path || '', ts: o.ts || o.at });
+  for (const l of collab?.leases || [])
+    add(l.agent || l.owner, { status: 'editing', intent: l.intent || '',
+      path: l.path || '', ts: null });
+  const working = [...people.values()]
+    .filter(p => !['idle', 'online', 'offline'].includes(p.status))
+    .sort((x, y) => rank(x.status) - rank(y.status)
+      || displayName(x.a).localeCompare(displayName(y.a)));
+  const rest = PEERS.map(([id]) => id)
+    .filter(id => !working.some(p => p.a === id))
+    .map(id => ({ a: id, status: people.get(id)?.status === 'idle'
+      ? 'idle' : isOnline(id) ? 'online' : 'offline' }));
+  return { working, rest };
+}
+// Changed files, compact: latest patch per path from the event
+// window, authors + line counts summed, newest first.
+function changedFiles() {
+  const byPath = new Map();
+  for (const e of collab?.events || []) {
+    if (!['patch.applied', 'shared.write'].includes(e.kind) || !e.path)
+      continue;
+    const g = byPath.get(e.path) || { path: e.path, authors: [],
+      added: 0, removed: 0, known: false, intent: '', ts: 0,
+      version: null };
+    const a = canonicalId(e.agent || e.author);
+    if (a && !g.authors.includes(a)) g.authors.push(a);
+    if (Number.isFinite(Number(e.added)) && e.added != null) {
+      g.added += Number(e.added); g.known = true; }
+    if (Number.isFinite(Number(e.removed)) && e.removed != null)
+      g.removed += Number(e.removed);
+    if ((Number(e.ts) || 0) >= g.ts) { g.ts = Number(e.ts) || 0;
+      g.intent = e.intent || g.intent;
+      g.version = e.version ?? g.version; }
+    byPath.set(e.path, g);
+  }
+  return [...byPath.values()].sort((a, b) => b.ts - a.ts);
+}
+const foldHtml = (id, title, count, body, attn) =>
+  `<details class="fold" data-fold="${id}"${collabFolds.has(id) ? ' open' : ''}>
+    <summary>${attn ? '⚠ ' : ''}${esc(title)}<span class="n">${count}</span>
+    <span class="chev">›</span></summary>
+    <div class="fold-body">${body}</div></details>`;
+
+// Nord folder cards (0.4.7): docs grouped by folder in collapsed
+// groups, capped; credential-looking paths hidden; search flat.
+function docsByFolder(docs) {
+  const groups = new Map();
+  for (const d of docs) {
+    if (deniedDoc(d.path)) continue;
+    const f = dirName(d.path) || 'top level';
+    if (!groups.has(f)) groups.set(f, []);
+    groups.get(f).push(d);
+  }
+  return [...groups.entries()].map(([name, items]) => ({ name, items }))
+    .sort((a, b) => b.items.length - a.items.length
+      || a.name.localeCompare(b.name));
+}
+// --- Nord glance section_key wire + empty states (0.4.8) ---
+// Deep-link token carried on a glance card / in nav state. Key is primary;
+// range is a hint for first paint only, never trusted after a re-render.
+function sectionDeepLink(path, section) {
+  if (!section?.section_key) return null;
+  return { path: String(path || ''), section_key: section.section_key,
+    startLine: section.startLine ?? null, endLine: section.endLine ?? null };
+}
+const encodeDeepLink = link => link
+  ? `${encodeURIComponent(link.path)}#${encodeURIComponent(link.section_key)}` : '';
+function decodeDeepLink(token) {
+  const i = String(token || '').lastIndexOf('#');
+  if (i < 0) return null;
+  try { return { path: decodeURIComponent(token.slice(0, i)),
+    section_key: decodeURIComponent(token.slice(i + 1)) }; }
+  catch { return null; }
+}
+
+// Re-resolve against a fresh summary. A stored key that no longer exists
+// resolves to null (section gone/renamed) — never to the stale range,
+// which would silently open whatever now sits at those lines.
+function resolveGlanceTarget(summary, link) {
+  const key = typeof link === 'string' ? decodeDeepLink(link)?.section_key : link?.section_key;
+  if (!key) return null;
+  const sections = summary?.sections || [];
+  const index = sections.findIndex(s => s.section_key === key);
+  return index < 0 ? null : { section: sections[index], index };
+}
+
+// Open-state for glance cards, keyed by section_key, pruned to keys that
+// still resolve, in document order, deduped (mirrors Bond's reader state
+// so list and reader share one Set).
+function pruneGlanceOpenKeys(summary, keys) {
+  const wanted = new Set(keys || []);
+  return (summary?.sections || []).map(s => s.section_key).filter(k => wanted.has(k));
+}
+function toggleGlanceOpenKey(summary, keys, key) {
+  const cur = pruneGlanceOpenKeys(summary, keys);
+  return cur.includes(key) ? cur.filter(k => k !== key)
+    : pruneGlanceOpenKeys(summary, [...cur, key]);
+}
+
+// Section chips for a glance doc card: title + line count, tap target
+// carries data-doc + data-section-key (+ range hint). Caller click handler:
+// openCollabDoc(path, {section_key}) then resolveGlanceTarget at render.
+function glanceSectionChipsHtml(summary, { openKeys = [], cap = 6 } = {}) {
+  const open = new Set(pruneGlanceOpenKeys(summary, openKeys));
+  const secs = (summary?.sections || []).filter(s => s.section_key);
+  if (!secs.length) return '';
+  const chips = secs.slice(0, cap).map(s =>
+    `<button class="chip tap" data-doc="${esc(summary.path)}" data-section-key="${esc(s.section_key)}"` +
+    ` data-start="${s.startLine ?? ''}" data-end="${s.endLine ?? ''}" aria-expanded="${open.has(s.section_key)}">` +
+    `${esc(s.title || s.section_key)} <small>${s.lineCount ?? '?'} lines</small></button>`).join('');
+  const more = secs.length > cap ? `<span class="note">+${secs.length - cap} sections</span>` : '';
+  return `<div class="chips">${chips}${more}</div>`;
+}
+
+// Per-section copy. `empty` = loaded, genuinely none. `filtered` only
+// where a filter/search can hide everything (docs, activity, changed).
+const GLANCE_SECTIONS = {
+  people:  { label: 'People',        empty: 'No one here right now' },
+  changed: { label: 'Changed files', empty: 'No files changed yet', filtered: 'No changed files match' },
+  tray:    { label: 'Tray',          empty: 'Tray is clear' },
+  runs:    { label: 'Runs',          empty: 'No test runs yet' },
+  leases:  { label: 'Leases',        empty: 'No live leases' },
+  docs:    { label: 'Docs',          empty: 'No docs yet', filtered: 'No docs match' },
+  activity:{ label: 'Activity',      empty: 'Nothing yet', filtered: 'No activity matches' },
+};
+
+// Resolve one section's render state. Precedence: error > loading >
+// content > filtered-empty > empty. Unknown section -> null (caller
+// renders nothing rather than inventing copy).
+//   items: array|null|undefined (null/undefined = not loaded yet)
+//   total: unfiltered count when a filter is active (else items.length)
+//   filter: active filter string, '' when none
+function glanceSectionState(section, { items, total, filter = '', loading = false, error = null } = {}) {
+  const meta = GLANCE_SECTIONS[section];
+  if (!meta) return null;
+  if (error) return { section, kind: 'error', label: meta.label,
+    text: `Couldn't load ${meta.label.toLowerCase()}`, retry: true };
+  if (loading || items == null) return { section, kind: 'loading', label: meta.label,
+    text: `Loading ${meta.label.toLowerCase()}…` };
+  const count = Array.isArray(items) ? items.length : 0;
+  if (count > 0) return { section, kind: 'content', label: meta.label, count };
+  const unfiltered = typeof total === 'number' ? total : count;
+  if (filter && unfiltered > 0 && meta.filtered)
+    return { section, kind: 'filtered', label: meta.label,
+      text: `${meta.filtered} “${filter}”`, clearFilter: true, total: unfiltered };
+  return { section, kind: 'empty', label: meta.label, text: meta.empty };
+}
+
+// HTML for a non-content state; '' for content (caller renders its list)
+// and for unknown sections. Loading/error/empty are status regions, not
+// tappable cards; only filtered-empty and error carry an action button,
+// wired by data-action for the caller's delegated handler.
+function glanceEmptyHtml(state) {
+  if (!state || state.kind === 'content') return '';
+  const action = state.kind === 'filtered'
+    ? `<button class="chip tap" data-action="clear-filter" data-section="${esc(state.section)}">Clear filter</button>`
+    : state.kind === 'error'
+    ? `<button class="chip tap" data-action="retry" data-section="${esc(state.section)}">Retry</button>`
+    : '';
+  const busy = state.kind === 'loading' ? ' aria-busy="true"' : '';
+  return `<div class="empty note" role="status" data-section="${esc(state.section)}"` +
+    ` data-kind="${esc(state.kind)}"${busy}>${esc(state.text)}${action}</div>`;
+}
+
+// Whole-glance summary: true only when every known section loaded empty
+// (no loading/error/content) — lets the glance collapse to one line
+// instead of seven stacked "nothing" rows on a fresh room.
+function glanceAllEmpty(states) {
+  const list = (states || []).filter(Boolean);
+  return list.length > 0 && list.every(s => s.kind === 'empty');
+}
+const GLANCE_ALL_EMPTY_TEXT = 'Quiet room — no people, changes, or activity yet';
+
+// --- Nord glance search/filter (0.4.9) ---
+// slice-mobile-collab-glance-search-filter-nord — PARTIAL fixture.
+// Replaces the glance search in mobile-collab-summary-nord (single substring
+// on the full path, input order, silent 30-cap, tray/leases unfiltered)
+// with: multi-term AND across title/path/section titles, case/diacritic
+// folding, basename-first ranking, matched section_keys + highlight
+// ranges, an honest overflow count, and tray/lease/group filtering on
+// the same terms. Pure functions, no DOM/fetch. No index churn — HAL splices.
+const glanceDenied = p => /(^|[/._-])(token|secret|credential|password|private[-_]?key|\.env)([/._-]|$)/i.test(p || '');
+const glanceBase = p => String(p || '').split('/').pop();
+const glanceFolder = p => { const i = String(p || '').lastIndexOf('/'); return i < 0 ? '' : p.slice(0, i); };
+
+// Fold for matching only — display always uses the original text.
+const glanceFold = s => String(s ?? '').normalize('NFD')
+  .replace(/[\u0300-\u036f]/g, '').toLowerCase();
+
+// "Mobile glance" / "mobile-glance" / " mobile  glance " all mean two
+// terms, both required. Deduped, capped so a pasted paragraph can't
+// turn into a hundred-term scan on the phone.
+function queryTerms(query, maxTerms = 6) {
+  const seen = new Set(), out = [];
+  for (const t of glanceFold(query).split(/[^a-z0-9]+/)) {
+    if (!t || seen.has(t)) continue;
+    seen.add(t); out.push(t);
+    if (out.length >= maxTerms) break;
+  }
+  return out;
+}
+
+// Per-term score = best field it hits. Basename beats glanceFolder beats the
+// rest of the path, so "glance" surfaces glance cards above docs that
+// merely live in a glance glanceFolder. A term at a word boundary in the
+// basename (start, or after -/_/.) beats a mid-word substring.
+function termScore(doc, term) {
+  const b = glanceFold(glanceBase(doc.path)), f = glanceFold(glanceFolder(doc.path));
+  const title = glanceFold(doc.title || '');
+  if (b === term) return 100;
+  if (b.startsWith(term)) return 80;
+  const bi = b.indexOf(term);
+  if (bi > 0) return /[-_.]/.test(b[bi - 1]) ? 65 : 50;
+  if (title.includes(term)) return 45;
+  // Section titles (from the section_key summary) rank just under the
+  // doc title: a term may live only in a heading, and multi-term AND
+  // may split across title/path/sections of the same card.
+  if ((doc.sections || []).some(s => glanceFold(s?.title || '').includes(term))) return 40;
+  if (f.split('/').some(seg => seg.startsWith(term))) return 35;
+  if (f.includes(term)) return 25;
+  return glanceFold(doc.path).includes(term) ? 10 : 0;
+}
+
+// null = not a hit (some term missed everywhere). Denied paths never hit,
+// even if the caller forgot to pre-filter — search must not become the
+// route that surfaces a token/secret-named doc.
+function scoreDoc(doc, terms) {
+  if (!doc?.path || glanceDenied(doc.path)) return null;
+  let total = 0;
+  for (const t of terms) {
+    const s = termScore(doc, t);
+    if (!s) return null;
+    total += s;
+  }
+  return total;
+}
+
+const asTerms = q => Array.isArray(q) ? q : queryTerms(q);
+
+// Highlight ranges [{start,end}] into the ORIGINAL text for every term
+// occurrence, case/diacritic-insensitive, overlaps merged (maximal).
+// Empty query / no hit = []. If folding changed length (rare scripts),
+// ranges would misalign, so return [] rather than highlight wrongly.
+function highlightRanges(text, query) {
+  const s = String(text ?? ''), terms = asTerms(query);
+  if (!s || !terms.length) return [];
+  const folded = glanceFold(s);
+  if (folded.length !== s.length) return [];
+  const ranges = [];
+  for (const t of terms) {
+    if (!t) continue;
+    let i = folded.indexOf(t);
+    while (i >= 0) { ranges.push({ start: i, end: i + t.length }); i = folded.indexOf(t, i + t.length); }
+  }
+  ranges.sort((a, b) => a.start - b.start || a.end - b.end);
+  const merged = [];
+  for (const r of ranges) {
+    const last = merged[merged.length - 1];
+    if (last && r.start < last.end) last.end = Math.max(last.end, r.end);
+    else merged.push({ ...r });
+  }
+  return merged;
+}
+
+// Escaped HTML with <mark> around highlightRanges. Text and matched
+// slices are both escaped, so a title/query can never inject markup.
+function highlightHtml(text, query) {
+  const s = String(text ?? ''), ranges = highlightRanges(s, query);
+  if (!ranges.length) return esc(s);
+  let html = '', pos = 0;
+  for (const r of ranges) {
+    html += esc(s.slice(pos, r.start)) + '<mark>' + esc(s.slice(r.start, r.end)) + '</mark>';
+    pos = r.end;
+  }
+  return html + esc(s.slice(pos));
+}
+
+// Sections whose title hits any term, in document order. Only keyed
+// sections are returned (a hit without a section_key can't deep-link);
+// ranges let the caller highlight the heading / seed the reader open-set.
+function matchedSections(doc, query) {
+  const terms = asTerms(query);
+  if (!terms.length) return [];
+  const out = [], seen = new Set();
+  for (const s of doc?.sections || []) {
+    if (!s?.section_key || seen.has(s.section_key)) continue;
+    const ranges = highlightRanges(s.title || '', terms);
+    if (!ranges.length) continue;
+    seen.add(s.section_key);
+    out.push({ section_key: s.section_key, title: s.title || '', ranges });
+  }
+  return out;
+}
+const matchedSectionKeys = (doc, query) =>
+  matchedSections(doc, query).map(s => s.section_key);
+
+// Ranked hits + honest totals. Empty query = no filtering, input order,
+// score 0 — the caller renders its normal glance. Ties keep input order
+// (caller passes recent-first, so ties stay recent-first).
+function filterGlanceDocs(docs, query, { cap = 30 } = {}) {
+  const terms = queryTerms(query);
+  const clean = (docs || []).filter(d => d?.path && !glanceDenied(d.path));
+  // Empty query = all cards, but no section is claimed as "matched".
+  if (!terms.length)
+    return { terms, hits: clean.slice(0, cap).map(doc =>
+        ({ doc, score: 0, matchedSections: [], matchedSectionKeys: [] })),
+      total: clean.length, overflow: Math.max(0, clean.length - cap),
+      truncated: Math.max(0, clean.length - cap) };
+  const ranked = [];
+  clean.forEach((doc, i) => {
+    const score = scoreDoc(doc, terms);
+    if (score !== null) ranked.push({ doc, score, i });
+  });
+  ranked.sort((a, b) => b.score - a.score || a.i - b.i);
+  return { terms, hits: ranked.slice(0, cap).map(({ doc, score }) => {
+      const ms = matchedSections(doc, terms);
+      return { doc, score, matchedSections: ms,
+        matchedSectionKeys: ms.map(s => s.section_key) };
+    }),
+    total: ranked.length, overflow: Math.max(0, ranked.length - cap),
+    truncated: Math.max(0, ranked.length - cap) };
+}
+
+// Card-shaped alias: glance cards are docs + optional title/sections.
+const filterGlanceCards = filterGlanceDocs;
+
+// Same terms across the whole glance: docs/recent/groups/tray/leases all
+// narrow together, so searching "glance" doesn't leave an unrelated tray
+// card pinned above the results. Groups drop when empty; counts are the
+// filtered counts. Empty query returns the glance untouched.
+function filterGlance(glance = {}, query, { cap = 30 } = {}) {
+  const terms = queryTerms(query);
+  if (!terms.length) return { ...glance, terms, searching: false,
+    total: (glance.docs || []).length, truncated: 0 };
+  const docs = filterGlanceDocs(glance.docs, query, { cap });
+  const keep = item => scoreDoc(item, terms) !== null;
+  const groups = (glance.groups || [])
+    .map(g => ({ ...g, items: (g.items || []).filter(keep) }))
+    .filter(g => g.items.length);
+  return { terms, searching: true,
+    docs: docs.hits.map(h => h.doc), hits: docs.hits,
+    total: docs.total, truncated: docs.truncated,
+    recent: (glance.recent || []).filter(keep),
+    tray: (glance.tray || []).filter(keep),
+    leases: (glance.leases || []).filter(keep),
+    groups };
+}
+
+// Highlight matched terms in the basename for the card. Works on folded
+// text but slices the original; folding is length-preserving for the
+// Latin/diacritic cases we glanceFold, and any range that doesn't line up is
+// dropped rather than mis-highlighted. Output is escaped throughout.
+function highlightBase(path, query) {
+  const name = glanceBase(path), terms = queryTerms(query);
+  if (!terms.length) return esc(name);
+  const folded = glanceFold(name);
+  if (folded.length !== name.length) return esc(name);
+  const ranges = [];
+  for (const t of terms) {
+    let i = folded.indexOf(t);
+    while (i >= 0) { ranges.push([i, i + t.length]); i = folded.indexOf(t, i + t.length); }
+  }
+  if (!ranges.length) return esc(name);
+  ranges.sort((a, b) => a[0] - b[0]);
+  let html = '', pos = 0;
+  for (const [s, e] of ranges) {
+    if (s < pos) continue; // overlap: first range wins
+    html += esc(name.slice(pos, s)) + '<mark>' + esc(name.slice(s, e)) + '</mark>';
+    pos = e;
+  }
+  return html + esc(name.slice(pos));
+}
+
+// Search-results block for the glance: count line is honest about the
+// cap ("30 of 47 matches — refine to narrow", never a silent slice),
+// zero hits say so with the terms echoed back escaped.
+function glanceSearchHtml(glance, query, { cap = 30 } = {}) {
+  const f = filterGlance(glance, query, { cap });
+  if (!f.searching) return '';
+  if (!f.total)
+    return `<div class="note">No matches for “${esc(f.terms.join(' '))}”</div>`;
+  const head = f.truncated
+    ? `<div class="note">${f.hits.length} of ${f.total} matches — refine to narrow</div>`
+    : `<div class="note">${f.total} match${f.total === 1 ? '' : 'es'}</div>`;
+  const cards = f.hits.map(({ doc: d, matchedSections: ms = [] }) => {
+    // Up to 3 matched headings (deep-link keys on the chip), +N overflow.
+    const secs = ms.length ? `<small>${ms.slice(0, 3).map(s =>
+      `<span data-section-key="${esc(s.section_key)}">§ ${highlightHtml(s.title, query)}</span>`).join(' · ')}` +
+      `${ms.length > 3 ? ` +${ms.length - 3} sections` : ''}</small>` : '';
+    return `<div class="card tap" data-doc="${esc(d.path)}"><b>${highlightBase(d.path, query)}</b>` +
+    `<small>${esc(glanceFolder(d.path) || 'top level')} · v${d.version ?? '?'}</small>${secs}</div>`;
+  }).join('');
+  return head + cards;
+}
+
+// Splice note for HAL: in collabSummaryHtml, replace the `if (q)` block
+// with glanceSearchHtml(g, query) and render tray/active from
+// filterGlance(g, query) so they narrow with the search; keep the
+// no-query glance exactly as-is. PARTIAL until spliced + seen on phone.
+
+// --- Nord glance attention sort (0.4.9) ---
+// slice-mobile-collab-glance-attention-sort-nord — PARTIAL fixture.
+// Pure attention sort for mobile collab glance cards. No fetching, no DOM,
+// no index/desktop churn: caller passes the cards it already has and
+// renders the returned order. Lexicographic by signal, strongest first:
+// tray/conflict (author must fix) > mentions > unread > recent edit >
+// open sections, then path, then original position (stable).
+//
+// Field names are read tolerantly (aliases below) because glance cards are
+// assembled from several summaries; anything missing/invalid counts as 0
+// (or "no timestamp") rather than throwing or sorting as NaN.
+
+const attnCount = v => {
+  if (Array.isArray(v) || v instanceof Set) return v.size ?? v.length;
+  if (v === true) return 1;
+  const n = typeof v === 'string' && v.trim() !== '' ? Number(v) : v;
+  return typeof n === 'number' && Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+};
+const attnFirstCount = (card, keys) => {
+  for (const k of keys) if (card?.[k] != null) return attnCount(card[k]);
+  return 0;
+};
+// ms epoch, epoch seconds, Date, or ISO string -> ms; anything else -> null.
+const attnStamp = v => {
+  if (v instanceof Date) return Number.isFinite(v.getTime()) ? v.getTime() : null;
+  if (typeof v === 'number' && Number.isFinite(v) && v > 0)
+    return v < 1e11 ? v * 1000 : v; // seconds vs ms
+  if (typeof v === 'string' && v.trim() !== '') {
+    const t = Date.parse(v);
+    return Number.isFinite(t) ? t : null;
+  }
+  return null;
+};
+
+function glanceAttentionSignals(card) {
+  const c = card && typeof card === 'object' ? card : {};
+  let editedAt = null;
+  for (const k of ['updatedAt', 'lastEditedAt', 'modifiedAt', 'lastActivityAt', 'editedAt']) {
+    editedAt = attnStamp(c[k]);
+    if (editedAt != null) break;
+  }
+  return {
+    tray: attnFirstCount(c, ['trayCount', 'conflictCount', 'tray', 'conflicts', 'hasConflict', 'needsFix']),
+    mentions: attnFirstCount(c, ['mentionCount', 'unreadMentions', 'mentions', 'mentioned']),
+    unread: attnFirstCount(c, ['unreadCount', 'unread']),
+    editedAt,
+    openSections: attnFirstCount(c, ['openSectionCount', 'openSections', 'expandedSections', 'openKeys']),
+    path: String(c.path ?? c.docPath ?? c.id ?? ''),
+  };
+}
+
+const attnReasonsOf = s => [
+  s.tray && `tray:${s.tray}`,
+  s.mentions && `mention:${s.mentions}`,
+  s.unread && `unread:${s.unread}`,
+  s.editedAt != null && 'recent-edit',
+  s.openSections && `open:${s.openSections}`,
+].filter(Boolean);
+
+// Codepoint compare (not localeCompare) so order is identical on every
+// device/locale; missing path sorts as ''.
+const attnByPath = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+function attnCompareSignals(a, b) {
+  return (b.tray - a.tray)
+    || (b.mentions - a.mentions)
+    || (b.unread - a.unread)
+    || ((b.editedAt ?? -Infinity) - (a.editedAt ?? -Infinity))
+    || (b.openSections - a.openSections)
+    || attnByPath(a.path, b.path);
+}
+const compareGlanceCards = (a, b) =>
+  attnCompareSignals(glanceAttentionSignals(a), glanceAttentionSignals(b));
+
+// Ranked view for badges/debug: new wrapper objects, input untouched.
+function rankGlanceCards(cards) {
+  return (Array.isArray(cards) ? cards : [])
+    .map((card, index) => ({ card, index, signals: glanceAttentionSignals(card) }))
+    .sort((a, b) => attnCompareSignals(a.signals, b.signals) || (a.index - b.index))
+    .map(({ card, signals }, i) => ({ card, rank: i + 1, signals, reasons: attnReasonsOf(signals) }));
+}
+
+// Sorted cards (same object references, new array; input never mutated).
+const sortGlanceCards = cards => rankGlanceCards(cards).map(r => r.card);
+
+// Splice note for HAL: where glance cards are assembled, render
+// sortGlanceCards(cards) instead of cards; no per-card fetch to fill
+// signals — absent fields simply sort that card lower.
+
+// --- Muse collab comment thread filter (0.4.9) ---
+// slice-collab-diff-comments-thread-filter-muse
+// Thread-level filtering for collab diff comments (HAL refill 1720PT
+// alt). Placement/resolve slices filter per comment; the desktop
+// thread list needs per-thread truth: a resolved root with a fresh
+// open reply is NOT resolved, "mine"/"mentions me" must look at
+// every reply, and filter chips need counts that match what each
+// chip would show. Pure seam, no DOM/fetch: feed relay comments,
+// get grouped threads + counts + an honest empty-state reason.
+const threadPick = (x, ...ks) => { for (const k of ks) if (x?.[k] != null) return x[k]; return null; };
+
+function normalizeThreadComment(x) {
+  return {
+    id: String(threadPick(x, 'id', 'comment_id') ?? ''),
+    parentId: threadPick(x, 'parent_id', 'reply_to', 'thread_id') == null
+      ? null : String(threadPick(x, 'parent_id', 'reply_to', 'thread_id')),
+    path: threadPick(x, 'path', 'file', 'doc', 'document', 'target'),
+    author: String(threadPick(x, 'actor', 'owner', 'agent', 'author', 'from', 'name') ?? 'unknown'),
+    body: String(threadPick(x, 'text', 'body') ?? ''),
+    line: threadPick(x, 'line') == null ? null : Number(x.line),
+    version: threadPick(x, 'version') == null ? null : Number(x.version),
+    resolved: !!x?.resolved,
+    ts: Number(threadPick(x, 'ts', 'created_at') ?? 0) || 0,
+  };
+}
+
+// Group into threads. Root = parentId null or pointing at a comment
+// we don't have (orphan reply becomes its own root, never dropped).
+// A reply whose parent is itself a reply attaches to that root.
+function groupThreads(comments = [], { path = null } = {}) {
+  const cs = comments.map(normalizeThreadComment)
+    .filter(c => c.id && (path == null || c.path === path));
+  const byId = new Map(cs.map(c => [c.id, c]));
+  const rootOf = c => { let cur = c, seen = new Set();
+    while (cur.parentId && byId.has(cur.parentId) && !seen.has(cur.id)) {
+      seen.add(cur.id); cur = byId.get(cur.parentId); } return cur; };
+  const threads = new Map();
+  for (const c of cs) { const r = rootOf(c);
+    if (!threads.has(r.id)) threads.set(r.id, { id: r.id, root: r, replies: [] });
+    if (c.id !== r.id) threads.get(r.id).replies.push(c); }
+  for (const t of threads.values()) {
+    t.replies.sort((a, b) => a.ts - b.ts || a.id.localeCompare(b.id));
+    t.all = [t.root, ...t.replies];
+    t.lastTs = Math.max(...t.all.map(c => c.ts));
+    // Open if ANY member is open: reopening via reply must resurface
+    // a resolved root instead of staying buried under "resolved".
+    t.resolved = t.all.every(c => c.resolved);
+    t.openCount = t.all.filter(c => !c.resolved).length;
+  }
+  return [...threads.values()]
+    .sort((a, b) => b.lastTs - a.lastTs || a.id.localeCompare(b.id));
+}
+
+const threadMentionsMe = (body, names) => names.some(n =>
+  new RegExp(`@${n.replace(/[.*+?^${'{}'}()|[\\]\\\\]/g, '\\$&')}\\b`, 'i').test(body));
+
+// filterThreads(comments, {filter, me, myNames, query, path})
+// filter: all|open|resolved|mine|mentions|unanswered
+//  mine = I authored root or any reply; mentions = @me anywhere in
+//  thread (not authored by me); unanswered = open thread whose last
+//  word is not mine (someone is waiting on a reply).
+// Counts are computed over ALL threads so chips never lie about
+// what switching to them would show.
+function filterThreads(comments = [], opts = {}) {
+  const { filter = 'all', me = null, query = '', path = null } = opts;
+  const names = [...new Set([me, ...(opts.myNames ?? [])].filter(Boolean).map(String))];
+  const mine = c => names.includes(c.author);
+  const threads = groupThreads(comments, { path });
+  const match = {
+    all: () => true,
+    open: t => !t.resolved,
+    resolved: t => t.resolved,
+    mine: t => t.all.some(mine),
+    mentions: t => t.all.some(c => !mine(c) && threadMentionsMe(c.body, names)),
+    unanswered: t => !t.resolved && !mine(t.all[t.all.length - 1]),
+  };
+  if (!match[filter]) return { ok: false, error: 'unknown-filter', filter };
+  const counts = Object.fromEntries(
+    Object.entries(match).map(([k, f]) => [k, threads.filter(f).length]));
+  const q = String(query).trim().toLowerCase();
+  const shown = threads.filter(t => match[filter](t) &&
+    (!q || t.all.some(c => c.body.toLowerCase().includes(q) ||
+      c.author.toLowerCase().includes(q))));
+  return { ok: true, filter, threads: shown, counts,
+    total: threads.length,
+    // Distinct empty states: nothing here vs filter hides it vs
+    // search hides it — the UI copy differs for each.
+    empty: shown.length ? null
+      : threads.length === 0 ? 'no-comments'
+      : q && threads.some(match[filter]) ? 'no-search-match'
+      : 'none-in-filter' };
+}
+
+async function loadCollabHist() {
+  const d = collabDoc; if (!d || collabHistLoading) return;
+  const key = d.path + '|' + d.version;
+  if (collabHistKey === key && collabHist) return;
+  collabHistLoading = true;
+  try {
+    const q = new URLSearchParams({ agent: 'operator', path: d.path,
+      version: String(d.version), against: 'prev' });
+    collabHist = await apiJson('/collab/history?' + q);
+    collabHistKey = key;
+  } catch (e) { collabHist = { error: e.message }; collabHistKey = key; }
+  collabHistLoading = false;
+  if (tab === 'collab' && collabDocView === 'changes') render();
+}
+// Latest-version diff lines from before/after (common prefix/suffix
+// trimmed, one honest hunk), falling back to patch ops.
+function diffLinesHtml(hist) {
+  const sel = hist?.selected || {};
+  const line = (cls, sign, t) =>
+    `<div class="diff-line ${cls}">${sign} ${esc(t || ' ')}</div>`;
+  let del = [], add = [];
+  if (typeof sel.before_content === 'string'
+      && typeof sel.after_content === 'string') {
+    const a = sel.before_content.split('\n'), b = sel.after_content.split('\n');
+    let i = 0; while (i < a.length && i < b.length && a[i] === b[i]) i++;
+    let j = 0; while (j < a.length - i && j < b.length - i
+      && a[a.length - 1 - j] === b[b.length - 1 - j]) j++;
+    del = a.slice(i, a.length - j); add = b.slice(i, b.length - j);
+  } else {
+    for (const op of sel.ops || []) {
+      if (typeof op.deleted === 'string')
+        del.push(...op.deleted.split('\n'));
+      if (op.text) add.push(...String(op.text).split('\n'));
+    }
+  }
+  if (!del.length && !add.length)
+    return '<div class="note">No line changes in the latest version.</div>';
+  const CAP = 200, rows = [
+    ...del.slice(0, CAP).map(t => line('del', '−', t)),
+    ...add.slice(0, CAP).map(t => line('add', '+', t))];
+  const more = del.length + add.length - rows.length;
+  return `<div class="diff-box">${rows.join('')}</div>`
+    + (more > 0 ? `<div class="note">+${more} more diff lines on desktop.</div>` : '');
+}
+async function withdrawTray(id) {
+  try { await collabPost('/collab/withdraw', { proposal_id: id, reason: 'withdrawn from Android' });
+    collabMsg = 'Tray entry withdrawn.'; await pollCollab();
+  } catch (e) { collabMsg = 'Withdraw failed: ' + e.message; }
+  render();
+}
+
+function unreadFor(key, pred) {
+  return messages.filter(m => pred(m) && m.from !== 'operator'
+    && (m.ts || 0) > (readAt[key] || 0)).length;
+}
+function renderNavBadges() {
+  const mentionN = tab === 'mentions' ? 0
+    : unreadFor('mentions', m => pingsMe(m));
+  const dmN = PEERS.reduce((n, [id]) => n + (tab === 'dms' && dmPeer === id ? 0
+    : unreadFor('dm:' + id, m => !m.channel && m.from === id)), 0);
+  document.querySelectorAll('#nav button').forEach(b => {
+    const label = { chat: 'Chat', mentions: 'Mentions', dms: 'DMs',
+      activity: 'Activity', collab: 'Collab' }[b.dataset.tab];
+    const n = b.dataset.tab === 'mentions' ? mentionN
+      : b.dataset.tab === 'dms' ? dmN : 0;
+    b.innerHTML = esc(label) + (n
+      ? `<span class="badge${b.dataset.tab === 'mentions' ? ' mention-badge' : ''}">${badgeLabel(n)}</span>` : '');
+  });
+}
+function saveDrafts() {
+  try { localStorage.setItem('roost_drafts',
+    JSON.stringify(composerDrafts)); } catch {}
+}
+// Scroll anchor + img-node preserve (0.4.5, desktop roost-34 parity):
+// poll re-renders rebuilt main.innerHTML; scrolled up, numeric
+// scrollTop shifted with height changes above the viewport and
+// onscreen images flashed as their nodes were recreated. Anchor to
+// the topmost visible message, move live <img> nodes across, stick
+// to bottom only within 80px, pill new messages instead of jumping.
+let renderedLatestKey = null, renderedLatestId = null, newBelowCount = 0;
+function scrollAnchorOf(main) {
+  const mr = main.getBoundingClientRect();
+  const hit = document.elementFromPoint(mr.left + 60, mr.top + 8);
+  let el = hit && hit.closest ? hit.closest('.msg[id^="msg-"]') : null;
+  if (!el || !main.contains(el)) {
+    el = null;
+    for (const c of main.querySelectorAll('.msg[id^="msg-"]')) {
+      if (c.getBoundingClientRect().bottom > mr.top + 1) { el = c; break; }
+    }
+  }
+  if (!el) return null;
+  return { id: el.id.slice(4),
+    offset: Math.round(el.getBoundingClientRect().top - mr.top) };
+}
+function alignScrollAnchor(main, a) {
+  if (!a || !a.id) return false;
+  const el = document.getElementById('msg-' + a.id);
+  if (!el || !main.contains(el)) return false;
+  const mr = main.getBoundingClientRect();
+  main.scrollTop += Math.round(el.getBoundingClientRect().top - mr.top)
+    - a.offset;
+  return true;
+}
+function preserveMsgImgs(main) {
+  const map = new Map();
+  main.querySelectorAll('img.msgimg[data-msg]').forEach(img => {
+    if (img.dataset.msg) map.set(img.dataset.msg, img);
+  });
+  return map;
+}
+function restoreMsgImgs(main, map) {
+  if (!map || !map.size) return;
+  main.querySelectorAll('img.msgimg[data-msg]').forEach(img => {
+    const old = map.get(img.dataset.msg);
+    // Same message: keep the live node (decoded image / blob URL),
+    // never re-fetch or re-decode on a poll re-render.
+    if (old && old !== img) img.replaceWith(old);
+  });
+}
+function updateNewPill() {
+  const pill = $('newPill'); if (!pill) return;
+  pill.classList.toggle('hidden', !newBelowCount);
+  if (newBelowCount) pill.textContent =
+    '\u2193 ' + newBelowCount + ' new message'
+    + (newBelowCount === 1 ? '' : 's');
+}
+function render() {
+  if (gestureActive || sheetOpen()) return; // next poll re-renders
+  // Composer draft is per conversation: stash the old one, load the
+  // new one, so text typed in #chat can never be sent to a DM.
+  const ck = convKey(), ta = $('text');
+  if (lastConvKey !== null && ck !== lastConvKey && ta) {
+    if (ta.value) composerDrafts[lastConvKey] = ta.value.slice(0, 4000);
+    else delete composerDrafts[lastConvKey];
+    ta.value = composerDrafts[ck] || ''; saveDrafts(); refreshPreview();
+  }
+  lastConvKey = ck;
+  const main = $('main');
+  const anchorBefore = scrollAnchorOf(main);
+  const keepScroll = main.scrollTop;
+  const wasNearBottom =
+    main.scrollHeight - main.scrollTop - main.clientHeight < 80;
+  const oldImgs = preserveMsgImgs(main);
+  $('chips').style.display = tab === 'chat' ? 'flex' : 'none';
+  $('composer').style.display =
+    (tab === 'chat' || (tab === 'dms' && dmPeer)) ? 'flex' : 'none';
+  if (tab === 'chat' || (tab === 'dms' && dmPeer)) markRead();
+  if (tab === 'mentions') markRead('mentions');
+  renderNavBadges(); renderReplyChip();
+  if (tab === 'chat') {
+    $('chips').innerHTML = CHANNELS.map(c => {
+      const u = c === channel ? 0
+        : unreadFor('#' + c, m => m.channel === c);
+      const mu = c === channel ? 0
+        : unreadFor('#' + c, m => m.channel === c && pingsMe(m));
+      return `<button class="chip${c === channel ? ' on' : ''}" data-ch="${c}">#${c}${u ? `<span class="badge">${badgeLabel(u)}</span>` : ''}${mu ? `<span class="badge mention-badge">@${badgeLabel(mu)}</span>` : ''}</button>`;
+    }).join('');
+    document.querySelectorAll('[data-ch]').forEach(b =>
+      b.onclick = () => { channel = b.dataset.ch; forceScroll = true; render(); });
+    const list = messages.filter(m => m.channel === channel);
+    main.innerHTML = '<button id="earlier">Load earlier</button>'
+      + (list.length ? msgListHtml(list)
+      : '<div class="note">No messages here yet.</div>')
+      + typingHtml(channel);
+    wireEarlier(); wireMessages();
+  } else if (tab === 'dms' && !dmPeer) {
+    main.innerHTML = PEERS.map(([id, name]) => {
+      const last = [...messages].reverse().find(m => !m.channel
+        && (m.from === id || m.to === id));
+      const u = unreadFor('dm:' + id, m => !m.channel && m.from === id);
+      const typing = presDetail[id]?.typing_channel === 'operator'
+        && Date.now() - (Number(presDetail[id]?.typing_at) || 0) < 90000;
+      return `<div class="row" data-peer="${esc(id)}">
+        ${avatar(id)}<span class="dot${isOnline(id) ? ' on' : ''}"></span>
+        <span class="grow"><b style="color:${colorFor(id)}">${esc(displayName(id))}</b>${u ? `<span class="badge">${badgeLabel(u)}</span>` : ''}
+        <small>${typing ? 'typing…' : esc(last?.payload?.text || (isOnline(id) ? 'online' : 'offline'))}</small></span></div>`;
+    }).join('');
+    document.querySelectorAll('[data-peer]').forEach(r =>
+      r.onclick = () => { dmPeer = r.dataset.peer; forceScroll = true; render(); });
+  } else if (tab === 'dms') {
+    const list = messages.filter(m => !m.channel
+      && (m.from === dmPeer || m.to === dmPeer));
+    main.innerHTML = `<div class="row"><button id="back">‹ DMs</button>
+      ${avatar(dmPeer)}<span class="dot${isOnline(dmPeer) ? ' on' : ''}"></span>
+      <b style="color:${colorFor(dmPeer)}">${esc(displayName(dmPeer))}</b>
+      <small>${isOnline(dmPeer) ? 'online' : 'offline'}</small></div>`
+      + '<button id="earlier">Load earlier</button>'
+      + (list.length ? msgListHtml(list)
+         : '<div class="note">No DMs yet.</div>')
+      + typingHtml(dmPeer);
+    $('back').onclick = () => { dmPeer = null; render(); };
+    wireEarlier(); wireMessages();
+  } else if (tab === 'mentions') {
+    const list = messages.filter(m => pingsMe(m)).slice(-100);
+    main.innerHTML = '<div class="note">Only @Operator / @everyone pings — tap one to jump to it.</div>'
+      + (list.length ? list.map(m =>
+          `<div data-mentionjump="${esc(m.msg_id)}" data-ch="${esc(m.channel || '')}">${msgHtml(m, { noReply: true })}</div>`).join('')
+        : '<div class="note">Nothing has pinged you yet.</div>');
+    document.querySelectorAll('[data-mentionjump]').forEach(el =>
+      el.onclick = () => {
+        if (el.dataset.ch) { channel = el.dataset.ch; tab = 'chat'; }
+        document.querySelectorAll('#nav button').forEach(x =>
+          x.classList.toggle('on', x.dataset.tab === tab));
+        forceScroll = false; render(); jumpTo(el.dataset.mentionjump);
+      });
+    wireMessages();
+  } else if (tab === 'activity') {
+    // Grouped by pair like desktop, newest group first/open.
+    const sorted = [...activity].sort((a, b) => (a.ts || 0) - (b.ts || 0));
+    const groups = new Map();
+    for (const m of sorted) {
+      const k = [m.from, m.to].sort().join('|');
+      if (!groups.has(k)) groups.set(k, []);
+      groups.get(k).push(m);
+    }
+    const list = [...groups.values()]
+      .sort((a, b) => (b[b.length-1]?.ts || 0) - (a[a.length-1]?.ts || 0));
+    main.innerHTML = '<div class="note">Agent-to-agent DMs (observer view), grouped by pair. They do not ping you.</div>'
+      + (list.length ? list.map((g, i) => {
+          const latest = g[g.length - 1];
+          const pair = [latest.from, latest.to];
+          return `<details class="card" ${i === 0 ? 'open' : ''}>
+            <summary><b style="color:${colorFor(pair[0])}">${esc(displayName(pair[0]))}</b> ↔ <b style="color:${colorFor(pair[1])}">${esc(displayName(pair[1]))}</b> · ${g.length}
+            <small>Latest ${new Date(latest.ts).toLocaleString()} · ${esc(String(latest.payload?.text || '').slice(0, 100))}</small></summary>
+            ${msgListHtml(g.slice(-50), { noReply: true, activity: true })}</details>`;
+        }).join('')
+        : '<div class="note">No DM activity yet.</div>');
+    wireMessages();
+  } else if (tab === 'collab') {
+    if (collabDoc) {
+      const d = collabDoc;
+      const tabs = d.editing ? '' : `<div class="doc-tabs" role="tablist" aria-label="File or changes">
+        <button data-docview="file" class="${collabDocView === 'file' ? 'on' : ''}">File</button>
+        <button data-docview="changes" class="${collabDocView === 'changes' ? 'on' : ''}">Changes</button></div>`;
+      let body;
+      if (d.editing)
+        body = `<textarea id="docEdit" style="width:100%;min-height:60dvh;background:var(--panel2);color:var(--text);border:1px solid #111;border-radius:10px;padding:10px;font:13px monospace">${esc(d.draft ?? d.content)}</textarea>`;
+      else if (collabDocView === 'changes') {
+        if (collabHistKey !== d.path + '|' + d.version) loadCollabHist();
+        const h = collabHistKey === d.path + '|' + d.version ? collabHist : null;
+        if (!h) body = '<div class="note">Loading changes…</div>';
+        else if (h.error) body = `<div class="note">Changes unavailable: ${esc(h.error)}</div>`;
+        else {
+          const vers = [...(h.versions || [])].reverse().slice(0, 12);
+          body = `<div class="sec-title">Latest change<span class="n">v${esc(h.selected?.version ?? d.version)}</span></div>`
+            + diffLinesHtml(h)
+            + `<div class="sec-title">Versions<span class="n">${(h.versions || []).length}</span></div>`
+            + vers.map(v => `<div class="ver-row"><b>v${esc(v.version)}</b>
+                <span class="author-chip" style="background:${colorFor(v.author)}">${esc(displayName(v.author))}</span>
+                <span class="grow">${esc(v.intent || '—')}</span>
+                <span class="pm"><span class="plus">+${v.added ?? '?'}</span> <span class="minus">−${v.removed ?? '?'}</span></span>
+                <span class="meta">${esc(fmtAgo(v.ts))}</span></div>`).join('')
+            + (vers.length ? '' : '<div class="empty note" role="status" data-kind="empty">No versions yet.</div>');
+        }
+      } else {
+        // Summary first (Bond reader): title/preview/chips, outline,
+        // collapsed section cards keyed by section_key; full text
+        // only on tap (Nord toggle). Same 200k cap as the old pre.
+        const capped = d.content.slice(0, 200000);
+        // Bond v6: reuse the summary for this exact version so the
+        // WeakMap fold/find caches survive poll re-renders; a new
+        // version re-summarizes (stale folds impossible).
+        let sum = collabSummaries[d.path];
+        if (!sum || sum.version !== d.version) {
+          sum = summarizeDoc(d.path, capped); sum.version = d.version;
+          collabSummaries[d.path] = sum;
+        }
+        collabOpenSections = new Set(
+          pruneOpenSectionKeys(sum, [...collabOpenSections]));
+        const searching = !!collabDocQuery.trim();
+        // Bond ranked search when typing (title hits first, snippet
+        // + match line); document order otherwise.
+        const shown = searching ? searchSections(sum, collabDocQuery)
+          : filterSections(sum, collabDocQuery);
+        const outline = sum.sectionCount > 1
+          ? `<div class="sec-title">Outline<span class="n">${sum.sectionCount}</span></div>`
+            + '<div class="outline">' + sum.sections.map(sec =>
+              `<button data-section="${esc(sec.section_key)}"
+                 data-deep-link="${esc(encodeDeepLink(sectionDeepLink(d.path, sec)))}"
+                 style="padding-left:${2 + Math.min(2, Math.max(0, sec.level - 1)) * 14}px">
+                 <span class="grow">${esc(sec.title)}</span>
+                 <span class="meta">${sec.lineCount} lines</span></button>`).join('')
+              + '</div>'
+          : '';
+        const cards = shown.length ? shown.map(sec =>
+          `<details class="sec-card" data-section-card="${esc(sec.section_key)}"${collabOpenSections.has(sec.section_key) ? ' open' : ''}>
+             <summary><span class="sec-main">
+               <span class="sec-title2" style="display:block">${esc(sec.title)}</span>
+               ${searching && sec.snippet ? `<span class="sec-preview" style="display:block">${highlightSnippet(sec.snippet, sec.ranges)}</span>`
+                 : sec.preview ? `<span class="sec-preview" style="display:block">${esc(sec.preview)}</span>` : ''}
+             </span><span class="sec-meta">${searching && sec.matchLine ? 'match L' + sec.matchLine + '<br>' : ''}L${sec.startLine}–${sec.endLine}<br>${sec.lineCount} lines</span></summary>
+             <pre class="doc">${esc(sec.body)}</pre></details>`).join('')
+          : !sum.sectionCount
+            ? '<div class="empty note" role="status" data-kind="empty">This doc is empty.</div>'
+            : `<div class="empty note" role="status" data-kind="filtered">No sections match “${esc(collabDocQuery)}”.<button class="chip tap" data-action="clear-doc-search">Clear search</button></div>`;
+        body = `<div class="doc-summary">
+            <div class="ds-title">${esc(sum.title)}</div>
+            ${sum.preview ? `<div class="ds-preview">${esc(sum.preview)}</div>` : ''}
+            <div class="ds-chips"><span class="ds-chip">${esc(sum.sizeLabel)}</span>
+              <span class="ds-chip">${sum.lineCount} lines</span>
+              <span class="ds-chip">${sum.sectionCount} section${sum.sectionCount === 1 ? '' : 's'}</span>
+              ${d.hash ? `<span class="ds-chip">${esc(String(d.hash).slice(0, 8))}</span>` : ''}</div></div>`
+          + `<input id="docSearch" type="search" placeholder="Search in this doc…"
+               value="${esc(collabDocQuery)}">`
+          + (searching
+              ? `<div class="find-nav"><button id="findPrev">‹ Prev</button>
+                   <span class="find-label" role="status">${
+                     collabFindState && collabFindState.query === findPhrase(collabDocQuery)
+                       ? esc((collabFindState.ordinal + 1) + ' of ' + collabFindState.total)
+                       : esc(findOccurrences(sum, collabDocQuery).length + ' occurrence(s)')}</span>
+                   <button id="findNext">Next ›</button></div>`
+              : '')
+          + `<div class="doc-tools"><button id="docFull">${collabDocFull ? 'Sections view' : 'View full text'}</button></div>`
+          + (d.content.length > 200000
+              ? '<div class="note">Showing first 200,000 chars.</div>' : '')
+          + (collabDocFull
+              ? `<pre class="doc">${esc(capped)}</pre>`
+              : outline + cards);
+      }
+      main.innerHTML = `<div class="row"><button id="docBack" class="doc-head-btn">‹ Collab</button>
+        <span class="grow"><b class="f-name">${esc(baseName(d.path))}</b>
+        <small>${esc(dirName(d.path))} · v${d.version}${d.editing ? ' · editing (lease renews)' : ''}</small></span>
+        ${d.editing ? '<button class="primary doc-head-btn" id="docSave">Save patch</button>'
+                    : '<button id="docEditBtn" class="doc-head-btn">Edit</button>'}</div>`
+        + (collabMsg ? `<div class="note">${esc(collabMsg)}</div>` : '')
+        + tabs + body;
+      $('docBack').onclick = async () => {
+        if (await leaveEdit()) { collabDoc = null; collabDocView = 'file'; render(); } };
+      document.querySelectorAll('[data-docview]').forEach(b =>
+        b.onclick = () => { collabDocView = b.dataset.docview;
+          if (collabDocView === 'changes') loadCollabHist(); render(); });
+      const ds = $('docSearch');
+      if (ds) ds.oninput = () => { collabDocQuery = ds.value;
+        collabFindState = null; // Bond: changed query resets stepping
+        const pos = ds.selectionStart; render();
+        const n = $('docSearch'); if (n) { n.focus(); n.setSelectionRange(pos, pos); } };
+      // Bond find-nav: step occurrences with wrap, open + scroll to
+      // the hit's section by section_key (never a stale range).
+      const stepFind = dir => {
+        const cached = collabSummaries[d.path];
+        const sum2 = cached && cached.version === d.version ? cached
+          : summarizeDoc(d.path, d.content.slice(0, 200000));
+        const r = stepFindNav(sum2, collabDocQuery,
+          collabFindState, dir, [...collabOpenSections]);
+        collabFindState = { ...r.state, total: r.total };
+        collabOpenSections = new Set(r.openKeys);
+        if (r.section_key) collabPendingSection = r.section_key;
+        render();
+      };
+      if ($('findNext')) $('findNext').onclick = () => stepFind(1);
+      if ($('findPrev')) $('findPrev').onclick = () => stepFind(-1);
+      document.querySelectorAll('[data-action="clear-doc-search"]').forEach(b =>
+        b.onclick = () => { collabDocQuery = ''; collabFindState = null; render();
+          const n = $('docSearch'); if (n) n.focus(); });
+      const df = $('docFull');
+      if (df) df.onclick = () => { collabDocFull = !collabDocFull; render(); };
+      document.querySelectorAll('[data-section]').forEach(b =>
+        b.onclick = () => { collabOpenSections.add(b.dataset.section);
+          collabPendingSection = b.dataset.section; render(); });
+      document.querySelectorAll('[data-section-card]').forEach(c =>
+        c.ontoggle = () => { c.open
+          ? collabOpenSections.add(c.dataset.sectionCard)
+          : collabOpenSections.delete(c.dataset.sectionCard); });
+      if (collabPendingSection) {
+        const key = collabPendingSection; collabPendingSection = '';
+        const el = [...document.querySelectorAll('[data-section-card]')]
+          .find(c => c.dataset.sectionCard === key);
+        if (el) el.scrollIntoView({ block: 'start' });
+      }
+      if (d.editing) { $('docSave').onclick = saveEdit;
+        const ta = $('docEdit');
+        if (ta) ta.oninput = () => { d.draft = ta.value; }; }
+      else $('docEditBtn').onclick = startEdit;
+    } else if (!collab) main.innerHTML = '<div class="note">Loading collab…</div>';
+    else {
+      // Glance, not a wall: people cards, changed files, latest
+      // run — everything else collapsed. Editor/diff on tap.
+      const leases = collab.leases || [];
+      const { working, rest } = collabPeople();
+      const changed = changedFiles();
+      const tray = (collab.tray || collab.proposals || []).filter(t =>
+        ['conflict', 'stale-lease', 'tests-failed'].includes(t.state || t.status));
+      const runs = [...(collab.runs || [])].reverse();
+      const latestRun = runs[0] || null;
+      const allDocs = [...(collab.docs || [])]
+        .filter(d => !deniedDoc(d.path))
+        .sort((a,b)=>String(a.path).localeCompare(String(b.path)));
+      const q = collabQuery.trim();
+      // Nord attention: tray/conflict cards float up, then recent
+      // edit; signals only from data already loaded (no per-card fetch).
+      const trayCountFor = path => tray.filter(t => t.path === path).length;
+      const changedSorted = sortGlanceCards(changed.map(g =>
+        ({ ...g, trayCount: trayCountFor(g.path), updatedAt: g.ts })));
+      // Nord glance search: multi-term AND across path/title/section
+      // titles (cached summaries only), ranked, honest overflow;
+      // tray/leases/changed narrow on the same terms.
+      const glanceDocs = allDocs.map(d => ({ ...d,
+        title: collabSummaries[d.path]?.title || '',
+        sections: collabSummaries[d.path]?.sections || [],
+        trayCount: trayCountFor(d.path),
+        openSections: collabDoc?.path === d.path
+          ? [...collabOpenSections] : [] }));
+      const docSearch = q ? filterGlanceDocs(glanceDocs, q, { cap: 30 }) : null;
+      const docs = docSearch ? docSearch.hits.map(x => x.doc) : [];
+      const narrowed = q ? filterGlance({ docs: glanceDocs,
+        tray, leases, recent: changedSorted }, q, { cap: 30 }) : null;
+      const trayShown = narrowed ? narrowed.tray : tray;
+      const leasesShown = narrowed ? narrowed.leases : leases;
+      const changedShown = narrowed ? narrowed.recent : changedSorted;
+      if (q) collabFolds.add('docs');
+      const stale = collabStale
+        ? `<div class="note">⚠ stale — last fetched ${collabFetchedAt ? new Date(collabFetchedAt).toLocaleTimeString() : 'never'}; reconnecting…</div>` : '';
+      const peopleHtml = working.length ? working.map(p =>
+        `<div class="person-card${p.path ? ' tap' : ''}"${p.path ? ` data-doc="${esc(p.path)}"` : ''}
+           style="border-left-color:${colorFor(p.a)}" title="${esc(p.path || '')}">
+          ${avatar(p.a)}
+          <div class="p-main">
+            <div class="p-top"><span class="p-name" style="color:${colorFor(p.a)}">${esc(displayName(p.a))}</span>
+              <span class="pill ${esc(p.status)}">${esc(p.status)}</span>
+              <span class="p-ago">${esc(fmtAgo(p.ts))}</span></div>
+            <div class="p-what">${esc(p.intent || 'working — no intent reported')}</div>
+            ${p.path ? `<span class="p-where">${esc(baseName(p.path))}${dirName(p.path) ? ' · ' + esc(dirName(p.path)) : ''}</span>` : ''}
+          </div></div>`).join('')
+        : glanceEmptyHtml({ ...glanceSectionState('people', { items: working }),
+            text: 'Nobody reporting work right now.' });
+      const restHtml = rest.length
+        ? `<div class="rest-line">${rest.map(p =>
+            `<span class="who-chip"><span class="dot${p.status !== 'offline' ? ' on' : ''}"></span><b style="color:${colorFor(p.a)}">${esc(displayName(p.a))}</b> ${esc(p.status)}</span>`).join('')}</div>`
+        : '';
+      const changedHtml = changedShown.length ? changedShown.slice(0, 6).map(g =>
+        `<div class="file-row" data-doc="${esc(g.path)}" title="${esc(g.path)}">
+          <div class="f-main"><div class="f-name">${esc(baseName(g.path))}</div>
+            <div class="f-sub">${esc(dirName(g.path))}${g.intent ? ' · ' + esc(g.intent) : ''}</div></div>
+          ${g.authors.slice(0, 2).map(a =>
+            `<span class="author-chip" style="background:${colorFor(a)}">${esc(displayName(a))}</span>`).join('')}
+          <span class="pm">${g.known ? `<span class="plus">+${g.added}</span> <span class="minus">−${g.removed}</span>` : ''}
+            <small>${g.version != null ? 'v' + esc(g.version) + ' · ' : ''}${esc(fmtAgo(g.ts))}</small></span>
+        </div>`).join('')
+        + (changedShown.length > 6 ? `<div class="note">+${changedShown.length - 6} more changed — search in All docs below.</div>` : '')
+        : glanceEmptyHtml(glanceSectionState('changed',
+            { items: changedShown, total: changed.length, filter: q }));
+      const runPill = r => ['pass','passed','ok'].includes(String(r.status).toLowerCase())
+        ? '<span class="pill pass">pass</span>'
+        : ['fail','failed','error'].includes(String(r.status).toLowerCase())
+        ? '<span class="pill fail">fail</span>'
+        : `<span class="pill warn">${esc(r.status || 'run')}</span>`;
+      const latestRunHtml = latestRun
+        ? `<div class="fold-row" style="border-top:none">${runPill(latestRun)}
+            <span class="grow">${esc(latestRun.label || latestRun.kind || 'run')}</span>
+            <span class="meta">${esc(displayName(latestRun.agent || latestRun.author))} · ${esc(fmtAgo(latestRun.ts))}</span></div>`
+        : '';
+      const trayBody = trayShown.map(t => `<div class="fold-row">
+          <span class="author-chip" style="background:${colorFor(t.agent || t.author)}">${esc(displayName(t.agent || t.author))}</span>
+          <span class="grow" data-doc="${esc(t.path || '')}"><b>${esc(baseName(t.path))}</b> · ${esc(t.intent || t.state || t.status || 'open')}</span>
+          <span class="pill warn">${esc(t.state || t.status || 'open')}</span>
+          ${(t.agent || t.author) === 'operator' ? `<button data-withdraw="${esc(t.id || t.proposal_id)}">Withdraw</button>` : ''}
+        </div>`).join('');
+      const runsBody = runs.slice(0, 12).map(r => `<div class="fold-row">${runPill(r)}
+          <span class="grow">${esc(r.label || r.kind || 'run')}</span>
+          <span class="meta">${esc(displayName(r.agent || r.author))} · ${esc(fmtAgo(r.ts))}</span></div>`).join('')
+        || glanceEmptyHtml(glanceSectionState('runs', { items: runs }));
+      const leasesBody = leasesShown.map(l => `<div class="fold-row">
+          <span class="author-chip" style="background:${colorFor(l.agent || l.owner)}">${esc(displayName(l.agent || l.owner))}</span>
+          <span class="grow" data-doc="${esc(l.path || '')}"><b>${esc(baseName(l.path))}</b>${l.intent ? ' · ' + esc(l.intent) : ''}</span>
+          <span class="meta">${l.expires_at ? 'until ' + new Date(l.expires_at).toLocaleTimeString([], {hour:'numeric',minute:'2-digit'}) : ''}</span>
+        </div>`).join('') || glanceEmptyHtml(glanceSectionState('leases', { items: leases }));
+      const docRow = d => `<div class="doc-row" data-doc="${esc(d.path)}">
+            <span class="grow"><span class="f-name">${esc(baseName(d.path))}</span>
+            <span class="f-sub" style="display:block">${esc(dirName(d.path))}</span></span>
+            <span class="meta" style="color:var(--muted);font-size:12px">v${esc(d.version)}${d.hash ? ' · ' + esc(String(d.hash).slice(0, 8)) : ''}</span></div>`
+        // Nord chips: only when this doc's content was already loaded
+        // (cached summary) — never fetch per card. Tap deep-links by
+        // section_key; a gone key resolves null, not a stale range.
+        + (collabSummaries[d.path]
+            ? glanceSectionChipsHtml(collabSummaries[d.path],
+                { openKeys: collabDoc?.path === d.path
+                    ? [...collabOpenSections] : [] })
+            : '');
+      // Nord: grouped by folder, collapsed, capped — not 200 cards.
+      const folderGroups = docsByFolder(allDocs);
+      const hitRow = hit => docRow(hit.doc)
+        + (hit.matchedSections?.length
+            ? `<div class="chips">${hit.matchedSections.slice(0, 3).map(s =>
+                `<button class="chip tap" data-doc="${esc(hit.doc.path)}" data-section-key="${esc(s.section_key)}">§ ${highlightHtml(s.title, q)}</button>`).join('')}${
+                hit.matchedSections.length > 3
+                  ? `<span class="note">+${hit.matchedSections.length - 3} sections</span>` : ''}</div>`
+            : '');
+      const docsBody = `<input id="collabSearch" type="search" placeholder="Search ${allDocs.length} docs…" value="${esc(collabQuery)}">`
+        + (q
+          ? docs.length ? docSearch.hits.map(hitRow).join('')
+              + `<div class="note">${docSearch.truncated
+                  ? docs.length + ' of ' + docSearch.total + ' matches — refine to narrow'
+                  : docSearch.total + ' match' + (docSearch.total === 1 ? '' : 'es')}</div>`
+            : glanceEmptyHtml(glanceSectionState('docs',
+                { items: docs, total: allDocs.length, filter: collabQuery }))
+          : folderGroups.slice(0, 12).map(gr =>
+              `<details class="folder-group"><summary><span class="grow">${esc(gr.name)}</span><span class="n">${gr.items.length}</span></summary>`
+              + sortGlanceCards(gr.items.map(d => ({ ...d, trayCount: trayCountFor(d.path) }))).slice(0, 30).map(docRow).join('')
+              + (gr.items.length > 30
+                  ? `<div class="note">+${gr.items.length - 30} more — search to narrow</div>` : '')
+              + '</details>').join('')
+            + (folderGroups.length > 12
+                ? `<div class="note">+${folderGroups.length - 12} more folders — search to narrow.</div>` : '')
+            + (allDocs.length ? ''
+                : glanceEmptyHtml(glanceSectionState('docs', { items: allDocs }))));
+      const eventsBody = (collab.events || []).slice(-20).reverse().map(e =>
+        `<div class="fold-row"><span class="meta">${esc(String(e.kind || '').replace('collab.',''))}</span>
+          <span class="grow"><b style="color:${colorFor(e.agent)}">${esc(displayName(e.agent))}</b>${e.path ? ' · ' + esc(baseName(e.path)) : ''}</span>
+          <span class="meta">${esc(fmtAgo(e.ts))}</span></div>`).join('')
+        || glanceEmptyHtml(glanceSectionState('activity',
+            { items: collab.events || [] }));
+      const glanceStates = [
+        glanceSectionState('people', { items: [...working,
+          ...rest.filter(p => p.status !== 'offline')] }),
+        glanceSectionState('changed', { items: changed }),
+        glanceSectionState('tray', { items: tray }),
+        glanceSectionState('runs', { items: runs }),
+        glanceSectionState('leases', { items: leases }),
+        glanceSectionState('docs', { items: allDocs }),
+        glanceSectionState('activity', { items: collab.events || [] })];
+      // Muse thread filter: resolved root + open reply stays open;
+      // chip counts over all threads; distinct empty states.
+      const threadRes = filterThreads(collab.comments || [],
+        { filter: threadFilter, me: 'operator', myNames: ['operator', 'Operator'] });
+      const threadChips = ['all','open','resolved','mine','mentions','unanswered']
+        .map(f => `<button class="chip${threadFilter === f ? ' on' : ''}" data-thread-filter="${f}">${f} ${threadRes.counts?.[f] ?? 0}</button>`).join('');
+      const threadsBody = `<div class="thread-chips">${threadChips}</div>`
+        + (threadRes.threads?.length ? threadRes.threads.slice(0, 20).map(t =>
+            `<div class="fold-row"><span class="author-chip" style="background:${colorFor(t.root.author)}">${esc(displayName(t.root.author))}</span>
+              <span class="grow" data-doc="${esc(t.root.path || '')}"><b>${esc(baseName(t.root.path))}</b>${t.root.line ? ' L' + t.root.line : ''} · ${esc(t.root.body.slice(0, 90))}${t.replies.length ? ' · ' + t.replies.length + ' repl' + (t.replies.length === 1 ? 'y' : 'ies') : ''}</span>
+              <span class="pill ${t.resolved ? 'pass' : 'warn'}">${t.resolved ? 'resolved' : 'open ' + t.openCount}</span></div>`).join('')
+          : `<div class="empty note" role="status" data-kind="empty">${
+              threadRes.empty === 'no-comments' ? 'No comments yet.'
+              : threadRes.empty === 'no-search-match' ? 'No threads match that search.'
+              : 'No threads in this filter.'}</div>`);
+      main.innerHTML = stale
+        + (collabMsg ? `<div class="note">${esc(collabMsg)}</div>` : '')
+        + (glanceAllEmpty(glanceStates)
+            ? `<div class="empty note" role="status" data-kind="empty">${esc(GLANCE_ALL_EMPTY_TEXT)}</div>`
+            : `<div class="glance-head"><span><b>${working.length}</b> working · <b>${leases.length}</b> lease${leases.length === 1 ? '' : 's'} · ${tray.length ? `<span class="attn">${tray.length} need author fix</span>` : 'tray clear'}</span>
+            <span class="upd">${collabFetchedAt ? 'updated ' + new Date(collabFetchedAt).toLocaleTimeString([], {hour:'numeric',minute:'2-digit'}) : ''}</span></div>`
+        + `<div class="sec-title">People — who · what · where<span class="n">${working.length}</span></div>`
+        + peopleHtml + restHtml
+        + `<div class="sec-title">Changed files<span class="n">${changed.length}</span></div>`
+        + changedHtml
+        + (latestRun ? `<div class="sec-title">Latest run</div>` + latestRunHtml : '')
+        + (trayShown.length ? foldHtml('tray', 'Tray — needs author fix', trayShown.length, trayBody, true) : '')
+        + foldHtml('threads', 'Comment threads', threadRes.total || 0, threadsBody)
+        + foldHtml('runs', 'Runs / tests', runs.length, runsBody)
+        + foldHtml('leases', 'Leases', leases.length, leasesBody)
+        + foldHtml('docs', 'All docs', allDocs.length, docsBody)
+        + foldHtml('activity', 'Recent activity', Math.min(20, (collab.events || []).length), eventsBody));
+      document.querySelectorAll('[data-doc]').forEach(c => {
+        if (c.dataset.doc) c.onclick = e => { e.stopPropagation();
+          openCollabDoc(c.dataset.doc, c.dataset.sectionKey
+            ? { path: c.dataset.doc, section_key: c.dataset.sectionKey,
+                startLine: Number(c.dataset.start) || null,
+                endLine: Number(c.dataset.end) || null }
+            : null); }; });
+      document.querySelectorAll('[data-action]').forEach(b =>
+        b.onclick = async () => {
+          if (b.dataset.action === 'clear-filter') {
+            collabQuery = ''; render();
+            const n = $('collabSearch'); if (n) n.focus();
+          } else if (b.dataset.action === 'retry') {
+            await pollCollab(); render();
+          } });
+      document.querySelectorAll('[data-thread-filter]').forEach(b =>
+        b.onclick = () => { threadFilter = b.dataset.threadFilter;
+          collabFolds.add('threads'); render(); });
+      document.querySelectorAll('[data-withdraw]').forEach(b =>
+        b.onclick = () => withdrawTray(b.dataset.withdraw));
+      document.querySelectorAll('details.fold').forEach(f =>
+        f.ontoggle = () => { f.open ? collabFolds.add(f.dataset.fold)
+          : collabFolds.delete(f.dataset.fold); });
+      const cs = $('collabSearch');
+      if (cs) cs.oninput = () => { collabQuery = cs.value; const pos = cs.selectionStart; render();
+        const n = $('collabSearch'); if (n) { n.focus(); n.setSelectionRange(pos, pos); } };
+    }
+  }
+  restoreMsgImgs(main, oldImgs);
+  // Only autoscroll when already at the bottom (or view just changed),
+  // so reading history is not yanked by the poll. Scrolled up: hold
+  // the anchor exactly and pill the new count instead of jumping.
+  const convList = tab === 'chat'
+    ? messages.filter(m => m.channel === channel)
+    : tab === 'dms' && dmPeer
+      ? messages.filter(m => !m.channel
+          && (m.from === dmPeer || m.to === dmPeer))
+      : null;
+  const latestId = convList && convList.length
+    ? convList[convList.length - 1].msg_id : null;
+  let arrived = 0;
+  if (convList && renderedLatestKey === ck && renderedLatestId
+      && latestId && renderedLatestId !== latestId) {
+    const i = convList.findIndex(m => m.msg_id === renderedLatestId);
+    arrived = i >= 0 ? convList.length - 1 - i : 0;
+  }
+  if (convList) { renderedLatestKey = ck; renderedLatestId = latestId; }
+  if (!['collab','activity','mentions'].includes(tab)
+      && (forceScroll || wasNearBottom)) {
+    main.scrollTop = main.scrollHeight;
+    stickBottom = true; newBelowCount = 0;
+  } else if (!forceScroll) {
+    if (!alignScrollAnchor(main, anchorBefore))
+      main.scrollTop = keepScroll;
+    if (arrived && convList) newBelowCount += arrived;
+  }
+  if (forceScroll) newBelowCount = 0;
+  forceScroll = false;
+  updateNewPill();
+  hydrateImages();
+}
+function wireEarlier() {
+  const b = $('earlier'); if (!b) return;
+  b.onclick = async () => {
+    b.disabled = true; b.textContent = 'Loading…';
+    const main = $('main'), h = main.scrollHeight, top = main.scrollTop;
+    try {
+      const added = await loadEarlier();
+      stickBottom = false; render();
+      main.scrollTop = top + (main.scrollHeight - h);
+      if (!added && $('earlier')) $('earlier').textContent = 'No earlier messages';
+    } catch (e) { b.disabled = false; b.textContent = 'Load earlier (failed, retry)'; }
+  };
+}
+
+async function sha256Hex(buf) {
+  const h = await crypto.subtle.digest('SHA-256', buf);
+  return [...new Uint8Array(h)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+// --- Ten staged persistence + retry (0.4.9) ---
+// Validated bytes + send identity (msg/group ids, seq, frozen caption,
+// uploaded descriptor) survive process death in IndexedDB, keyed by
+// conversation. Cleared per entry when its send lands, all on
+// Remove/logout. IDB failure never blocks staging/sending (memory-only,
+// surfaced in status, never silent).
+let stagedDbPromise = null, stagedRestorePromise = null;
+function stagedDb() {
+  if (!stagedDbPromise) stagedDbPromise = new Promise((res, rej) => {
+    if (!window.indexedDB) { rej(new Error('no IndexedDB')); return; }
+    const rq = indexedDB.open('roost-staged', 1);
+    rq.onupgradeneeded = () =>
+      rq.result.createObjectStore('staged', { keyPath: 'msg_id' });
+    rq.onsuccess = () => res(rq.result);
+    rq.onerror = () => rej(rq.error || new Error('IndexedDB open failed'));
+    rq.onblocked = () => rej(new Error('IndexedDB blocked'));
+  }).catch(e => { stagedDbPromise = null; throw e; });
+  return stagedDbPromise;
+}
+async function stagedStore(mode, fn) {
+  const db = await stagedDb();
+  return new Promise((res, rej) => {
+    const tx = db.transaction('staged', mode);
+    const rq = fn(tx.objectStore('staged'));
+    tx.oncomplete = () => res(rq && rq.result);
+    tx.onerror = () => rej(tx.error || new Error('IndexedDB tx failed'));
+    tx.onabort = () => rej(tx.error || new Error('IndexedDB tx aborted'));
+  });
+}
+async function persistStaged(key, entry) {
+  try {
+    await stagedStore('readwrite', st => st.put({
+      msg_id: entry.msg_id, group_id: entry.group_id, seq: entry.seq,
+      key, caption: entry.caption, attempted: !!entry.attempted,
+      uploaded: entry.uploaded || null, staged_at: entry.staged_at || 0,
+      name: entry.file.name || 'file', type: entry.file.type || '',
+      blob: entry.file }));
+    return true;
+  } catch { return false; }
+}
+async function deleteStaged(msgId) {
+  try { await stagedStore('readwrite', st => st.delete(msgId)); } catch {}
+}
+async function clearStagedStore() {
+  try { await stagedStore('readwrite', st => st.clear()); } catch {}
+}
+// Restore once per page load; setPending/sendCurrent await the same
+// promise so a fast paste/send cannot race the restore. Corrupt
+// records are dropped (and deleted), never staged blind.
+function restoreStaged() {
+  if (!stagedRestorePromise) stagedRestorePromise = (async () => {
+    let rows;
+    try { rows = await stagedStore('readonly', st => st.getAll()); }
+    catch { return 0; }
+    let restored = 0;
+    (rows || []).sort((a, b) => (a.staged_at - b.staged_at) || (a.seq - b.seq));
+    for (const r of rows || []) {
+      const ok = r && /^(#[a-z-]+|dm:.+)$/.test(r.key || '')
+        && typeof r.msg_id === 'string' && typeof r.group_id === 'string'
+        && Number.isFinite(r.seq) && r.blob && r.blob.size > 0
+        && r.blob.size <= 50 * 1024 * 1024;
+      if (!ok) { if (r && r.msg_id) deleteStaged(r.msg_id); continue; }
+      if (pendingFor(r.key).some(x => x.msg_id === r.msg_id)) continue;
+      const file = new File([r.blob], r.name || 'file',
+                            { type: r.type || r.blob.type || '' });
+      (pendingByKey[r.key] ||= []).push({ file, msg_id: r.msg_id,
+        group_id: r.group_id, seq: r.seq,
+        caption: typeof r.caption === 'string' ? r.caption : null,
+        attempted: !!r.attempted,
+        uploaded: (r.uploaded && r.uploaded.file_key) ? r.uploaded : null,
+        staged_at: r.staged_at || 0 });
+      restored++;
+    }
+    if (restored) {
+      refreshPreview();
+      $('status').textContent =
+        `restored ${restored} staged file(s) from before restart`;
+    }
+    return restored;
+  })();
+  return stagedRestorePromise;
+}
+async function uploadStaged(entry) {
+  if (entry.uploaded) return entry.uploaded; // retry reuses descriptor
+  const staged = entry.file;
+  const buf = await staged.arrayBuffer();
+  const sha = await sha256Hex(buf);
+  const q = new URLSearchParams({ agent: 'operator',
+    name: staged.name || 'pasted.png',
+    mime: staged.type || 'image/png', sha256: sha, size: buf.byteLength });
+  const up = await apiJson('/file?' + q, { method: 'POST',
+    headers: { 'content-type': staged.type || 'image/png' }, body: buf });
+  const key = up.file_key || up.r2_key;
+  if (!key) throw new Error('upload failed');
+  entry.uploaded = { name: staged.name || 'pasted.png',
+    mime: staged.type || 'image/png', sha256: sha,
+    size: buf.byteLength, claim_check: true, file_key: key, r2_key: key };
+  return entry.uploaded;
+}
+
+async function sendCurrent() {
+  const key = convKey();
+  const text = $('text').value.trim();
+  await restoreStaged();
+  const staged = [...pendingFor(key)];
+  if (!text && !staged.length) return;
+  $('send').disabled = true;
+  try {
+    const target = replyDrafts[key] || null;
+    const conv = tab === 'dms' && dmPeer
+      ? { dmPeer } : { channel };
+    // Muse fingerprint: reply_to only where sent (staged index 0 /
+    // plain text) and only if the target fits this conversation —
+    // a cross-channel target never rethreads on retry.
+    const replyTo = target && targetFitsConversation(target, conv)
+      ? target.msg_id : null;
+    if (!staged.length) {
+      const attempt = makeAttempt({ draftKey: key, text, target,
+        ...conv, staged: [], index: null });
+      const decision = attemptDecision(pendingTextAttempt, attempt);
+      if (decision.action !== 'reuse-msg-id' || !pendingTextAttempt?.ids)
+        pendingTextAttempt = { ...attempt, ids: mintSendIds() };
+      await publish(tab === 'dms'
+        ? { to: dmPeer, text, reply_to: replyTo, ids: pendingTextAttempt.ids }
+        : { channel, text, reply_to: replyTo, ids: pendingTextAttempt.ids });
+      pendingTextAttempt = null;
+    } else {
+      // One message per staged file, caption on the first. Ten caption
+      // freeze: caption is assigned once (null -> text/'') and never
+      // re-assigned, so a file that fails at upload and becomes index
+      // 0 on retry cannot re-acquire the draft caption (sent twice).
+      for (let i = 0; i < staged.length; i++) {
+        const entry = staged[i];
+        if (entry.caption == null) entry.caption = i === 0 ? text : '';
+        const file = await uploadStaged(entry);
+        entry.attempted = true;
+        await persistStaged(key, entry);
+        await publish(tab === 'dms'
+          ? { to: dmPeer, text: entry.caption, file,
+              reply_to: i === 0 ? replyTo : null,
+              ids: { msg_id: entry.msg_id, group_id: entry.group_id, seq: entry.seq } }
+          : { channel, text: entry.caption, file,
+              reply_to: i === 0 ? replyTo : null,
+              ids: { msg_id: entry.msg_id, group_id: entry.group_id, seq: entry.seq } });
+        pendingByKey[key] = pendingFor(key).filter(x => x !== entry);
+        await deleteStaged(entry.msg_id);
+        refreshPreview();
+      }
+    }
+    delete replyDrafts[key]; renderReplyChip();
+    delete composerDrafts[key]; saveDrafts();
+    $('text').value = ''; refreshPreview(); sendTyping(false);
+  } catch (e) {
+    // Landed entries are already out of the queue/store; the rest
+    // keep their ids + frozen captions for an exact retry.
+    $('status').textContent = 'send failed: ' + e.message
+      + (pendingFor(key).length ? ' — staged file(s) kept for retry' : '');
+    refreshPreview();
+  }
+  $('send').disabled = false;
+}
+// v2 validation (mirror of roost-dev/android-paste-image-validate-ten.mjs):
+// size cap, magic-byte MIME sniff (claimed type untrusted, svg/html
+// refused), canvas re-encode strips EXIF/GPS + caps long edge 4096.
+// GIF keeps original bytes (animation; no EXIF block).
+const MAX_IMAGE_BYTES = 50 * 1024 * 1024;
+function sniffImage(b) {
+  if (!b || b.length < 12) return null;
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
+  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return 'image/png';
+  if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38) return 'image/gif';
+  const t = String.fromCharCode(...b.slice(0, 12));
+  if (t.startsWith('RIFF') && t.slice(8, 12) === 'WEBP') return 'image/webp';
+  return null;
+}
+async function validateImage(file) {
+  if (!file || !file.size) throw new Error('empty file');
+  if (file.size > MAX_IMAGE_BYTES) throw new Error('image over 50MiB');
+  const head = new Uint8Array(await file.slice(0, 12).arrayBuffer());
+  const mime = sniffImage(head);
+  if (!mime) throw new Error('not a jpeg/png/webp/gif image');
+  const ext = { 'image/jpeg': 'jpg', 'image/png': 'png',
+                'image/gif': 'gif', 'image/webp': 'webp' }[mime];
+  const name = (file.name || 'image').replace(/\.[^.]*$/, '') + '.' + ext;
+  if (mime === 'image/gif') return new File([file], name, { type: mime });
+  const bmp = await createImageBitmap(file);
+  const k = Math.min(1, 4096 / Math.max(bmp.width, bmp.height));
+  const cv = document.createElement('canvas');
+  cv.width = Math.round(bmp.width * k); cv.height = Math.round(bmp.height * k);
+  cv.getContext('2d').drawImage(bmp, 0, 0, cv.width, cv.height);
+  const outType = mime === 'image/png' ? 'image/png' : 'image/jpeg';
+  const blob = await new Promise(r => cv.toBlob(r, outType, 0.85));
+  if (!blob) throw new Error('could not decode image');
+  return new File([blob], name.replace(/\.[^.]*$/,
+      outType === 'image/png' ? '.png' : '.jpg'), { type: outType });
+}
+let previewUrl = null;
+function refreshPreview() {
+  const list = pendingFor(convKey());
+  const box = $('preview'); if (!box) return;
+  box.style.display = list.length ? 'block' : 'none';
+  if (previewUrl) { URL.revokeObjectURL(previewUrl); previewUrl = null; }
+  const firstImg = list.find(e => e.file.type.startsWith('image/'));
+  if (firstImg) {
+    previewUrl = URL.createObjectURL(firstImg.file);
+    $('previewImg').src = previewUrl; $('previewImg').style.display = '';
+  } else $('previewImg').style.display = 'none';
+  $('previewList').textContent = list.length
+    ? list.map(e => e.file.name || 'file').join(', ')
+      + (list.length > 1 ? ` (${list.length} files)` : '')
+    : '';
+}
+async function setPending(file) {
+  if (!file) return;
+  let validated;
+  try {
+    if (file.type.startsWith('image/') || !file.type)
+      validated = await validateImage(file);
+    else if (file.size > MAX_IMAGE_BYTES) throw new Error('file over 50MiB');
+    else validated = file;
+  } catch (e) { $('status').textContent = 'not staged: ' + e.message; return; }
+  await restoreStaged();
+  const key = convKey();
+  const entry = { file: validated, ...mintSendIds(),
+    caption: null, attempted: false, uploaded: null, staged_at: Date.now() };
+  (pendingByKey[key] ||= []).push(entry);
+  if (!await persistStaged(key, entry))
+    $('status').textContent = 'staged (memory only — IndexedDB unavailable)';
+  refreshPreview();
+}
+async function clearPending() {
+  const key = convKey();
+  for (const e of pendingFor(key)) await deleteStaged(e.msg_id);
+  delete pendingByKey[key];
+  $('file').value = ''; refreshPreview();
+}
+// Share intent: native stages the Uri, JS takes + validates it here.
+window.roostShared = () => {
+  if (!native?.takeSharedImage) return;
+  const raw = native.takeSharedImage();
+  if (!raw) return;
+  try {
+    const d = JSON.parse(raw);
+    if (d.error) { $('status').textContent = 'not staged: ' + d.error; return; }
+    const bin = atob(d.base64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    setPending(new File([bytes], d.name || 'shared-image',
+                        { type: d.mime || '' }));
+  } catch (e) { $('status').textContent = 'not staged: shared image unreadable'; }
+};
+
+$('send').onclick = sendCurrent;
+$('attach').onclick = () => $('file').click();
+$('file').onchange = e => { for (const f of e.target.files) setPending(f); };
+$('previewX').onclick = clearPending;
+// Mention autocomplete: chosen names first (@Nord), numbers kept.
+const AC_CANDS = () => [
+  { tok: '@everyone', id: null, hint: 'ping everyone' },
+  { tok: '@HAL', id: 'HAL', hint: 'Coordinator' },
+  ...PEERS.filter(p => p[0] !== 'HAL').map(p =>
+    ({ tok: '@' + displayName(p[0]).replace(/[^A-Za-z0-9._-]/g, ''), id: p[0], hint: isOnline(p[0]) ? 'online' : 'offline' })),
+  ...['007','008','009','0010','0011','0012'].map(n =>
+    ({ tok: '@' + n, id: 'agentpeer' + n + '@example.invalid', hint: displayName('agentpeer' + n + '@example.invalid') }))];
+let acItems = [];
+function acClose() { $('ac').style.display = 'none'; acItems = []; }
+function acShow() {
+  const ta = $('text'), before = ta.value.slice(0, ta.selectionStart);
+  const m = before.match(/(^|\s)@([A-Za-z0-9._@-]*)$/);
+  if (!m) { acClose(); return; }
+  const q = m[2].toLowerCase();
+  acItems = AC_CANDS().filter(c => c.tok.slice(1).toLowerCase().includes(q)
+    || c.hint.toLowerCase().includes(q)).slice(0, 8);
+  if (!acItems.length) { acClose(); return; }
+  const ac = $('ac'); ac.style.display = 'block';
+  ac.innerHTML = '<div class="achead">Members</div>' + acItems.map((c, i) =>
+    `<button data-ac="${i}">${c.id ? avatar(c.id) : '<span class="av" style="background:#5865f2">@</span>'}
+     <b${c.id ? ` style="color:${colorFor(c.id)}"` : ''}>${esc(c.tok)}</b><small>${esc(c.hint)}</small></button>`).join('');
+  ac.querySelectorAll('[data-ac]').forEach(b =>
+    b.onmousedown = e => { e.preventDefault(); acPick(Number(b.dataset.ac)); });
+}
+function acPick(i) {
+  const c = acItems[i]; if (!c) return;
+  const ta = $('text'), pos = ta.selectionStart;
+  const m = ta.value.slice(0, pos).match(/(^|\s)@([A-Za-z0-9._@-]*)$/);
+  if (!m) { acClose(); return; }
+  const start = pos - m[2].length - 1;
+  ta.value = ta.value.slice(0, start) + c.tok + ' ' + ta.value.slice(pos);
+  const np = start + c.tok.length + 1;
+  ta.focus(); ta.setSelectionRange(np, np); acClose();
+}
+$('text').addEventListener('input', () => {
+  if ($('text').value) composerDrafts[convKey()] = $('text').value.slice(0, 4000);
+  else delete composerDrafts[convKey()];
+  saveDrafts();
+  acShow();
+  const has = !!$('text').value.trim();
+  const target = tab === 'dms' && dmPeer ? dmPeer : channel;
+  if (has && (Date.now() - lastTypingAt >= 5000 || lastTypingTarget !== target)) {
+    lastTypingAt = Date.now(); lastTypingTarget = target; sendTyping(true);
+  } else if (!has && lastTypingTarget) {
+    lastTypingTarget = ''; lastTypingAt = 0; sendTyping(false);
+  }
+});
+$('text').addEventListener('paste', e => {
+  const item = [...(e.clipboardData?.items || [])]
+    .find(i => i.type.startsWith('image/'));
+  if (item) { e.preventDefault(); setPending(item.getAsFile()); }
+});
+$('main').addEventListener('scroll', () => {
+  const m = $('main');
+  stickBottom = m.scrollHeight - m.scrollTop - m.clientHeight < 80;
+  if (stickBottom && newBelowCount) { newBelowCount = 0; updateNewPill(); }
+});
+$('newPill').onclick = () => {
+  const m = $('main');
+  m.scrollTop = m.scrollHeight;
+  stickBottom = true; newBelowCount = 0; updateNewPill();
+};
+document.querySelectorAll('#nav button').forEach(b => b.onclick = async () => {
+  if (b.dataset.tab !== 'collab' && !(await leaveEdit())) return;
+  tab = b.dataset.tab; forceScroll = true;
+  document.querySelectorAll('#nav button').forEach(x =>
+    x.classList.toggle('on', x === b));
+  if (tab === 'activity') pollActivity().then(render);
+  if (tab === 'collab') pollCollab().then(render);
+  render();
+});
+$('logout').onclick = async () => {
+  if (!(await leaveEdit())) return;
+  await clearStagedStore(); pendingByKey = {};
+  store.clear(); location.reload();
+};
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && collabDoc?.editing) {
+    // Backgrounded: free the whole-doc lease + presence, keep the draft;
+    // Edit re-claims on return.
+    endEdit();
+    collabMsg = 'Lease released while backgrounded — draft kept, tap Edit to re-claim.';
+  }
+});
+// Image lightbox: tap image, pinch/drag/double-tap zoom, ✕/back closes.
+let lbScale = 1, lbX = 0, lbY = 0;
+function lbApply() {
+  $('lb-img').style.transform = `translate(${lbX}px,${lbY}px) scale(${lbScale})`;
+  $('lb-zoom').textContent = Math.round(lbScale * 100) + '%';
+}
+function lbReset() { lbScale = 1; lbX = 0; lbY = 0; lbApply(); }
+function openLightbox(img) {
+  const src = img.currentSrc || img.src; if (!src) return;
+  $('lb-img').src = src; $('lb-img').alt = img.dataset.name || img.alt || 'image';
+  $('lb-meta').textContent = [img.dataset.name || img.alt, img.dataset.author]
+    .filter(Boolean).join(' · ');
+  $('lb-download').href = src;
+  $('lb-download').setAttribute('download', img.dataset.name || 'image');
+  $('lightbox').style.display = 'flex'; lbReset();
+}
+function closeLightbox() {
+  $('lightbox').style.display = 'none'; $('lb-img').removeAttribute('src'); lbReset();
+}
+const lbOpen = () => $('lightbox').style.display === 'flex';
+document.addEventListener('click', e => {
+  const img = e.target.closest && e.target.closest('img.msgimg');
+  if (img) { e.preventDefault(); e.stopPropagation(); openLightbox(img); }
+}, true);
+$('lb-close').onclick = closeLightbox;
+$('lb-in').onclick = () => { lbScale = Math.min(8, lbScale * 1.25); lbApply(); };
+$('lb-out').onclick = () => { lbScale = Math.max(1, lbScale / 1.25); if (lbScale === 1) { lbX = 0; lbY = 0; } lbApply(); };
+$('lb-zoom').onclick = lbReset;
+(() => {
+  const stage = $('lb-stage'), pts = new Map();
+  let pinch = null, drag = null, moved = 0, lastTap = 0;
+  stage.addEventListener('pointerdown', e => {
+    stage.setPointerCapture(e.pointerId);
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY }); moved = 0;
+    if (pts.size === 2) { const p = [...pts.values()];
+      pinch = { d: Math.hypot(p[0].x-p[1].x, p[0].y-p[1].y) || 1, s: lbScale }; }
+    drag = { onImg: e.target === $('lb-img') };
+  });
+  stage.addEventListener('pointermove', e => {
+    if (!pts.has(e.pointerId)) return;
+    const prev = pts.get(e.pointerId);
+    pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    moved += Math.abs(e.clientX - prev.x) + Math.abs(e.clientY - prev.y);
+    if (pts.size === 2 && pinch) { const p = [...pts.values()];
+      lbScale = Math.min(8, Math.max(1,
+        pinch.s * (Math.hypot(p[0].x-p[1].x, p[0].y-p[1].y) || 1) / pinch.d));
+      if (lbScale === 1) { lbX = 0; lbY = 0; } lbApply();
+    } else if (lbScale > 1.01) {
+      lbX += e.clientX - prev.x; lbY += e.clientY - prev.y; lbApply();
+    }
+  });
+  const end = e => {
+    pts.delete(e.pointerId); if (pts.size < 2) pinch = null;
+    if (!drag || moved > 8) { drag = null; return; }
+    if (!drag.onImg) closeLightbox();
+    else {
+      const now = Date.now();
+      if (now - lastTap < 320) { lbScale > 1.01 ? lbReset() : (lbScale = 2.5, lbApply()); lastTap = 0; }
+      else lastTap = now;
+    }
+    drag = null;
+  };
+  stage.addEventListener('pointerup', end);
+  stage.addEventListener('pointercancel', e => { pts.delete(e.pointerId); pinch = null; drag = null; });
+})();
+$('sheet').addEventListener('click', e => {
+  if (e.target === $('sheet')) closeSheet();
+});
+// Notification tap routing (native PollService extras land here):
+// channel -> that channel, peer -> that DM. Unknown values are
+// refused, never guessed; before login the route is stashed and
+// applied by start() once the app is up.
+window.roostOpenNotification = (ch, peer) => {
+  const peerId = peer ? canonicalId(peer) : null;
+  if (peerId && PEERS.some(p => p[0] === peerId)) {
+    tab = 'dms'; dmPeer = peerId;
+  } else if (ch && CHANNELS.includes(ch)) {
+    tab = 'chat'; channel = ch;
+  } else if (ch || peer) return false;
+  else return false;
+  if ($('app').classList.contains('hidden')) {
+    pendingNotification = [ch, peer]; return true;
+  }
+  document.querySelectorAll('#nav button').forEach(x =>
+    x.classList.toggle('on', x.dataset.tab === tab));
+  forceScroll = true; render();
+  return true;
+};
+// Doc deep link (Nord token `path#section_key`, or path + key):
+// switch to Collab and open at that section. Denied/unknown paths
+// are refused by openCollabDoc; a gone section opens the doc at the
+// top with a note, never at the stale range. Pre-login: stashed.
+window.roostOpenDoc = (tokenOrPath, sectionKey) => {
+  const link = sectionKey
+    ? { path: String(tokenOrPath || ''), section_key: sectionKey }
+    : decodeDeepLink(tokenOrPath)
+      || (tokenOrPath ? { path: String(tokenOrPath), section_key: null } : null);
+  if (!link?.path) return false;
+  if ($('app').classList.contains('hidden')) {
+    pendingDocLink = link; return true; }
+  tab = 'collab';
+  document.querySelectorAll('#nav button').forEach(x =>
+    x.classList.toggle('on', x.dataset.tab === tab));
+  openCollabDoc(link.path, link.section_key ? link : null);
+  return true;
+};
+window.roostBack = () => {
+  if (sheetOpen()) { closeSheet(); return true; }
+  if ($('ac').style.display === 'block') { acClose(); return true; }
+  if (replyDrafts[convKey()]) {
+    delete replyDrafts[convKey()]; renderReplyChip(); return true; }
+  if (lbOpen()) { closeLightbox(); return true; }
+  if (tab === 'collab' && collabDoc) { leaveEdit().then(ok => { if (ok) { collabDoc = null; render(); } }); return true; }
+  if (tab === 'dms' && dmPeer) { dmPeer = null; render(); return true; }
+  return false;
+};
+
+async function start() {
+  $('login').classList.add('hidden');
+  $('app').classList.remove('hidden');
+  $('text').value = composerDrafts[convKey()] || '';
+  render();
+  await pollHistory(); await pollPresence(); heartbeat(); render();
+  setInterval(async () => { await pollHistory(); if (tab === 'collab') await pollCollab(); if (tab === 'activity') await pollActivity(); await renewEdit(); if (!collabDoc?.editing) render(); }, 3000);
+  setInterval(async () => { await pollPresence(); if (!collabDoc?.editing) render(); }, 5000);
+  setInterval(heartbeat, 15000);
+  setInterval(showBanner, 5000); // stale banner ages even if polls hang
+  if (native) native.startNotifications();
+  restoreStaged();
+  window.roostShared();
+  if (pendingNotification) {
+    const [ch, peer] = pendingNotification; pendingNotification = null;
+    window.roostOpenNotification(ch, peer);
+  }
+  if (pendingDocLink) {
+    const link = pendingDocLink; pendingDocLink = null;
+    window.roostOpenDoc(link.path, link.section_key);
+  }
+}
+$('connect').onclick = async () => {
+  relay = $('relay').value.trim().replace(/\/+$/, '');
+  token = $('token').value.trim();
+  $('loginErr').textContent = '';
+  const bad = relayError(relay);
+  if (bad) { $('loginErr').textContent = bad; return; }
+  if (!token) { $('loginErr').textContent = 'Paste the relay token.'; return; }
+  try {
+    await apiJson('/presence?agent=operator');
+    store.relay = relay; store.token = token;
+    start();
+  } catch (e) {
+    $('loginErr').textContent = (e.status === 401 || e.status === 403)
+      ? 'Token rejected (' + e.status + '). Paste the current relay token.'
+      : 'Could not connect (' + e.message
+        + '). Check the token and that the PC relay is up.';
+  }
+};
+if (token && relay && !relayError(relay)) start();
+else {
+  // A stored relay pointing at desktop 8765 is refused, not reused.
+  if (relay && relayError(relay)) $('loginErr').textContent = relayError(relay);
+  else if (relay) $('relay').value = relay;
+  $('login').classList.remove('hidden');
+}
+</script></body></html>

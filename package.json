@@ -1,0 +1,1 @@
+{"description":"Instant, reliable comms + file/image/doc sharing for HAL + 7 peer agents. Phase 1 scaffold; nothing deployed.","engines":{"node":">=20"},"name":"agent-comms","private":true,"scripts":{"client":"node client/agent-comms.mjs","test":"node --test test/*.test.mjs"},"type":"module","version":"0.1.0"}

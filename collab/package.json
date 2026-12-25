@@ -1,0 +1,14 @@
+{
+  "description": "Agent-native realtime collaborative workspace: intent leases, proposal patches, server-sequenced op log, one-shot CLI. Vanilla JS, zero dependencies.",
+  "engines": {
+    "node": ">=20"
+  },
+  "name": "agent-comms-collab",
+  "private": true,
+  "scripts": {
+    "demo": "node demo.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "type": "module",
+  "version": "0.2.0"
+}
