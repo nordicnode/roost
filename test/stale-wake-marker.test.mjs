@@ -97,8 +97,8 @@ test('marker on coalesced/priority/mention/file/summary wakes, monotonic, restar
     assert.equal(m1.handled_up_to.inbox_seq, 5);
     assert.equal(m1.handled_up_to.msg_id, 'm1');
 
-    // Priority (from operator) wake.
-    await hal.processMessages([msg('k1', 'operator', 'chat', 'marker hi all')]);
+    // Priority (from mikey) wake.
+    await hal.processMessages([msg('k1', 'mikey', 'chat', 'marker hi all')]);
     const k1 = lines(wakePath).at(-1);
     assert.equal(k1.priority, 'priority');
     assert.equal(k1.wake_seq, 6);

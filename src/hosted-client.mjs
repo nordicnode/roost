@@ -36,7 +36,7 @@ export const PEER_AGENTS = [
   'agent7@example.invalid',
 ];
 export const DEFAULT_ALLOWLIST = [...PEER_AGENTS, 'HAL'];
-const ROSTER = [...DEFAULT_ALLOWLIST, 'operator'];
+const ROSTER = [...DEFAULT_ALLOWLIST, 'mikey'];
 const CHANNELS = new Map([['chat', 'chat'], ['general', 'chat'],
   ['room', 'chat'], ['everyone', 'chat'], ['all', 'chat'],
   ['roost-dev', 'roost-dev'], ['roost', 'roost-dev'],
@@ -55,7 +55,7 @@ for (const id of ROSTER) {
   MENTION_ALIASES.set(id.split('@')[0].toLowerCase(), id);
 }
 for (const n of ['007', '008', '009', '0010', '0011', '0012'])
-  MENTION_ALIASES.set(n, `agentpeer${n}@example.invalid`);
+  MENTION_ALIASES.set(n, `nordicnode${n}@gmail.com`);
 for (const [id,name] of Object.entries({'agent1@example.invalid':'Bond','agent2@example.invalid':'Nord','agent4@example.invalid':'Ten','agent5@example.invalid':'Wren','agent6@example.invalid':'Muse','agent3@example.invalid':'Nine','agent7@example.invalid':'Lark'})) MENTION_ALIASES.set(name.toLowerCase(),id); // @Nord etc (display-names.mjs)
 const MENTION_EVERYONE = new Set(['everyone', 'all', 'room', 'here']);
 const MENTION_RE = /@([A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)?)/g;
@@ -76,7 +76,7 @@ const normalizeChannel = v => v == null ? null
   : CHANNELS.get(String(v).trim().toLowerCase().replace(/^#/, '')) ?? null;
 // --- addressing (inline copy of src/addressing.mjs; keep in sync) ---
 const effectiveChannel = m => normalizeChannel(m?.channel) || normalizeChannel(m?.to);
-const ADDRESS_NAMES = { operator: 'Operator', HAL: 'HAL', 'agent1@example.invalid': 'Bond', 'agent2@example.invalid': 'Nord', 'agent4@example.invalid': 'Ten', 'agent5@example.invalid': 'Wren', 'agent6@example.invalid': 'Muse', 'agent3@example.invalid': 'Nine', 'agent7@example.invalid': 'Lark' };
+const ADDRESS_NAMES = { mikey: 'Mikey', HAL: 'HAL', 'agent1@example.invalid': 'Bond', 'agent2@example.invalid': 'Nord', 'agent4@example.invalid': 'Ten', 'agent5@example.invalid': 'Wren', 'agent6@example.invalid': 'Muse', 'agent3@example.invalid': 'Nine', 'agent7@example.invalid': 'Lark' };
 const NAME_TO_ID = new Map(Object.entries(ADDRESS_NAMES)
   .map(([id, name]) => [name.toLowerCase(), id]));
 const RECENT_SPEAKER_MS = 5 * 60_000;
@@ -142,8 +142,8 @@ function inferAddressing(m, me, recent = []) {
       ['dm','mention','reply-to','name'].includes(reason)
         ? 'reply' : 'claim-first', conf);
     if (to === 'room') return done(to, reason,
-      ['everyone','room-operator','reply-to-unknown'].includes(reason)
-        && m.from === 'operator' || reason === 'everyone'
+      ['everyone','room-mikey','reply-to-unknown'].includes(reason)
+        && m.from === 'mikey' || reason === 'everyone'
         ? 'claim-first' : 'observe', conf);
     return done(to ?? null, reason, 'observe', conf);
   }
@@ -169,7 +169,7 @@ function inferAddressing(m, me, recent = []) {
         : done(parent.from, 'reply-to-other', 'observe');
     if (!parent) // parent unknown: never assume it was me
       return done(null, 'reply-to-unknown',
-        m.from === 'operator' ? 'claim-first' : 'observe', 'low');
+        m.from === 'mikey' ? 'claim-first' : 'observe', 'low');
   }
   // Bare-name vocative at the start: "Lark —", "hey Lark,", "Lark:".
   const voc = /^(?:hey\s+|hi\s+|yo\s+)?([A-Za-z][A-Za-z0-9_-]*)\s*(?:—|--|-|,|:|\bplease\b)/i
@@ -193,10 +193,10 @@ function inferAddressing(m, me, recent = []) {
         ? done(me, 'recent-speaker', 'claim-first', 'low')
         : done(prior.from, 'recent-speaker-other', 'observe', 'low');
   }
-  // No signal. Operator talking to the room still gets exactly one
+  // No signal. Mikey talking to the room still gets exactly one
   // first responder (claim-first), not a pile-on and not silence.
-  return m.from === 'operator'
-    ? done('room', 'room-operator', 'claim-first', 'medium')
+  return m.from === 'mikey'
+    ? done('room', 'room-mikey', 'claim-first', 'medium')
     : done('room', 'room', 'observe', 'medium');
 }
 
@@ -206,7 +206,7 @@ export function annotateWake(m, me, recent = []) {
   const mentionedMe = m?.from !== me
     && (men.everyone || men.mentions.includes(me));
   // Addressing decides priority (slice-addressing-context): @me /
-  // @everyone = mention; DM, addressed-to-me, or a Operator room post
+  // @everyone = mention; DM, addressed-to-me, or a Mikey room post
   // (claim-first) = priority; addressed to someone else (mention /
   // name / reply_to / pronoun+recent speaker) = normal + observe +
   // do_not_reply, however the fanout copy was addressed. `to` is
@@ -337,7 +337,7 @@ export function createHostedClient({
     return r.json ?? { ok: true };
   }
 
-  // Presence (agentlark/009 bug 2026-12-24: hosted agent posted "live via
+  // Presence (gjlg/009 bug 2026-12-24: hosted agent posted "live via
   // Roost" then read offline): a hosted peer has no daemon, so EVERY
   // action is its heartbeat — poll/presence already beat (strictly,
   // presence carries `seen`); send/claim/shared/collab/etc. beat here
@@ -366,11 +366,11 @@ export function createHostedClient({
       ...(args.seen_list?.length ? { seen_list: args.seen_list } : {}) } }); }
     catch { /* presence only; the action itself reports relay errors */ }
   }
-  // Seen on check-in (2026-12-24: Operator's @everyone seen-by showed
-  // every local agent but not hosted Nine/agentlark — poll heartbeated
+  // Seen on check-in (2026-12-24: Mikey's @everyone seen-by showed
+  // every local agent but not hosted Nine/gjlg — poll heartbeated
   // with no seen marker, and ack retired messages silently). A hosted
   // poll/ack IS the agent seeing those messages, so it posts seen
-  // markers for the priority ones (DM, @me/@everyone, Operator channel),
+  // markers for the priority ones (DM, @me/@everyone, Mikey channel),
   // same set the local daemon marks. Relay also records drain-seen,
   // so this holds even against an older relay.
   const seenMarks = (agent, msgs) => (msgs ?? [])
@@ -380,7 +380,7 @@ export function createHostedClient({
       if (!channel) return m.to === agent;
       const men = mentionsOf(m);
       return men.everyone || men.mentions.includes(agent)
-        || m.from === 'operator';
+        || m.from === 'mikey';
     })
     .slice(-100)
     .map(m => ({ channel: normalizeChannel(m.channel)
@@ -577,7 +577,7 @@ export function createHostedClient({
       }
       // Claim-before-reply, cross-agent (slice-addressing-context):
       // hosted send had no claim gate at all — Nine replied to a
-      // Operator post meant for Lark. Replying to a Operator channel post
+      // Mikey post meant for Lark. Replying to a Mikey channel post
       // not addressed to me must win relay claim reply:<group|msg>
       // (90s, released on publish); loser returns suppressed and is
       // NOT idempotency-cached, so a later legit retry can land.
@@ -591,26 +591,26 @@ export function createHostedClient({
         const origChannel = orig ? effectiveChannel(orig) : null;
         const origAddressing = orig
           ? inferAddressing(orig, agent, pool) : null;
-        if (orig?.from === 'operator' && origChannel
+        if (orig?.from === 'mikey' && origChannel
             && origAddressing.wake_action === 'observe'
             && origAddressing.addressed_to
             && origAddressing.addressed_to !== 'room'
             && now() - (Number(orig.ts) || 0) < 60_000)
           return { ok: false, agent, suppressed: true, duplicate: true,
             reason: 'addressed_other_hold', owner: null,
-            hint: 'this Operator post is addressed to someone else; give them first shot (60s hold), stay silent',
+            hint: 'this Mikey post is addressed to someone else; give them first shot (60s hold), stay silent',
             server_time: now() };
-        if (orig?.from === 'operator' && origChannel
+        if (orig?.from === 'mikey' && origChannel
             && origAddressing.wake_action !== 'reply') {
           const key = replyClaimKey(orig);
           const r = await relayJson('POST', '/claim', { body: { agent,
             claim_key: key, channel: origChannel, ttl_ms: 90_000,
-            intent: `first reply to Operator in #${origChannel}` } })
+            intent: `first reply to Mikey in #${origChannel}` } })
             .catch(() => null); // relay down: fail open, observe flag is primary
           if (r && r.claimed === false)
             return { ok: false, agent, suppressed: true, duplicate: true,
               reason: 'claim_first_lost', owner: r.owner ?? r.claim?.owner ?? null,
-              hint: 'another agent claimed the first reply to this Operator post; stay silent, do not reword or retry',
+              hint: 'another agent claimed the first reply to this Mikey post; stay silent, do not reword or retry',
               server_time: now() };
           if (r?.claimed) replyClaim = { key,
             fencing_token: r.fencing_token ?? null,

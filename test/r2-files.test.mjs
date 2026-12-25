@@ -64,7 +64,7 @@ test('PC local claim-check: >3MiB roundtrip, file_key + legacy r2_key alias', as
     assert.equal(again.json.deduped, true);
     assert.equal(again.json.file_key, up.json.file_key);
     for (const param of ['file_key', 'r2_key', 'key']) {
-      const dl = await fetch(`${base}/file?agent=operator&${param}=${
+      const dl = await fetch(`${base}/file?agent=mikey&${param}=${
         encodeURIComponent(up.json.file_key)}`,
         { headers: { authorization: `Bearer ${TOKEN}` } });
       assert.equal(dl.status, 200, param);
@@ -80,7 +80,7 @@ test('PC local claim-check: >3MiB roundtrip, file_key + legacy r2_key alias', as
       reply_to: null, ts: Date.now(), ack: 'sent' };
     assert.equal((await call('/publish', { method: 'POST', body: env }))
       .json.ok, true);
-    const backlog = await call('/backlog?agent=operator');
+    const backlog = await call('/backlog?agent=mikey');
     const msg = backlog.json.messages.find(m => m.msg_id === env.msg_id);
     assert.equal(msg.payload.file.file_key, up.json.file_key);
     assert.equal(msg.payload.file.r2_key, up.json.file_key);
@@ -112,12 +112,12 @@ test('PC claim-check guards: oversize declared, bad sha/mime/key, auth', async (
       mime: 'image/svg+xml', sha256: sha, size: '3' });
     assert.equal((await call(`/file?${badMime}`,
       { method: 'POST', raw: Buffer.from('abc') })).status, 400);
-    assert.equal((await call('/file?agent=operator&file_key='
+    assert.equal((await call('/file?agent=mikey&file_key='
       + encodeURIComponent('files/../state.json'))).status, 400);
-    assert.equal((await call(`/file?agent=operator&file_key=files/${sha}/x.png`,
+    assert.equal((await call(`/file?agent=mikey&file_key=files/${sha}/x.png`,
       { token: null })).status, 401);
     assert.equal((await call(
-      `/file?agent=agent24@example.invalid&file_key=files/${sha}/x.png`))
+      `/file?agent=agent16@example.invalid&file_key=files/${sha}/x.png`))
       .status, 403);
   } finally { await relay.close(); }
 });

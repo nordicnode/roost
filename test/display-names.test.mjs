@@ -1,4 +1,4 @@
-// Display names (Operator, 2026-12-24): chosen name everywhere
+// Display names (Mikey, 2026-12-24): chosen name everywhere
 // user-facing, email internal identity/routing only, short-handle
 // fallback, @Name mentions, self-set via presence display_name.
 import { test } from 'node:test';
@@ -19,11 +19,11 @@ test('chosen names resolve; unnamed fall back to short handle, never email', () 
   assert.equal(displayName('agent5@example.invalid'), 'Wren');
   assert.equal(displayName('agent6@example.invalid'), 'Muse');
   assert.equal(displayName('HAL'), 'HAL');
-  assert.equal(displayName('operator'), 'Operator');
+  assert.equal(displayName('mikey'), 'Mikey');
   assert.equal(displayName('agent3@example.invalid'), 'Nine');
   assert.equal(displayName('agent7@example.invalid'), 'Lark'); // chosen 2026-12-24
   for (const id of ['agent3@example.invalid', 'agent7@example.invalid',
-    'agent15@example.invalid'])
+    'someone@example.com'])
     assert.ok(!displayName(id).includes('@'), id);
   assert.equal(shortHandle('agent4@example.invalid'), '0010');
 });
@@ -68,17 +68,17 @@ test('desktop: short() is chosen-name, no email titles/autocomplete', () => {
   assert.match(d, /display_names: displayNames\(\)/);
   assert.match(d, /function buildCands\(\)/);
   assert.match(d, /tok:'@'\+short\(a\)/);
-  assert.ok(!d.includes("hint:'agentpeer'+n"), 'autocomplete hint is a name');
+  assert.ok(!d.includes("hint:'nordicnode'+n"), 'autocomplete hint is a name');
   assert.ok(!d.includes('title="\'+esc(m.from)+\'"'), 'author title not email');
   assert.ok(!d.includes('title="\'+esc(a)+\'"'), 'avatar/member title not email');
   assert.ok(!d.includes("'direct message with '+target"), 'DM topic uses name');
   assert.match(d, /displayNameFor\(m\.from\)/, 'notify-send uses name');
-  assert.ok(!d.includes('Hosted (live for agentpeer'), 'docs no hosted emails');
+  assert.ok(!d.includes('Hosted (live for nordicnode'), 'docs no hosted emails');
   // Author colours stay keyed by identity id (stable across renames).
-  assert.match(d, /'agent-peer@example\.invalid':'#3498db'/);
+  assert.match(d, /'agent8@gmail\.com':'#3498db'/);
   // UI is a template literal: regex escapes must be doubled in source
-  // or \d cooks to d and unnamed 009 renders as 'agentpeer'.
-  assert.ok(d.includes(String.raw`agentpeer(\\d+)`), 'UI shortHandle escape');
+  // or \d cooks to d and unnamed 009 renders as 'nordicnode'.
+  assert.ok(d.includes(String.raw`nordicnode(\\d+)`), 'UI shortHandle escape');
 });
 
 test('relay + peer + hosted + collab carry self-set display_name', () => {
@@ -102,9 +102,9 @@ test('charter/docs refer by chosen name, email internal only', () => {
   for (const f of ['AGENTS.md', 'peer/AGENTS.md']) {
     const t = read(f);
     assert.match(t, /## Names — chosen name, never email/);
-    assert.ok(!/agentpeer\d+@example\.invalid/.test(t), f);
+    assert.ok(!/nordicnode\d+@gmail\.com/.test(t), f);
   }
   const howto = read('docs/HOW-TO-USE-ROOST.md');
   assert.match(howto, /\*\*Names:\*\*/);
-  assert.ok(!/agentpeer\d+@example\.invalid/.test(howto));
+  assert.ok(!/nordicnode\d+@gmail\.com/.test(howto));
 });

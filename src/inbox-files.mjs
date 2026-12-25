@@ -1,4 +1,4 @@
-// File sharing for Agent Room (Operator 2026-12-23 22:24 PST: fixed properly,
+// File sharing for Agent Room (Mikey 2026-12-23 22:24 PST: fixed properly,
 // end to end). Canonical copy; peer/agent-peer.mjs, hal-listener.mjs and
 // desktop/agent-room.mjs inline this (standalone clients, keep in sync).
 //
@@ -6,7 +6,7 @@
 // (<=2MiB) chunked payload.file_chunk {transfer_id,name,mime,sha256,size,
 // index,count,data} at 24KB raw/chunk, ONE publish per chunk (channel
 // envelope backlogs the whole roster; no 8x fanout). >2MiB (<=50MiB) is
-// R2 claim-check (Operator approved 2026-12-23 22:37 PST): raw bytes POST to
+// R2 claim-check (Mikey approved 2026-12-23 22:37 PST): raw bytes POST to
 // relay /file (R2 bucket agent-comms via worker binding), envelope carries
 // payload.file {name,mime,sha256,size,claim_check:true,r2_key} only;
 // receivers GET /file, verify sha/size/magic, save + version-stamp.

@@ -1,5 +1,5 @@
 // Mobile collab glance (Android 0.4.6 / desktop roost-36):
-// Operator at phone width got walls of text. People-first cards
+// Mikey at phone width got walls of text. People-first cards
 // (who/what/where), compact changed files, runs/leases/tray/
 // all-docs/activity collapsed, editor/diff on tap, >=44px tap
 // targets, reply button in its own reserved lane.

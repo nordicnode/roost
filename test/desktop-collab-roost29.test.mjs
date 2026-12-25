@@ -94,9 +94,9 @@ test('ensureGlanceRows: all 7 peers + HAL always present', () => {
   const agents = ['HAL', 'Bond', 'Nord', 'Nine', 'Ten', 'Wren',
     'Muse', 'Lark'];
   const rows = ensureGlanceRows(agents,
-    [{ a: 'Bond', status: 'editing' }, { a: 'operator', status: 'present' }],
+    [{ a: 'Bond', status: 'editing' }, { a: 'mikey', status: 'present' }],
     a => a === 'Muse' ? 'offline' : 'online');
-  assert.equal(rows.length, 9); // 8 roster + operator extra kept
+  assert.equal(rows.length, 9); // 8 roster + mikey extra kept
   for (const a of agents) assert.ok(rows.some(r => r.a === a), a);
   assert.equal(rows.find(r => r.a === 'Bond').status, 'editing');
   assert.equal(rows.find(r => r.a === 'Muse').status, 'offline');

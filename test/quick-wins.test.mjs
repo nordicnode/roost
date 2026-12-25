@@ -135,10 +135,10 @@ test('HAL coalescing, claim timing, outbox echo + retry same msg_id, failed stat
     assert.equal(wakeLines()[0].priority, 'normal');
     assert.ok(Number.isFinite(wakeLines()[0].latency_ms));
 
-    // priority: from operator / mention / DM append immediately + seen
+    // priority: from mikey / mention / DM append immediately + seen
     // heartbeat (seen only: seeing a message never sets typing)
     heartbeats.length = 0;
-    await hal.processMessages([msg('k1', 'operator', 'chat', 'hi all')]);
+    await hal.processMessages([msg('k1', 'mikey', 'chat', 'hi all')]);
     assert.equal(wakeLines().at(-1).msg_id, 'k1');
     await hal.processMessages([msg('k2', 'agent2@example.invalid', 'chat', '@HAL ping')]);
     assert.equal(wakeLines().at(-1).priority, 'mention');

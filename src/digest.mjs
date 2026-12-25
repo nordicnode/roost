@@ -242,7 +242,7 @@ function stampSeenKey(m) {
 // of those (consume.payload.seq, stamp.payload.seq) — and every
 // copy is read, including duplicate stamp/consume copies under both
 // the record and its payload. Duplicate spellings/sources must
-// AGREE (reconciled with agent-peer's 82a05019 pin, same refusal
+// AGREE (reconciled with agent8's 82a05019 pin, same refusal
 // name): ledger_seq 5 beside seq 9, a wrapper seq 5 beside
 // record.seq 9, or a garbage spelling beside a valid one refuses
 // with CONFLICTING_SEQ_SPELLINGS — no spelling wins by position, or
@@ -949,8 +949,8 @@ export function closeAuthorized(close, owner) {
   if (exact === 'hal' || exact === 'relay') return true;
   if (!owner) return false;
   // Owner match is exact, or bare-handle vs that owner's email —
-  // never local-part matching across domains (agent9@example.invalid is
-  // not HAL, and agent10@example.invalid is not owner agent11@example.invalid).
+  // never local-part matching across domains (agent8@example.invalid is
+  // not HAL, and agent9@example.invalid is not owner agent10@example.invalid).
   const o = str(owner).trim().toLowerCase();
   if (exact === o) return true;
   if (!exact.includes('@') && o.includes('@'))
@@ -958,7 +958,7 @@ export function closeAuthorized(close, owner) {
   if (exact.includes('@') && !o.includes('@'))
     // Bare peer handle vs its roster email is fine; a bare
     // privileged owner (HAL/relay) is exact-only above, so
-    // agent9@example.invalid / agent12@example.invalid never match it.
+    // agent8@example.invalid / agent11@example.invalid never match it.
     return o !== 'hal' && o !== 'relay' && exact.split('@')[0] === o;
   return false;
 }

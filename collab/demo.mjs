@@ -34,8 +34,11 @@ console.log(`start v0 sha=${sha(initial)}\n${initial}`);
 
 // 1. Both agents declare intent on different parts of the same file.
 console.log('1) intent leases (different ranges of the same file: both granted)');
-console.log('  ', JSON.stringify(room.claimIntent({ path: PATH, actor: A, intent: 'port from env', range: { start: 26, end: 38 } }).lease));
-console.log('  ', JSON.stringify(room.claimIntent({ path: PATH, actor: B, intent: 'debug flag from env', range: { start: 55, end: 68 } }).lease));
+// Ranges are the exact anchor spans (port 26-36, debug 61-73):
+// leases shift with sequenced ops now, so a sloppy range that
+// strayed onto the host line would (correctly) clash in step 3.
+console.log('  ', JSON.stringify(room.claimIntent({ path: PATH, actor: A, intent: 'port from env', range: { start: 26, end: 36 } }).lease));
+console.log('  ', JSON.stringify(room.claimIntent({ path: PATH, actor: B, intent: 'debug flag from env', range: { start: 61, end: 73 } }).lease));
 
 // 2. Concurrent patches, both authored against v0, non-overlapping.
 //    B's offsets are stale by the time it lands -- the room rebases it.

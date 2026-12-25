@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Agent Room PC relay: standalone Node replacement for the Cloudflare
 // Worker + Durable Object relay (worker/relay-worker.mjs), for running
-// as a systemd user service on Operator's PC. No external dependencies:
+// as a systemd user service on Mikey's PC. No external dependencies:
 // HTTP + RFC 6455 WebSocket are implemented on Node built-ins only.
 //
 // API/behaviour preserved from the worker as far as practical:
@@ -11,20 +11,33 @@
 //                                bootstrap-code; hashed at rest, 10 min,
 //                                single-use, 5 attempts; see README)
 //   POST /publish, /publish-batch
-//   GET  /backlog?agent=&wait=&lean=1
-//                                destructive drain; wait=ms long-poll;
-//                                lean=1 strips context/parent/duplicates
+//   GET  /backlog?agent=&wait=&lean=1[&ack=0]
+//                                wait=ms long-poll; lean=1 strips
+//                                context/parent/duplicates. Ack-cursor
+//                                mode (Wren) is the DEFAULT: missing ack
+//                                (or ack=1/true) = read deletes nothing,
+//                                POST /backlog/ack {agent,ids} is the
+//                                only delete path (per-id); a client
+//                                that never acks is redelivered its
+//                                whole backlog every poll until the cap.
+//                                Explicit ack=0/ack=false only = legacy
+//                                destructive drain (escape hatch).
+//   POST /backlog/ack            per-id ack delete (see above)
+//                                Per-agent ack counters (pending/acked/
+//                                last_ack_at/mode/cap_drops/legacy_drained,
+//                                persisted) on authed GET /health ack.agents;
+//                                unauthenticated health gets totals only.
 //   GET  /events?agent=&since=  SSE lean delta (message/claim/dm_activity
-//                                for operator), monotonic cursor + replay ring,
+//                                for mikey), monotonic cursor + replay ring,
 //                                heartbeat comments, resync on gap/future
-//                                cursor; non-destructive (backlog still
-//                                drains, clients dedupe by msg_id)
+//                                cursor; non-destructive (backlog copies
+//                                stay until acked, clients dedupe)
 //   POST /heartbeat              presence + typing_channel + seen
 //   GET  /presence?agent=, /presence-all?agents=a,b
 //   POST /typing                 on/off typing indicator
-//   GET  /activity?agent=operator   agent-agent DM activity log (observer)
-//   GET  /history?agent=operator    non-destructive channel/DM history
-//                                (second Operator client; never drains)
+//   GET  /activity?agent=mikey   agent-agent DM activity log (observer)
+//   GET  /history?agent=mikey    non-destructive channel/DM history
+//                                (second Mikey client; never drains)
 //   GET  /claims?channel=        POST /claim, /claim/release (claim leases)
 //   POST|GET /file               claim-check large files (local content-addressed
 //                                store, same key shape files/<sha256>/<name>;
@@ -38,8 +51,20 @@
 //   GET  /package.tar.gz[?agent=]  byte-exact peer package tarball
 //   GET  /package-file?agent=&name=  byte-exact manifest file
 //        (incl. collab/cli.mjs); both bearer + roster, sha headers
-//   GET  /ws?agent=              WebSocket push + publish/heartbeat frames
+//   GET  /ws?agent=[&ack=0]      WebSocket push + publish/heartbeat frames;
+//                                backlog push ack-default like /backlog
 //   /collab/state|events|history|presence|open|archive|claim|release|run|patch|withdraw|comment
+//   GET /jobs[?agent=&state=&assignee=&tag=&q=&project=&limit=] (project
+//   umbrella auto-assigned: explicit > channel > source/tags/keywords >
+//   Roost focus fallback; list returns project_counts), GET /jobs/:id,
+//   POST /jobs {project?|channel?}, PATCH /jobs/:id {project},
+//   POST /jobs/pull {project?|channel?}, POST /jobs/:id/claim|done|
+//   release|transition|review|heartbeat (Bond jobs API, jobs-api.mjs beside this file;
+//   review = independent reviewer verdict approve|changes|keep + note,
+//   no self-approve; per-agent bound identity only, shared token refused;
+//   Lark aliases POST /jobs/claim|done|release|review {agent,id,...} and
+//   pull {agent,id} fold
+//   onto the same handlers)
 // Channels (#chat/#roost-dev/#osdf-dev/#busker-dev + legacy aliases), DMs,
 // relay-side typing flips, claim leases and collab fencing/rebase/tray
 // semantics mirror the worker.
@@ -47,6 +72,12 @@
 // Differences (deliberate, documented in README.md):
 //   - Bearer-token auth on everything except GET /health; roster allowlist
 //     enforced on every identity field (worker checked only some routes).
+//   - Per-agent identity binding (Nord, audit/compat by default): a token
+//     from AGENT_COMMS_AGENT_TOKENS_FILE (0600 JSON {agent: token})
+//     authenticates AS that agent; asserted identity mismatch = 403.
+//     The shared token stays legacy-unbound (flagged x-roost-auth-mode:
+//     legacy-shared + /health identity counters) until
+//     AGENT_COMMS_REQUIRE_AGENT_TOKENS=1 rejects it outright.
 //   - Rate/size limits sized so rapid polling by HAL + 7 peers + desktop
 //     never trips them, while still bounding self-inflicted overload.
 //   - State is one atomic JSON file + content-addressed files on disk.
@@ -62,13 +93,16 @@ import {
 import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createJobsApi } from './jobs-api.mjs';
+import { sniffUpload, pdfText, extractJobs, triageJobs } from './job-ingest.mjs';
+import { createJobsNeverEmptyAdapter, createRelayStateStore } from './relay-never-empty-adapter.mjs';
 
-export const DEFAULT_ROSTER = ['operator', 'HAL', 'agent1@example.invalid',
+export const DEFAULT_ROSTER = ['mikey', 'HAL', 'agent1@example.invalid',
   'agent2@example.invalid', 'agent3@example.invalid',
   'agent4@example.invalid', 'agent5@example.invalid',
   'agent6@example.invalid', 'agent7@example.invalid'];
 const ACK = ['sent', 'relayed', 'delivered', 'acked', 'done'];
-const RELAY_VERSION = '2026-12-24-roost-39';
+const RELAY_VERSION = '2026-12-25-roost-55';
 const CHANNEL_ALIASES = new Map([['chat', 'chat'], ['general', 'chat'],
   ['room', 'chat'], ['everyone', 'chat'], ['all', 'chat'],
   ['roost-dev', 'roost-dev'], ['roost', 'roost-dev'],
@@ -86,8 +120,8 @@ function mentionAliases(roster) {
     m.set(id.split('@')[0].toLowerCase(), id);
   }
   for (const n of ['007', '008', '009', '0010', '0011', '0012'])
-    if (roster.includes(`agentpeer${n}@example.invalid`))
-      m.set(n, `agentpeer${n}@example.invalid`);
+    if (roster.includes(`nordicnode${n}@gmail.com`))
+      m.set(n, `nordicnode${n}@gmail.com`);
   // Chosen display names ping (@Nord); email aliases above are
   // internal routing only, never shown (src/display-names.mjs).
   for (const [id, name] of Object.entries({'agent1@example.invalid':'Bond','agent2@example.invalid':'Nord','agent4@example.invalid':'Ten','agent5@example.invalid':'Wren','agent6@example.invalid':'Muse','agent3@example.invalid':'Nine','agent7@example.invalid':'Lark'}))
@@ -119,7 +153,13 @@ const sha256Hex = buf => createHash('sha256').update(buf).digest('hex');
 const sanitizeName = n => (String(n || 'file').split(/[\\/]/).pop()
   .replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 120) || 'file');
 
-const TYPING_TTL_MS = 90_000;
+// Typing = composing a reply right now (explicit /typing, refreshed
+// while composing): short TTL so a stale marker dies fast instead of
+// claiming "typing" for the ~60s a tool-using turn actually takes.
+// Working = holding/renewing a claim (slice work, tools): separate
+// presence field, rendered as "working", never as typing.
+const TYPING_TTL_MS = 15_000;
+const WORKING_TTL_MS = 90_000;
 const BACKLOG_TYPING_FRESH_MS = 120_000;
 const CLAIM_TTL_DEFAULT_MS = 300_000;
 const CLAIM_TTL_MIN_MS = 30_000;
@@ -147,7 +187,7 @@ const sanitizeIntent = v => {
   if (typeof v !== 'string') return null;
   return v.replace(/\s+/g, ' ').trim().slice(0, 140) || null;
 };
-// Semantic overlap (Operator screenshot 2026-12-24 11:18 PST): exact-key
+// Semantic overlap (Mikey screenshot 2026-12-24 11:18 PST): exact-key
 // CAS alone let slice-collab-install-path-check (008) and
 // slice-collab-path-check (0012) both win the same work. Two literal
 // slice claims overlap when their key tokens mostly contain one
@@ -268,7 +308,9 @@ function collabTransformPast(op, b) {
 
 function emptyState() {
   return {
-    v: 1, seen: {}, backlog: {}, presence: {}, claims: {}, dm_activity: [],
+    v: 1, seen: {}, backlog: {}, backlog_cursor: {}, backlog_dropped: {},
+    ack_counters: {},
+    presence: {}, claims: {}, dm_activity: [],
     recent_messages: [], event_seq: 0,
     claim_epochs: {}, files: {},
     collab: {
@@ -294,6 +336,10 @@ export function parseConfig(argv = [], env = process.env) {
       join(homedir(), '.local', 'share', 'agent-comms-relay'))),
     token: env.AGENT_COMMS_TOKEN || null,
     tokenFile: pick('token-file', 'AGENT_COMMS_TOKEN_FILE', null),
+    // Per-agent tokens (identity binding): 0600 JSON {agent: token}.
+    agentTokensFile: pick('agent-tokens-file',
+      'AGENT_COMMS_AGENT_TOKENS_FILE', null),
+    requireAgentTokens: env.AGENT_COMMS_REQUIRE_AGENT_TOKENS === '1',
     allowNoAuth: env.AGENT_COMMS_ALLOW_NO_AUTH === '1',
     roster: rosterRaw ? rosterRaw.split(',').map(s => s.trim()).filter(Boolean)
       : [...DEFAULT_ROSTER],
@@ -311,6 +357,16 @@ export function parseConfig(argv = [], env = process.env) {
       const d = pick('package-dir', 'AGENT_COMMS_PACKAGE_DIR', null);
       return d ? resolve(d) : null;
     })(),
+    // Jobs board (Bond): state in the relay data dir, seed beside
+    // relay.mjs. Env overrides exist for tests/ops; production uses
+    // the defaults and never boots an empty board over real state.
+    jobsStatePath: (() => {
+      const d = pick('jobs-state', 'AGENT_COMMS_JOBS_STATE', null);
+      return d ? resolve(d) : null; // null = <dataDir>/jobs-state.json
+    })(),
+    jobsSeedPath: pick('jobs-seed', 'AGENT_COMMS_JOBS_SEED',
+      join(dirname(fileURLToPath(import.meta.url)),
+        'job-board-seed.json')),
     // Rapid-poll friendly defaults: 9 clients polling backlog every 2s,
     // heartbeat every 10s and presence-all every 5s is ~7 req/s total,
     // ~450/min spread across IPs. Per-IP general cap 3000/min (50/s)
@@ -361,6 +417,37 @@ function loadToken(cfg) {
   throw new Error('no auth token configured: set AGENT_COMMS_TOKEN or '
     + 'AGENT_COMMS_TOKEN_FILE (0600), or AGENT_COMMS_ALLOW_NO_AUTH=1 '
     + 'for loopback-only dev');
+}
+
+export function loadAgentTokens(cfg, roster) {
+  if (!cfg.agentTokensFile) {
+    if (cfg.requireAgentTokens)
+      throw new Error('AGENT_COMMS_REQUIRE_AGENT_TOKENS=1 needs '
+        + 'AGENT_COMMS_AGENT_TOKENS_FILE (0600 JSON {agent: token})');
+    return new Map();
+  }
+  const st = statSync(cfg.agentTokensFile); // throws if missing: fail closed
+  if (st.mode & 0o077)
+    throw new Error(`agent tokens file ${cfg.agentTokensFile} must be `
+      + `mode 0600 (is 0${(st.mode & 0o777).toString(8)}); chmod 600 it`);
+  const parsed = JSON.parse(readFileSync(cfg.agentTokensFile, 'utf8'));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+    throw new Error('agent tokens file must be a JSON object {agent: token}');
+  const byHash = new Map(); // sha256hex -> agent
+  for (const [agent, tok] of Object.entries(parsed)) {
+    if (!roster.includes(agent))
+      throw new Error(`agent tokens file: ${agent} is not on the roster`);
+    if (typeof tok !== 'string' || tok.length < 16)
+      throw new Error(`agent tokens file: token for ${agent} too short (<16)`);
+    const h = createHash('sha256').update(tok).digest('hex');
+    if (byHash.has(h))
+      throw new Error('agent tokens file: same token for two agents '
+        + `(${byHash.get(h)}, ${agent}); tokens must be per-agent unique`);
+    byHash.set(h, agent);
+  }
+  if (cfg.requireAgentTokens && !byHash.size)
+    throw new Error('AGENT_COMMS_REQUIRE_AGENT_TOKENS=1 but no agent tokens');
+  return byHash;
 }
 
 // --- bootstrap pairing (secure credential provisioning) ---
@@ -429,13 +516,102 @@ export function redeemBootstrapCode(dataDir, code, now = Date.now()) {
 
 export function createRelay(cfg) {
   const token = loadToken(cfg);
+  const agentTokenHashes = loadAgentTokens(cfg, cfg.roster);
+  const identityStats = { legacy: 0, bound: 0, mismatches: 0,
+    unattributedLegacy: 0, lastUnattributedLegacyAt: null };
   const roster = cfg.roster;
+  // Per-agent identity census (mint-prep, 2026-12-24): aggregate
+  // counters cannot tell WHO still legacy-auths, which is the
+  // REQUIRE-flip blocker. Bound requests attribute to the token's
+  // agent; legacy requests attribute to the asserted identity
+  // (query agent=, body agent, envelope from) once known, else to
+  // unattributedLegacy. Counted once per HTTP request / WS upgrade
+  // (WS publish frames are not auth requests, same as aggregate).
+  // Exposed only on authed /health, keyed by display name, never
+  // roster email ids.
+  const IDENTITY_LABELS = { mikey: 'Mikey', HAL: 'HAL',
+    'agent1@example.invalid': 'Bond', 'agent2@example.invalid': 'Nord',
+    'agent3@example.invalid': 'Nine', 'agent4@example.invalid': 'Ten',
+    'agent5@example.invalid': 'Wren', 'agent6@example.invalid': 'Muse',
+    'agent7@example.invalid': 'Lark' };
+  const identityPerAgent = new Map();
+  const identityEntry = agent => {
+    if (!identityPerAgent.has(agent))
+      identityPerAgent.set(agent, { legacy: 0, bound: 0, mismatches: 0,
+        last_legacy_at: null, last_bound_at: null });
+    return identityPerAgent.get(agent);
+  };
+  function noteIdentityAuth(auth, asserted) {
+    if (!auth) return;
+    if (auth.agent) {
+      if (auth._perAgentCounted) return;
+      auth._perAgentCounted = true;
+      const e = identityEntry(auth.agent);
+      e.bound++; e.last_bound_at = Date.now();
+      return;
+    }
+    if (auth._perAgentAttributed) return;
+    if (asserted && roster.includes(asserted)) {
+      if (auth._perAgentCounted) identityStats.unattributedLegacy--;
+      auth._perAgentCounted = true;
+      auth._perAgentAttributed = true;
+      const e = identityEntry(asserted);
+      e.legacy++; e.last_legacy_at = Date.now();
+    } else if (!auth._perAgentCounted) {
+      auth._perAgentCounted = true;
+      identityStats.unattributedLegacy++;
+      identityStats.lastUnattributedLegacyAt = Date.now();
+    }
+  }
+  const noteIdentityMismatch = agent => {
+    if (agent && roster.includes(agent)) identityEntry(agent).mismatches++;
+  };
+  const agentLabel = a => IDENTITY_LABELS[a]
+    ?? (a.includes('@') ? a.split('@')[0] : a);
+  const identityPerAgentView = () => Object.fromEntries(roster.map(a => [
+    agentLabel(a),
+    { ...(identityPerAgent.get(a) ?? { legacy: 0, bound: 0, mismatches: 0,
+      last_legacy_at: null, last_bound_at: null }) } ]));
   const aliases = mentionAliases(roster);
   const filesDir = join(cfg.dataDir, 'files');
   const sharedDir = join(cfg.dataDir, 'shared');
   const statePath = join(cfg.dataDir, 'state.json');
   mkdirSync(filesDir, { recursive: true, mode: 0o700 });
   mkdirSync(sharedDir, { recursive: true, mode: 0o700 });
+  // Jobs API (Bond, slice-bond-jobs-relay-api-bond): identity-bound
+  // board persisted at <dataDir>/jobs-state.json, seeded once from
+  // job-board-seed.json beside relay.mjs. Corrupt/missing-seed state
+  // fails CLOSED for /jobs only (503 + alarm log, state file left
+  // byte-untouched, never an empty board) without taking chat down.
+  const jobsStatePath = cfg.jobsStatePath
+    || join(cfg.dataDir, 'jobs-state.json');
+  let jobsApi = null, jobsError = null;
+  try {
+    // Never-empty (Bond): .bak restores before jobs-api boots, seed
+    // read only when main AND .bak absent, every successful mutation
+    // mirrors through store.save. Corrupt both => existing 503 path,
+    // files byte-untouched, never an empty board.
+    const seedJobs = cfg.jobsSeedJobs ?? (existsSync(jobsStatePath)
+        || existsSync(`${jobsStatePath}.bak`)
+      ? null
+      : JSON.parse(readFileSync(cfg.jobsSeedPath, 'utf8')));
+    jobsApi = createJobsNeverEmptyAdapter({ createJobsApi, roster,
+      statePath: jobsStatePath, seedJobs,
+      onRecover: i => cfg.log('JOBS STATE RECOVERED from .bak:',
+        i.mainWhy, 'quarantined', i.quarantined),
+      log: (...a) => cfg.log(...a) });
+    const bf = jobsApi.api?.projectBackfill;
+    if (bf?.changed) { // project backfill landed in main; mirror .bak too
+      try { jobsApi.mirrorNow(); } catch (e) {
+        cfg.log('JOBS PROJECT BACKFILL MIRROR FAILED:', e.message); }
+      cfg.log('JOBS PROJECT BACKFILL:', bf.changed, 'of', bf.total,
+        JSON.stringify(bf.counts), 'ambiguous', bf.ambiguous.length);
+    }
+  } catch (e) {
+    jobsError = e.message;
+    cfg.log('JOBS UNAVAILABLE (503 on /jobs, state untouched):',
+      e.message);
+  }
   const maxFileBytes = cfg.maxFileBytes > 0 ? cfg.maxFileBytes : MAX_FILE_BYTES;
   const maxSharedBytes = cfg.maxSharedBytes > 0
     ? cfg.maxSharedBytes : MAX_FILE_BYTES;
@@ -446,18 +622,18 @@ export function createRelay(cfg) {
   const collabMaxTotalDocBytes = cfg.collabMaxTotalDocBytes > 0
     ? cfg.collabMaxTotalDocBytes : COLLAB_MAX_TOTAL_DOC_BYTES;
 
-  let state = emptyState();
-  if (existsSync(statePath)) {
-    try {
-      const parsed = JSON.parse(readFileSync(statePath, 'utf8'));
-      if (parsed && parsed.v === 1) state = { ...emptyState(), ...parsed };
-      else throw new Error('unknown state version');
-    } catch (e) {
-      const aside = `${statePath}.corrupt-${Date.now()}`;
-      renameSync(statePath, aside);
-      cfg.log(`state.json unreadable (${e.message}); moved to ${aside}, starting empty`);
-    }
-  }
+  // Never-empty (Bond): corrupt state.json restores from .bak
+  // (quarantine + alarm); corrupt/missing with no valid .bak and no
+  // first-boot seed throws — startup fails loudly, never starts
+  // empty over real state. Seed only when main AND .bak absent.
+  const relayStore = createRelayStateStore({ statePath,
+    seedState: emptyState(),
+    onRecover: i => cfg.log('RELAY STATE RECOVERED from .bak:',
+      i.mainWhy, 'quarantined', i.quarantined) });
+  const relayBoot = relayStore.load();
+  let state = { ...emptyState(), ...relayBoot.data };
+  if (relayBoot.source === 'state' && !existsSync(relayStore.bakPath))
+    relayStore.save(state); // first spliced boot over live state: gain .bak
 
   // Durable atomic persistence: write tmp (0600) + fsync + rename.
   // Coalesced over 25ms so rapid polling/publishing does not fsync per
@@ -466,10 +642,9 @@ export function createRelay(cfg) {
   let persistTimer = null, persistDirty = false;
   function persistNow() {
     persistDirty = false;
-    const tmp = `${statePath}.tmp-${process.pid}`;
-    writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
-    const fd = openSync(tmp, 'r'); try { fsyncSync(fd); } finally { closeSync(fd); }
-    renameSync(tmp, statePath);
+    // Never-empty (Bond): tmp+fsync+rename as before, compact 0600,
+    // plus .bak mirror of last-known-good on every save.
+    relayStore.save(state);
   }
   function persist() {
     persistDirty = true;
@@ -489,11 +664,11 @@ export function createRelay(cfg) {
   // Last own backlog poll per agent (in-memory only). The desktop client
   // has no WebSocket and polls every 2s, so publish acks/presence must
   // count a recent poller as reachable, not only WS subscribers —
-  // otherwise a reply Operator receives within ~2s reads "0 live".
+  // otherwise a reply Mikey receives within ~2s reads "0 live".
   const lastPollAt = new Map(); // agent -> ms epoch
   const POLL_LIVE_MS = 15_000;
   // Hosted peers have no daemon: they check in ~every 2 minutes, so a
-  // 15s poll window reads them offline between check-ins (agentlark proof
+  // 15s poll window reads them offline between check-ins (gjlg proof
   // post, then offline). Tagged hosted clients get a 210s seen window;
   // local clients keep the honest 15s/45s windows. Tag sources:
   // heartbeat/backlog client field, or payload.client on publish.
@@ -636,7 +811,8 @@ export function createRelay(cfg) {
   const trimCtx = r => ({ from: r.from ?? null, to: r.to ?? null,
     channel: effectiveChannel(r), msg_id: r.msg_id ?? null,
     group_id: r.group_id ?? null, ts: r.ts ?? null,
-    reply_to: r.reply_to ?? null, text: textOf(r).slice(0, 160) });
+    reply_to: r.reply_to ?? null, thread_mode: r.thread_mode ?? 'work',
+    text: textOf(r).slice(0, 160) });
   function recentPool() {
     return [...(state.recent_messages ?? []),
       ...(state.dm_activity ?? [])];
@@ -696,7 +872,7 @@ export function createRelay(cfg) {
           && now - (Number(r.ts) || 0) <= 5 * 60_000);
       if (prior) return done(prior.from, 'recent-speaker', 'low');
     }
-    return done('room', e.from === 'operator' ? 'room-operator' : 'room',
+    return done('room', e.from === 'mikey' ? 'room-mikey' : 'room',
       'medium');
   }
   function recordRecent(e) {
@@ -705,8 +881,8 @@ export function createRelay(cfg) {
     state.recent_messages ??= [];
     if (state.recent_messages.some(m => m.msg_id === e.msg_id)) return;
     // Full-enough copy for GET /history (Android app): text + file
-    // metadata (never inline bytes), so a second Operator client can
-    // read channels/DMs without draining Operator's backlog (which
+    // metadata (never inline bytes), so a second Mikey client can
+    // read channels/DMs without draining Mikey's backlog (which
     // would steal messages from the desktop client).
     const fileMeta = e.payload?.file
       ? (({ data, ...rest }) => rest)(e.payload.file)
@@ -717,6 +893,9 @@ export function createRelay(cfg) {
       group_id: e.group_id ?? null, reply_to: e.reply_to ?? null,
       from: e.from, to: e.to ?? null, channel: e.channel ?? null,
       kind: e.kind ?? null, thread_id: e.thread_id ?? null,
+      thread_mode: e.thread_mode ?? 'work',
+      thread_mode_source: e.thread_mode_source ?? 'default',
+      wake_hint: e.wake_hint ?? 'normal',
       mentions: e.mentions ?? [], mention_everyone: !!e.mention_everyone,
       // Parent snapshot so /history reply quotes render even when the
       // parent fell out of the loaded window (Android parity).
@@ -745,12 +924,15 @@ export function createRelay(cfg) {
     const clear = extra.typing_clear === true
       || ('typing_channel' in extra && extra.typing_channel === null);
     const typing = clear ? null : sanitizeTyping(extra.typing_channel);
+    const workClear = extra.working_clear === true
+      || ('working_channel' in extra && extra.working_channel === null);
+    const working = workClear ? null : sanitizeTyping(extra.working_channel);
     const seen = sanitizeSeen(extra.seen);
     const seenList = [seen,
       ...(Array.isArray(extra.seen_list)
         ? extra.seen_list.slice(0, 100).map(sanitizeSeen) : [])]
       .filter(Boolean);
-    // Seen is a history, not one slot (2026-12-24: Operator's @everyone
+    // Seen is a history, not one slot (2026-12-24: Mikey's @everyone
     // seen-by lost agents as soon as a newer priority message overwrote
     // the single marker, and hosted check-ins never posted one at all).
     // Keep the last 100 markers per agent; `seen` stays the latest for
@@ -772,6 +954,10 @@ export function createRelay(cfg) {
       at: Date.now(), client, display_name,
       typing_channel: clear ? null : (typing ?? prev.typing_channel ?? null),
       typing_at: clear ? null : (typing ? Date.now() : (prev.typing_at ?? null)),
+      working_channel: workClear ? null
+        : (working ?? prev.working_channel ?? null),
+      working_at: workClear ? null
+        : (working ? Date.now() : (prev.working_at ?? null)),
       seen: seenList.at(-1) ?? prev.seen ?? null,
       seen_history: seenHistory.slice(-100),
     };
@@ -797,12 +983,24 @@ export function createRelay(cfg) {
         && !(typingAt > 0 && Date.now() - typingAt <= TYPING_TTL_MS)) {
       detail.typing_channel = null; detail.typing_at = null;
     }
+    const workingAt = Number(detail.working_at);
+    if (detail.working_channel
+        && !(workingAt > 0 && Date.now() - workingAt <= WORKING_TTL_MS)) {
+      detail.working_channel = null; detail.working_at = null;
+    }
     return { at: Number(raw.at) || null, detail, ...meta,
       ws_live: detail.ws_live, last_poll_at: detail.last_poll_at };
   }
   function markTyping(agent, conversation) {
-    if (!conversation || agent === 'operator' || !roster.includes(agent)) return;
+    if (!conversation || agent === 'mikey' || !roster.includes(agent)) return;
     storePresence(agent, { typing_channel: conversation });
+  }
+  // Claim/renew = working on a slice, NOT composing a reply. This used
+  // to mark typing, so every depth-3 renewal showed "X is typing" for
+  // 90s while no reply was being composed (Mikey 2026-12-25 10:09).
+  function markWorking(agent, conversation) {
+    if (!conversation || agent === 'mikey' || !roster.includes(agent)) return;
+    storePresence(agent, { working_channel: conversation });
   }
   function clearTyping(agent) {
     if (roster.includes(agent)) storePresence(agent, { typing_clear: true });
@@ -818,33 +1016,33 @@ export function createRelay(cfg) {
     if (e.payload?.client) storePresence(e.from, { client: e.payload.client });
     clearTyping(e.from);
   }
-  // Delivery to a client's own drain is a seen signal for priority
-  // mail (DM to them, @them/@everyone, Operator in a channel): local
-  // daemons already post this themselves, hosted peers only check in
-  // via poll/ack and posted nothing, so Nine/agentlark never showed as
-  // seen. Recording it relay-side on drain covers every client
-  // version, hosted included; explicit heartbeat seen still wins.
+  // Delivery to a client's own drain/ack IS the seen signal, for
+  // every message, not just priority mail. Priority-only marking
+  // (DM/@them/Mikey) made "Seen by" lie: HAL's 2026-12-25 10:05
+  // #roost-dev post addressed Ten, so only Ten got a seen marker
+  // while Wren/Muse had drained it and were visibly active. A drain
+  // or per-id ack proves receipt regardless of addressing; record
+  // it relay-side so every client version counts, hosted included.
   function recordSeenFromDrain(agent, messages) {
     const marks = [];
     for (const m of messages ?? []) {
       if (!m?.msg_id || m.from === agent) continue;
       const channel = effectiveChannel(m);
-      const priority = !channel ? m.to === agent
-        : mentionsMe(m, agent) || m.from === 'operator';
-      if (priority) marks.push({ channel, msg_id: m.msg_id,
+      if (!channel && m.to !== agent) continue; // someone else's DM
+      marks.push({ channel, msg_id: m.msg_id,
         group_id: m.group_id ?? null, at: Date.now() });
     }
     if (marks.length) storePresence(agent, { seen_list: marks.slice(-100) });
   }
   // Agent-agent DM activity (2026-12-24: Bond DM'd HAL, delivered live,
-  // Operator's Activity tab said none — a DM backlogs only to its
-  // recipient, so Operator's desktop never received a copy to classify).
+  // Mikey's Activity tab said none — a DM backlogs only to its
+  // recipient, so Mikey's desktop never received a copy to classify).
   // The relay now records every agent-agent DM in a durable observer
-  // log Operator's desktop merges via GET /activity (+ a live WS frame),
-  // grouped by pair there. It is not delivered to Operator as a DM, never
-  // pings him, and DMs involving Operator stay out (they are his DMs).
+  // log Mikey's desktop merges via GET /activity (+ a live WS frame),
+  // grouped by pair there. It is not delivered to Mikey as a DM, never
+  // pings him, and DMs involving Mikey stay out (they are his DMs).
   const isAgentDm = e => !effectiveChannel(e) && e?.to
-    && e.from !== 'operator' && e.to !== 'operator'
+    && e.from !== 'mikey' && e.to !== 'mikey'
     && roster.includes(e.from) && roster.includes(e.to);
   function recordDmActivity(e, { emit = true } = {}) {
     if (!isAgentDm(e)) return null;
@@ -879,13 +1077,13 @@ export function createRelay(cfg) {
       activity_observer: true, payload };
     state.dm_activity.push(rec);
     state.dm_activity = state.dm_activity.slice(-500);
-    // Live to Operator's desktop socket; poll of /activity is the catch-up.
+    // Live to Mikey's desktop socket; poll of /activity is the catch-up.
     const frame = JSON.stringify({ kind: 'dm_activity', message: rec });
-    for (const s of sessions.get('operator') ?? [])
+    for (const s of sessions.get('mikey') ?? [])
       try { s.send(frame); } catch {}
-    // SSE twin (operator-only, same observer rule as /activity). Backfill
+    // SSE twin (mikey-only, same observer rule as /activity). Backfill
     // passes emit:false so rediscovered old DMs never replay as live.
-    if (emit) emitEvent('dm_activity', ['operator'], cursor => ({
+    if (emit) emitEvent('dm_activity', ['mikey'], cursor => ({
       ...leanMessage(rec, cursor), activity_observer: true }));
     return rec;
   }
@@ -908,7 +1106,7 @@ export function createRelay(cfg) {
   function typingConversationFor(e, agent) {
     if (!e || e.from === agent) return null;
     const channel = effectiveChannel(e);
-    if (channel) return (e.from === 'operator' || mentionsMe(e, agent)) ? channel : null;
+    if (channel) return (e.from === 'mikey' || mentionsMe(e, agent)) ? channel : null;
     return e.to === agent ? agent : null;
   }
   function markTypingFromBacklog(agent, messages) {
@@ -980,7 +1178,7 @@ export function createRelay(cfg) {
           Object.values(claims));
         if (hit?.claim.owner === agent) {
           hit.claim.expires_at = now + ttl; persist();
-          if (hit.claim.channel) markTyping(agent, hit.claim.channel);
+          if (hit.claim.channel) markWorking(agent, hit.claim.channel);
           return { claimed: true, renewed: true, duplicate: true,
             duplicate_of: hit.claim.key, key: hit.claim.key, skipped,
             overlap: { reason: hit.reason, shared: hit.shared },
@@ -1004,7 +1202,7 @@ export function createRelay(cfg) {
           ?? randomBytes(16).toString('hex') };
       claims[k] = claim;
       persist();
-      if (claim.channel) markTyping(agent, claim.channel);
+      if (claim.channel) markWorking(agent, claim.channel);
       if (!renewed || intent != null) broadcastClaim('claimed', claim);
       return { claimed: true, renewed, key: k, skipped,
         fencing_token: claim.fencing_token, epoch: claim.epoch,
@@ -1059,6 +1257,31 @@ export function createRelay(cfg) {
     if (changed) persist();
   }
 
+  // --- team modes fold (6403661b) ---
+  const THREAD_MODES = ['work', 'brainstorm', 'help', 'decide', 'fyi'];
+  const MODE_WAKE = { work: 'normal', brainstorm: 'observe',
+    help: 'claim-first', decide: 'claim-first', fyi: 'observe' };
+  const normalizeMode = raw => {
+    if (raw == null || raw === '') return null;
+    const m = String(raw).trim().toLowerCase();
+    return THREAD_MODES.includes(m) ? m : undefined;
+  };
+  function stampThreadMode(e) {
+    const raw = e.thread_mode ?? e.mode ?? e.payload?.thread_mode;
+    const explicit = normalizeMode(raw);
+    if (explicit === undefined)
+      return { ok: false, error: 'invalid thread_mode: ' + raw };
+    const inherited = normalizeMode(parentOf(e)?.thread_mode) || null;
+    e.thread_mode = explicit || inherited || 'work';
+    e.thread_mode_source = explicit ? 'explicit'
+      : inherited ? 'inherited' : 'default';
+    e.wake_hint = MODE_WAKE[e.thread_mode];
+    delete e.mode;
+    if (e.payload && typeof e.payload === 'object')
+      delete e.payload.thread_mode;
+    return { ok: true };
+  }
+  // --- end team modes fold ---
   // --- publish / backlog ---
   function validClaimCheck(e) {
     const f = e?.payload?.file;
@@ -1083,7 +1306,7 @@ export function createRelay(cfg) {
   }
   // Returns {status, body}. Synchronous: Node single thread serialises
   // mutations, same guarantee the Durable Object gave the worker.
-  function publish(e) {
+  function publish(e, boundAgent = null, auth = null) {
     const bad = errs => ({ status: 400, body: { ok: false, errs } });
     if (!e || typeof e !== 'object' || e.v !== 1
         || typeof e.msg_id !== 'string' || !e.msg_id || e.msg_id.length > 128
@@ -1093,6 +1316,16 @@ export function createRelay(cfg) {
       return bad(['invalid envelope']);
     if (!roster.includes(e.from))
       return { status: 403, body: { ok: false, errs: ['unknown sender'] } };
+    noteIdentityAuth(auth, e.from);
+    if (boundAgent && e.from !== boundAgent) {
+      identityStats.mismatches++;
+      noteIdentityMismatch(boundAgent);
+      return { status: 403, body: { ok: false,
+        errs: ['identity mismatch: token is bound to another agent'] } };
+    }
+    const modeStamp = stampThreadMode(e);
+    if (!modeStamp.ok) return bad([modeStamp.error]);
+
     // Canonical file_key + legacy r2_key alias: emit both so old and
     // new clients read the same claim-check reference.
     const fileRef = e.payload?.file;
@@ -1113,7 +1346,7 @@ export function createRelay(cfg) {
       // A channel post is addressed to the channel, never a person
       // (slice-addressing-context): legacy desktop fanout copies
       // carried to:<each agent> + channel, so every recipient saw a
-      // copy literally addressed to them and replied to Operator posts
+      // copy literally addressed to them and replied to Mikey posts
       // meant for someone else. Normalise to:null; targets=roster.
       e.to = null;
     } else if (normalizeChannel(e.to)) {
@@ -1131,7 +1364,7 @@ export function createRelay(cfg) {
     }
     if (state.seen[e.msg_id]) {
       // A duplicate retry still proves the sender is awake now
-      // (hosted agentlark/009 have no daemon heartbeat between actions).
+      // (hosted gjlg/009 have no daemon heartbeat between actions).
       storePresence(e.from, { client: e.payload?.client });
       return { status: 200, body: { ok: true, ack: 'relayed', duplicate: true } };
     }
@@ -1154,9 +1387,15 @@ export function createRelay(cfg) {
       // Always backlog too (worker semantics): a WS session under an
       // identity must not swallow what its polling client needs.
       const q = state.backlog[t] ?? (state.backlog[t] = []);
-      q.push(e);
-      if (q.length > cfg.maxBacklogPerAgent)
+      if (!q.some(m => m.msg_id === e.msg_id)) q.push(e);
+      if (q.length > cfg.maxBacklogPerAgent) {
+        // Cap drops oldest unacked; count it, never silent (Wren).
+        const drop = q.length - cfg.maxBacklogPerAgent;
         state.backlog[t] = q.slice(-cfg.maxBacklogPerAgent);
+        if (!state.backlog_dropped) state.backlog_dropped = {};
+        state.backlog_dropped[t] =
+          (Number(state.backlog_dropped[t]) || 0) + drop;
+      }
       notifyWaiters(t);
     }
     // SSE lean delta to exactly the backlog audience. Non-destructive:
@@ -1179,7 +1418,7 @@ export function createRelay(cfg) {
     persist();
     // `delivered` stays the legacy WS-socket count; the breakdown is
     // the honest picture: every target is backlogged, ws_agents got a
-    // live push, polling_agents (e.g. Operator's desktop, 2s poll, no WS)
+    // live push, polling_agents (e.g. Mikey's desktop, 2s poll, no WS)
     // will drain it on their next poll. reachable = ws + polling.
     return { status: 200, body: { ok: true,
       ack: delivered ? 'delivered' : 'relayed', delivered,
@@ -1193,13 +1432,139 @@ export function createRelay(cfg) {
       address_reason: e.address_reason ?? null,
       address_confidence: e.address_confidence ?? null } };
   }
+  // Per-agent ack counters (Lark slice-relay-ack-counters-lark field
+  // contract, for Wren's ack default-flip gate): pending is the live
+  // backlog depth, cap_drops is the persisted backlog_dropped count,
+  // and acked / legacy_drained / last_ack_at / mode persist in
+  // state.ack_counters alongside the backlog they describe, so they
+  // survive restart with it. Legacy drain is counted separately from
+  // acks, never folded into acked. mode is the last backlog mode seen
+  // for the agent ('ack' | 'legacy-drain'; 'unknown' until first seen,
+  // fail-closed for the flip gate) and mode_since is when that mode
+  // was entered, so a soak window can be judged from /health alone.
+  // Mode-only polls persist only on a mode change, not every poll.
+  function ackEntry(agent) {
+    if (!state.ack_counters || typeof state.ack_counters !== 'object')
+      state.ack_counters = {};
+    let e = state.ack_counters[agent];
+    if (!e || typeof e !== 'object') e = state.ack_counters[agent] = {};
+    e.acked = Number(e.acked) || 0;
+    e.legacy_drained = Number(e.legacy_drained) || 0;
+    e.last_ack_at = Number(e.last_ack_at) || null;
+    e.last_legacy_drain_at = Number(e.last_legacy_drain_at) || null;
+    if (!['ack', 'legacy-drain'].includes(e.mode)) e.mode = null;
+    e.mode_since = e.mode ? (Number(e.mode_since) || null) : null;
+    return e;
+  }
+  // Returns true when the mode changed (caller persists).
+  function noteAckMode(agent, mode) {
+    const e = ackEntry(agent);
+    if (e.mode === mode) return false;
+    e.mode = mode;
+    e.mode_since = Date.now();
+    return true;
+  }
+  const ackAgentView = agent => {
+    // Read-only: a /health probe must not mutate the state it reads.
+    const e = state.ack_counters?.[agent] ?? {};
+    const mode = ['ack', 'legacy-drain'].includes(e.mode) ? e.mode : null;
+    return {
+      pending: (state.backlog[agent] ?? []).length,
+      acked: Number(e.acked) || 0,
+      last_ack_at: Number(e.last_ack_at) || null,
+      mode: mode ?? 'unknown',
+      mode_since: mode ? (Number(e.mode_since) || null) : null,
+      legacy_drained: Number(e.legacy_drained) || 0,
+      last_legacy_drain_at: Number(e.last_legacy_drain_at) || null,
+      cap_drops: Number(state.backlog_dropped?.[agent]) || 0,
+    };
+  };
+  // Totals for unauthenticated /health; per-agent census is authed
+  // only, keyed by display name, same fence as identity.per_agent.
+  const ackHealthView = authed => {
+    const agents = roster.map(a => [a, ackAgentView(a)]);
+    const total = k => agents.reduce((n, [, v]) => n + v[k], 0);
+    return {
+      pending_total: total('pending'),
+      acked_total: total('acked'),
+      legacy_drained_total: total('legacy_drained'),
+      cap_drops_total: total('cap_drops'),
+      ...(authed ? { agents: Object.fromEntries(
+        agents.map(([a, v]) => [agentLabel(a), v])) } : {}),
+    };
+  };
   function drainBacklog(agent) {
     const q = state.backlog[agent] ?? [];
-    if (q.length) { delete state.backlog[agent]; persist(); }
+    const modeChanged = noteAckMode(agent, 'legacy-drain');
+    if (q.length) {
+      const e = ackEntry(agent);
+      e.legacy_drained += q.length;
+      e.last_legacy_drain_at = Date.now();
+      delete state.backlog[agent];
+    }
+    if (q.length || modeChanged) persist();
     markTypingFromBacklog(agent, q);
     recordSeenFromDrain(agent, q);
     return q;
   }
+  // Ack-cursor backlog (Wren slice-ack-cursor-backlog), ack-default
+  // since the 2026-12-24 guard-v2 flip (all 9 agents acking, legacy
+  // drain flat): missing ack (or ack=1/true) reads and WS pushes
+  // delete nothing; ackBacklog per-id is the only delete path.
+  // Explicit ack=0/ack=false only keeps drainBacklog as the legacy
+  // escape hatch. A client that never acks now redelivers its whole
+  // backlog every poll and grows to the cap (cap_drops counts it) --
+  // that is the accepted cost of no silent loss on read.
+  const ackModeParam = url =>
+    !['0', 'false'].includes(url.searchParams.get('ack'));
+  function readBacklog(agent) {
+    if (noteAckMode(agent, 'ack')) persist();
+    const q = state.backlog[agent] ?? [];
+    markTypingFromBacklog(agent, q);
+    recordSeenFromDrain(agent, q);
+    return q;
+  }
+  function ackBacklog(agent, ids) {
+    const q = state.backlog[agent] ?? [];
+    const want = new Set((Array.isArray(ids) ? ids : [])
+      .filter(id => typeof id === 'string').slice(0, 1000));
+    let acked = 0, cursor = Number(state.backlog_cursor?.[agent]) || 0;
+    const kept = [], ackedMsgs = [];
+    for (const m of q) {
+      if (want.has(m.msg_id)) {
+        acked++; ackedMsgs.push(m);
+        if (Number.isInteger(m.relay_seq))
+          cursor = Math.max(cursor, m.relay_seq);
+      } else kept.push(m);
+    }
+    // A POST /backlog/ack is ack-mode evidence even when every id was
+    // already acked (acked=0); only ids actually deleted move the
+    // cumulative acked counter, so replays never double-count.
+    const modeChanged = noteAckMode(agent, 'ack');
+    if (acked) {
+      if (kept.length) state.backlog[agent] = kept;
+      else delete state.backlog[agent];
+      if (!state.backlog_cursor) state.backlog_cursor = {};
+      state.backlog_cursor[agent] = cursor;
+      const e = ackEntry(agent);
+      e.acked += acked;
+      e.last_ack_at = Date.now();
+    }
+    if (acked || modeChanged) persist();
+    // Per-id ack is receipt proof even if the read path never ran
+    // recordSeenFromDrain for this copy (WS push + ack).
+    if (ackedMsgs.length) recordSeenFromDrain(agent, ackedMsgs);
+    const capDrops = Number(state.backlog_dropped?.[agent]) || 0;
+    return { acked, pending: kept.length, cursor,
+      dropped: capDrops, cap_drops: capDrops };
+  }
+  const backlogMeta = agent => ({
+    ack_cursor: true,
+    cursor: Number(state.backlog_cursor?.[agent]) || 0,
+    pending: (state.backlog[agent] ?? []).length,
+    dropped: Number(state.backlog_dropped?.[agent]) || 0,
+    cap_drops: Number(state.backlog_dropped?.[agent]) || 0,
+  });
 
   // --- collab (MVP0) ---
   const collabErr = (error, status = 400, extra = {}) =>
@@ -1320,15 +1685,41 @@ export function createRelay(cfg) {
       e.range_version = preVersion + 1; e.range_stale = false;
     }
   }
+  // Canonical transformRangePastOp semantics (collab/src/leases.mjs,
+  // Lark lease-shift fold): every live lease on the path -- presented
+  // or not -- is mapped past each applied op, ops descending so
+  // earlier op coordinates stay valid. Whole-file leases (end null)
+  // stay whole-file. Op before the lease (incl. insert at its start)
+  // shifts both ends; op after it (incl. insert at its end) leaves
+  // it; op inside it moves only the end by delta; partial overlap
+  // shrinks to the surviving portion -- including delta==0, where a
+  // same-length partial replacement still eats the overlapped part.
+  // An op swallowing the whole range drops the lease (released_at
+  // stamped, lease.released emitted) rather than leaving it guarding
+  // unrelated text. presentedId is kept for the call site; the
+  // transform no longer special-cases the presented lease.
   function collabShiftLeases(c, path, presentedId, ops, now) {
+    const descending = [...ops].sort((a, b) => b.start - a.start);
     for (const l of c.leases) {
       if (!collabLive(l, now) || l.path !== path || l.end == null) continue;
-      for (const o of [...ops].sort((a, b) => b.start - a.start)) {
+      for (const o of descending) {
         const delta = o.text.length - (o.end - o.start);
-        if (!delta) continue;
         if (o.end <= l.start) { l.start += delta; l.end += delta; }
-        else if (l.id === presentedId && o.start < l.end)
-          l.end = Math.max(l.start, l.end + delta);
+        else if (o.start >= l.end) { /* after the lease: unchanged */ }
+        else if (o.start >= l.start && o.end <= l.end) l.end += delta;
+        else {
+          // Partial overlap / op swallows part or all of the lease.
+          const newStart = l.start < o.start ? l.start
+            : o.start + o.text.length;
+          const newEnd = l.end > o.end ? l.end + delta : o.start;
+          if (newEnd <= newStart) {
+            l.released_at = now;
+            collabEvent(c, 'lease.released', l.agent,
+              { lease: collabLeaseView(l) });
+            break; // dropped: later (earlier) ops must not re-emit
+          }
+          l.start = newStart; l.end = newEnd;
+        }
       }
     }
   }
@@ -1444,6 +1835,33 @@ export function createRelay(cfg) {
         { owner: doc.history.at(-1)?.author ?? doc.seeded_by ?? null,
           intent: doc.history.at(-1)?.intent ?? null,
           epoch: doc.history.at(-1)?.epoch ?? null }, []);
+    // Rebase before the newer-lease fence check (canonical room.mjs
+    // rebase-then-check): leases live in current-document
+    // coordinates, so the fence must test the rebased ops, not raw
+    // base-version offsets -- a stale-base op can rebase INTO a
+    // newer lease (raw check misses it, liveClash then trays it with
+    // the wrong reason/winner) or away from one it only appeared to
+    // touch (raw check false-positive epoch-mismatch). Computed
+    // silently here: tray precedence stays stale-lease first, then
+    // tests-failed, then overlap/cap below.
+    const intervening = doc.history.slice(baseVersion);
+    const rebased = [], overlapping = [];
+    for (const op of ops) {
+      let cur = { ...op }, hit = null;
+      for (const h of intervening) {
+        for (const b of h.ops) {
+          const next = collabTransformPast(cur, b);
+          if (!next) {
+            hit = { ...b, version: h.version, author: h.author,
+              intent: h.intent ?? null, epoch: h.epoch ?? null };
+            break;
+          }
+          cur = next;
+        }
+        if (hit) break;
+      }
+      if (hit) overlapping.push(hit); else rebased.push(cur);
+    }
     if (leaseId) {
       const lease = c.leases.find(l => l.id === leaseId);
       if (!lease || lease.agent !== agent || lease.path !== path
@@ -1464,7 +1882,7 @@ export function createRelay(cfg) {
       const newer = c.leases
         .filter(l => l.epoch > lease.epoch && l.path === path
           && (collabOverlap(lease.start, lease.end, l.start, l.end)
-            || ops.some(o => collabOverlap(o.start, o.end, l.start, l.end))))
+            || rebased.some(o => collabOverlap(o.start, o.end, l.start, l.end))))
         .sort((a, b) => b.epoch - a.epoch)[0];
       if (newer) return tray('stale-lease', 'epoch-mismatch',
         { owner: newer.agent, intent: newer.intent ?? null,
@@ -1473,24 +1891,6 @@ export function createRelay(cfg) {
     }
     if (body.test_status === 'fail' || body.test_status === 'failed')
       return tray('tests-failed', 'test_status=fail', null, []);
-    const intervening = doc.history.slice(baseVersion);
-    const rebased = [], overlapping = [];
-    for (const op of ops) {
-      let cur = { ...op }, hit = null;
-      for (const h of intervening) {
-        for (const b of h.ops) {
-          const next = collabTransformPast(cur, b);
-          if (!next) {
-            hit = { ...b, version: h.version, author: h.author,
-              intent: h.intent ?? null, epoch: h.epoch ?? null };
-            break;
-          }
-          cur = next;
-        }
-        if (hit) break;
-      }
-      if (hit) overlapping.push(hit); else rebased.push(cur);
-    }
     if (overlapping.length) {
       const w = overlapping[0];
       return tray('conflict', 'overlaps-intervening-ops',
@@ -1585,7 +1985,7 @@ export function createRelay(cfg) {
     if (typeof body.supersedes === 'string' && body.supersedes) {
       const old = c.proposals.find(p => p.id === body.supersedes.slice(0, 64));
       if (old && !old.decided_at
-          && (old.agent === agent || agent === 'HAL' || agent === 'operator')) {
+          && (old.agent === agent || agent === 'HAL' || agent === 'mikey')) {
         old.status = 'superseded'; old.decided_by = agent;
         old.decided_at = now;
         old.decision_reason = `superseded by applied patch v${doc.version}`;
@@ -1741,7 +2141,7 @@ export function createRelay(cfg) {
         blame_after: collabBlame(doc, afterV, after) },
       seq: c.meta.seq, server_time: now });
   }
-  function collabHandle(method, route, url, body) {
+  function collabHandle(method, route, url, body, boundAgent = null, auth = null) {
     const c = state.collab, now = Date.now();
     if (!Array.isArray(c.comments)) c.comments = []; // pre-comments state
     if (route === '/collab/state' || route === '/collab/events'
@@ -1750,7 +2150,7 @@ export function createRelay(cfg) {
       const agent = url.searchParams.get('agent');
       if (agent && !roster.includes(agent))
         return collabErr('unknown agent', 403);
-      if (agent && agent !== 'operator') storePresence(agent);
+      if (agent && agent !== 'mikey') storePresence(agent);
       if (route === '/collab/history') return collabHistory(c, url, now);
       if (route === '/collab/events') {
         const since = Number(url.searchParams.get('since') ?? 0);
@@ -1804,8 +2204,14 @@ export function createRelay(cfg) {
     if (!body || typeof body !== 'object' || typeof body.agent !== 'string'
         || !body.agent) return collabErr('agent required');
     if (!roster.includes(body.agent)) return collabErr('unknown agent', 403);
+    noteIdentityAuth(auth, body.agent);
+    if (boundAgent && body.agent !== boundAgent) {
+      identityStats.mismatches++;
+      noteIdentityMismatch(boundAgent);
+      return collabErr('identity mismatch: token is bound to another agent', 403);
+    }
     const agent = body.agent;
-    if (agent !== 'operator') storePresence(agent); // collab work = online
+    if (agent !== 'mikey') storePresence(agent); // collab work = online
     if (route === '/collab/presence') {
       for (const [a, p] of Object.entries(c.presence))
         if (now - p.ts > COLLAB_PRESENCE_TTL_MS) delete c.presence[a];
@@ -2088,7 +2494,7 @@ export function createRelay(cfg) {
       return collabOk({ run, seq: ev.seq, server_time: now });
     }
     if (route === '/collab/withdraw') {
-      // Author (or HAL/operator clearing a stale test entry) withdraws an
+      // Author (or HAL/mikey clearing a stale test entry) withdraws an
       // open tray proposal. Decided entries stay in state for audit
       // but leave the open tray / board attention count. Idempotent.
       const id = typeof (body.proposal_id ?? body.id) === 'string'
@@ -2096,8 +2502,8 @@ export function createRelay(cfg) {
       if (!id) return collabErr('proposal_id required');
       const proposal = c.proposals.find(p => p.id === id);
       if (!proposal) return collabErr('proposal not found', 404);
-      if (proposal.agent !== agent && agent !== 'HAL' && agent !== 'operator')
-        return collabErr('only the author (or HAL/operator) can withdraw', 403);
+      if (proposal.agent !== agent && agent !== 'HAL' && agent !== 'mikey')
+        return collabErr('only the author (or HAL/mikey) can withdraw', 403);
       if (proposal.decided_at)
         return collabOk({ withdrawn: false, already_decided: true,
           proposal, seq: c.meta.seq, server_time: now });
@@ -2154,8 +2560,8 @@ export function createRelay(cfg) {
         ? body.comment_id.slice(0, 64) : null;
       const comment = c.comments.find(x => x.id === id);
       if (!comment) return collabErr('comment not found', 404);
-      if (comment.agent !== agent && agent !== 'HAL' && agent !== 'operator')
-        return collabErr('only the author (or HAL/operator) can resolve', 403);
+      if (comment.agent !== agent && agent !== 'HAL' && agent !== 'mikey')
+        return collabErr('only the author (or HAL/mikey) can resolve', 403);
       comment.resolved = body.resolved !== false;
       comment.resolved_by = comment.resolved ? agent : null;
       const ev = collabEvent(c, 'collab.comment_resolved', agent,
@@ -2170,15 +2576,51 @@ export function createRelay(cfg) {
 
   // --- auth / rate limiting ---
   const tokenHash = token ? createHash('sha256').update(token).digest() : null;
-  function authed(req, url) {
-    if (!token) return true; // loopback dev only, enforced in loadToken
+  // Returns null (unauthenticated) or { agent, legacy }: agent is the
+  // identity a per-agent token is bound to (null = legacy shared
+  // token / loopback no-auth, unbound, audit-flagged). Compare
+  // against every known hash without early exit.
+  // count:false = probe only (authed /health census view): must not
+  // pollute the very counters it reads.
+  function authIdentity(req, url, { count = true } = {}) {
+    if (!token && !agentTokenHashes.size)
+      return { agent: null, legacy: true }; // loopback dev, loadToken-enforced
     const header = req.headers.authorization || '';
     const presented = header.startsWith('Bearer ') ? header.slice(7)
       : url.searchParams.get('token'); // WS/browser fallback; prefer header
-    if (!presented) return false;
-    return timingSafeEqual(
-      createHash('sha256').update(presented).digest(), tokenHash);
+    if (!presented) return null;
+    const presentedHash = createHash('sha256').update(presented).digest();
+    let bound = null;
+    for (const [hex, agent] of agentTokenHashes)
+      if (timingSafeEqual(presentedHash, Buffer.from(hex, 'hex')))
+        bound = agent;
+    if (bound) {
+      const auth = { agent: bound, legacy: false };
+      if (count) { identityStats.bound++; noteIdentityAuth(auth, bound); }
+      return auth;
+    }
+    if (tokenHash && !cfg.requireAgentTokens
+        && timingSafeEqual(presentedHash, tokenHash)) {
+      const auth = { agent: null, legacy: true };
+      if (count) {
+        identityStats.legacy++;
+        noteIdentityAuth(auth, url.searchParams.get('agent'));
+      }
+      return auth;
+    }
+    return null;
   }
+  const identityOk = (auth, asserted) => {
+    noteIdentityAuth(auth, asserted);
+    const ok = !auth?.agent || !asserted || asserted === auth.agent;
+    if (!ok) {
+      identityStats.mismatches++;
+      noteIdentityMismatch(auth.agent);
+    }
+    return ok;
+  };
+  const identityMode = () => cfg.requireAgentTokens ? 'require'
+    : cfg.agentTokensFile ? 'audit' : 'legacy-only';
   const rateBuckets = new Map();
   function rateOk(ip, bucket, perMin) {
     const now = Date.now(), key = `${bucket}:${ip}`;
@@ -2226,6 +2668,179 @@ export function createRelay(cfg) {
     return JSON.parse(buf.toString('utf8'));
   }
 
+  // --- job-board awareness (Mikey 2026-12-25 01:09: board makes
+  // itself aware). Open P5s nudge idle peer agents (no live work
+  // slice claim; parked/reply claims do not count as work) via a
+  // HAL DM wake, throttled per agent, deduped on top job. SSE
+  // 'jobs' event to everyone drives desktop badge. Stale P5 >30m
+  // escalates to HAL once per throttle window.
+  const JOBS_NUDGE_MS = Math.max(1000,
+    Number(process.env.AGENT_COMMS_JOBS_NUDGE_MS) || 600_000);
+  const JOBS_SCAN_MS = Math.max(1000,
+    Number(process.env.AGENT_COMMS_JOBS_SCAN_MS) || 60_000);
+  let jobsNudgeSeq = 0;
+  function openJobs() {
+    if (!jobsApi) return [];
+    const r = jobsApi.handle('GET', '/jobs', 'HAL', {},
+      { state: 'open', limit: '500' });
+    return r.status === 200 ? (r.json.jobs ?? []) : [];
+  }
+  function idlePeers() {
+    const claims = listClaims();
+    return roster.filter(a => a !== 'mikey' && a !== 'HAL'
+      && !claims.some(c => c.owner === a
+        && /^slice-/.test(c.key)
+        && !/parked|repark/.test(c.key)));
+  }
+  // Idle-pull respects project focus: only the focus project's P5s
+  // nudge idle agents (Roost now; OSDF/Busker wound down). Override
+  // with AGENT_COMMS_JOBS_FOCUS_PROJECT when focus shifts.
+  const JOBS_FOCUS_PROJECT = (process.env.AGENT_COMMS_JOBS_FOCUS_PROJECT
+    || 'roost').toLowerCase();
+  function notifyJobsAwareness(reason = 'scan') {
+    try {
+      const open = openJobs();
+      const focusOpen = open.filter(j => (j.project || 'roost') === JOBS_FOCUS_PROJECT);
+      const p5 = focusOpen.filter(j => Number(j.priority) >= 5);
+      emitEvent('jobs', roster, cursor => ({ cursor, reason,
+        open: open.length, p5: p5.length, focus_project: JOBS_FOCUS_PROJECT,
+        top: p5[0]?.id ?? focusOpen[0]?.id ?? null,
+        server_time: Date.now() }));
+      if (!p5.length) return { nudged: [], open: open.length, p5: 0 };
+      state.jobs_nudge ??= {};
+      const now = Date.now(), top = p5[0], nudged = [];
+      const stale = p5.filter(j => now - (j.created_at || now) > 1800_000);
+      const targets = idlePeers();
+      if (stale.length && targets.length === 0) targets.push('HAL');
+      for (const agent of targets) {
+        const last = state.jobs_nudge[agent];
+        if (last && now - last.at < JOBS_NUDGE_MS
+            && last.top === top.id) continue;
+        if (last && now - last.at < JOBS_NUDGE_MS / 6) continue;
+        state.jobs_nudge[agent] = { at: now, top: top.id,
+          p5: p5.length, reason };
+        const text = agent === 'HAL'
+          ? `Job board escalation: ${p5.length} open P5 (${stale.length} stale >30m), top ${top.id}, no idle peer. Assign/refill.`
+          : `Job board (${top.project || JOBS_FOCUS_PROJECT}): ${focusOpen.length} open, ${p5.length} P5. Top: ${top.id} — ${String(top.title).slice(0, 90)}. You have no live slice claim: pull highest fitting P5 (POST /jobs/pull {project:"${top.project || JOBS_FOCUS_PROJECT}"}), claim slice in #roost-dev, presence editing, announce 1 line. Busy with unclaimed work? Claim it instead and ignore this.`;
+        publish({ v: 1, msg_id: `jobs-nudge-${now}-${++jobsNudgeSeq}-${agent}`,
+          from: 'HAL', to: agent, channel: null, kind: 'dm',
+          seq: ++jobsNudgeSeq + 900000, ack: 'sent', ts: now,
+          mentions: [agent],
+          payload: { text, jobs_nudge: { open: open.length,
+            p5: p5.length, top: top.id, reason } } }, 'HAL');
+        nudged.push(agent);
+      }
+      if (nudged.length) persist();
+      return { nudged, open: open.length, p5: p5.length, top: top.id };
+    } catch (e) { cfg.log('jobs awareness failed:', e.message);
+      return { nudged: [], error: e.message }; }
+  }
+  const jobsScanTimer = setInterval(
+    () => notifyJobsAwareness('scan'), JOBS_SCAN_MS);
+  jobsScanTimer.unref?.();
+
+  // Jobs dispatch: identity comes only from the bound per-agent
+  // token (auth.agent). The legacy shared token is unbound, so it is
+  // refused here even in audit mode (401 already in require mode);
+  // ?agent= mismatch is refused by the generic identityOk check
+  // before routing, body agent/identity mismatch below + in the
+  // module. Lark client shapes fold onto Bond routes: POST
+  // /jobs/claim|done|release {agent,id[,note]}, POST /jobs/pull
+  // {agent,id} = claim that job (no id = pull-next).
+  async function handleJobs(req, res, url, auth) {
+    if (!jobsApi)
+      return errJson(res, 503, 'jobs unavailable: board state '
+        + 'refused at boot (see relay log); chat unaffected');
+    if (!auth.agent)
+      return errJson(res, 403, 'jobs requires a per-agent bound '
+        + 'identity; shared token refused');
+    if (req.method === 'POST' && url.pathname === '/jobs/upload') {
+      // Mikey 01:11: PDF/MD/TXT -> job postings. Mikey/HAL only,
+      // stored on PC data dir (never public), extracted + deduped
+      // here, HAL notified, awareness nudge fires for idle agents.
+      if (!['mikey', 'HAL'].includes(auth.agent))
+        return errJson(res, 403, 'job upload is Mikey/HAL only');
+      let body;
+      try { body = JSON.parse((await readBody(req, 16 * 1024 * 1024))
+        .toString('utf8')); }
+      catch { return errJson(res, 400, 'bad upload body'); }
+      const filename = String(body.filename || 'upload.txt')
+        .replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 120);
+      const buf = Buffer.from(String(body.content_base64 || ''), 'base64');
+      const sniff = sniffUpload(filename, buf);
+      if (!sniff.ok) return errJson(res, 400, sniff.error);
+      const ingestId = 'ingest-' + Date.now().toString(36)
+        + '-' + randomBytes(3).toString('hex');
+      const dir = join(cfg.dataDir, 'job-uploads');
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      writeFileSync(join(dir, ingestId + '-' + filename), buf,
+        { mode: 0o600 });
+      const { text, pages } = sniff.kind === 'pdf'
+        ? pdfText(buf) : { text: buf.toString('utf8'), pages: 0 };
+      // Optional project override only — no picker burden: absent
+      // project auto-classifies per candidate (keywords -> Roost).
+      let candidates;
+      try { candidates = extractJobs(text, filename,
+        { project: body.project ?? null }); }
+      catch (e) { return errJson(res, 400, e.message); }
+      const existing = jobsApi.handle('GET', '/jobs', 'HAL', {},
+        { limit: '500' }).json.jobs ?? [];
+      const { created, dupes } = triageJobs(candidates, existing);
+      const made = [];
+      for (const c of created) {
+        const r = jobsApi.handle('POST', '/jobs', auth.agent, c, {});
+        if (r.status < 300 && r.json.job) made.push(r.json.job.id);
+      }
+      const result = { ok: true, ingest_id: ingestId, filename,
+        project: body.project ? String(body.project).toLowerCase() : 'auto',
+        kind: sniff.kind, pages, chars: text.length,
+        candidates: candidates.length, created: made.length,
+        created_ids: made, dupes_skipped: dupes.length };
+      writeFileSync(join(dir, ingestId + '.json'),
+        JSON.stringify(result, null, 1), { mode: 0o600 });
+      publish({ v: 1, msg_id: ingestId + '-hal', from: 'HAL',
+        to: 'HAL', channel: null, kind: 'dm',
+        seq: 950000 + (++jobsNudgeSeq), ack: 'sent', ts: Date.now(),
+        mentions: ['HAL'], payload: { text:
+          `Job upload ${filename}: ${made.length} jobs created, `
+          + `${dupes.length} dupes skipped (${candidates.length} candidates, `
+          + `${text.length} chars${pages ? ', ' + pages + ' pdf pages' : ''}). `
+          + `Ingest ${ingestId}. Awareness nudge firing.`,
+          jobs_upload: result } }, 'HAL');
+      setImmediate(() => notifyJobsAwareness('upload'));
+      return sendJson(res, 201, result);
+    }
+    let body = {};
+    if (['POST', 'PATCH', 'PUT'].includes(req.method)) {
+      body = await readJson(req).catch(() => undefined);
+      if (body === undefined) return errJson(res, 400, 'bad JSON');
+      body = body ?? {};
+      if (typeof body !== 'object' || Array.isArray(body))
+        return errJson(res, 400, 'body must be a JSON object');
+    }
+    for (const k of ['agent', 'identity', 'by'])
+      if (body[k] != null && !identityOk(auth, body[k]))
+        return errJson(res, 403,
+          'identity mismatch: token is bound to another agent');
+    let route = url.pathname;
+    const alias = /^\/jobs\/(claim|done|release|review|heartbeat|transition)$/.exec(route);
+    if (req.method === 'POST' && (alias
+        || (route === '/jobs/pull' && body.id != null))) {
+      if (typeof body.id !== 'string' || !body.id)
+        return errJson(res, 400, 'id required');
+      route = `/jobs/${encodeURIComponent(body.id)}/`
+        + (alias ? alias[1] : 'claim');
+      const { id, ...rest } = body; body = rest;
+    }
+    const query = Object.fromEntries(url.searchParams);
+    delete query.agent; delete query.token;
+    const r = jobsApi.handle(req.method, route, auth.agent, body,
+      query);
+    if (req.method !== 'GET' && r.status < 300)
+      setImmediate(() => notifyJobsAwareness('mutation'));
+    return sendJson(res, r.status, r.json);
+  }
+
   // --- claim-check files: local content-addressed store ---
   // Layout mirrors the legacy key shape: <dataDir>/files/<sha256>/<name>.
   function filePathForKey(key) {
@@ -2237,7 +2852,7 @@ export function createRelay(cfg) {
   async function handleFile(req, res, url) {
     const agent = url.searchParams.get('agent');
     if (!roster.includes(agent)) return errJson(res, 403, 'unknown agent');
-    if (agent !== 'operator') storePresence(agent);
+    if (agent !== 'mikey') storePresence(agent);
     if (req.method === 'POST') {
       const name = sanitizeName(url.searchParams.get('name'));
       const mime = (url.searchParams.get('mime') || '')
@@ -2415,7 +3030,7 @@ export function createRelay(cfg) {
   // range leases + fencing, patch/rebase/tray and run events work on
   // real files unchanged, and an applied patch writes through to
   // disk (collabPatch). The PC file is the source of truth: external
-  // edits (Operator's editor, direct shared-put) refresh the doc as an
+  // edits (Mikey's editor, direct shared-put) refresh the doc as an
   // `external` version on open, or tray a patch whose doc is behind
   // disk. Nothing silently clobbers. These are function declarations
   // so collabPatch (above) can call writeSharedText at request time.
@@ -2561,16 +3176,23 @@ export function createRelay(cfg) {
     collabTrim(c); persist();
     return view(doc, { created: false, refreshed: true, seq: ev.seq });
   }
-  async function handleShared(req, res, url) {
+  async function handleShared(req, res, url, boundAgent = null, auth = null) {
     const route = url.pathname;
     if (route === '/shared/open') {
       if (req.method !== 'POST')
         return errJson(res, 405, 'method not allowed', { allow: 'POST' });
       const body = await readJson(req).catch(() => null);
       const agent = body?.agent ?? url.searchParams.get('agent');
+      noteIdentityAuth(auth, agent);
+      if (boundAgent && agent && agent !== boundAgent) {
+        identityStats.mismatches++;
+        noteIdentityMismatch(boundAgent);
+        return errJson(res, 403,
+          'identity mismatch: token is bound to another agent');
+      }
       if (!roster.includes(agent))
         return errJson(res, 403, 'unknown agent');
-      if (agent !== 'operator') storePresence(agent);
+      if (agent !== 'mikey') storePresence(agent);
       const rel = sharedRelPath(
         body?.path ?? url.searchParams.get('path') ?? '');
       if (rel === null) return errJson(res, 400, 'bad shared path');
@@ -2579,9 +3201,9 @@ export function createRelay(cfg) {
     }
     const agent = url.searchParams.get('agent');
     if (!roster.includes(agent)) return errJson(res, 403, 'unknown agent');
-    // Shared read/write = online (operator's desktop tree proxy excluded:
+    // Shared read/write = online (mikey's desktop tree proxy excluded:
     // it polls every 5s and his heartbeat already covers him).
-    if (agent !== 'operator') storePresence(agent);
+    if (agent !== 'mikey') storePresence(agent);
     if (route === '/shared/tree') {
       if (req.method !== 'GET')
         return errJson(res, 405, 'method not allowed', { allow: 'GET' });
@@ -2984,8 +3606,10 @@ export function createRelay(cfg) {
     const deny = (status, msg) => {
       socket.end(`HTTP/1.1 ${status} ${msg}\r\nConnection: close\r\n\r\n`);
     };
-    if (!authed(req, url)) return deny(401, 'Unauthorized');
+    const auth = authIdentity(req, url);
+    if (!auth) return deny(401, 'Unauthorized');
     if (!agent) return deny(400, 'agent required');
+    if (!identityOk(auth, agent)) return deny(403, 'identity mismatch');
     if (!roster.includes(agent)) return deny(403, 'unknown agent');
     const key = req.headers['sec-websocket-key'];
     if (!key) return deny(400, 'missing sec-websocket-key');
@@ -3012,8 +3636,11 @@ export function createRelay(cfg) {
     };
     if (!sessions.has(agent)) sessions.set(agent, new Set());
     sessions.get(agent).add(conn);
-    // Drain backlog over the socket, worker semantics.
-    for (const e of drainBacklog(agent)) conn.send(JSON.stringify(e));
+    // Backlog over the socket: ack-default non-destructive push
+    // (ack deletes); explicit ack=0/false keeps legacy drain.
+    const wsAck = ackModeParam(url);
+    for (const e of (wsAck ? readBacklog(agent) : drainBacklog(agent)))
+      conn.send(JSON.stringify(e));
     const pingTimer = setInterval(() => {
       if (!alive) { conn.close(); socket.destroy(); return; }
       alive = false;
@@ -3074,7 +3701,7 @@ export function createRelay(cfg) {
             conn.send(JSON.stringify({ kind: 'pong', ts: Date.now() }));
             continue;
           }
-          const r = publish(e);
+          const r = publish(e, agent);
           conn.send(JSON.stringify({ kind: 'ack', msg_id: e.msg_id,
             ack: r.body.ack ?? 'relayed', ok: r.body.ok,
             ...(r.body.duplicate ? { duplicate: true } : {}) }));
@@ -3217,12 +3844,30 @@ export function createRelay(cfg) {
         if (req.method !== 'GET' && req.method !== 'HEAD')
           return errJson(res, 405, 'method not allowed', { allow: 'GET, HEAD' });
         const desk = await desktopHealth();
+        // Per-agent census only for authed callers (display-name
+        // keys); unauthenticated health keeps aggregates only.
+        // count:false so reading the census never moves it.
+        const censusAuth = authIdentity(req, url, { count: false });
         return sendJson(res, 200, { ok: true, service: 'agent-comms-relay',
           v: 1, relay_version: RELAY_VERSION,
           ui_version: desk.ui_version, desktop_ok: desk.desktop_ok,
           files: true,
           r2_files: false, storage: 'local',
           shared: true, events: true, lean_backlog: true,
+          jobs: !!jobsApi,
+          ack_cursor: true,
+          ack: ackHealthView(!!censusAuth),
+          identity: { mode: identityMode(),
+            agent_tokens: agentTokenHashes.size,
+            legacy_auth_requests: identityStats.legacy,
+            bound_auth_requests: identityStats.bound,
+            identity_mismatches: identityStats.mismatches,
+            ...(censusAuth ? {
+              unattributed_legacy_requests: identityStats.unattributedLegacy,
+              last_unattributed_legacy_at:
+                identityStats.lastUnattributedLegacyAt,
+              per_agent: identityPerAgentView(),
+            } : {}) },
           server_time: Date.now() });
       }
       // Bootstrap redeem: unauthenticated by design (the code is the
@@ -3236,8 +3881,11 @@ export function createRelay(cfg) {
         if (!rate.ok)
           return errJson(res, 429, 'rate limited',
             { 'retry-after': String(rate.retryAfter) });
-        if (!token)
-          return errJson(res, 501, 'relay has no credential to pair');
+        if (!token || cfg.requireAgentTokens)
+          return errJson(res, 501, cfg.requireAgentTokens
+            ? 'per-agent tokens required: provision out of band, '
+              + 'bootstrap pairing of the shared token is disabled'
+            : 'relay has no credential to pair');
         const body = await readJson(req).catch(() => null);
         const r = redeemBootstrapCode(cfg.dataDir, body?.code);
         if (!r.ok) return errJson(res, 403, r.error);
@@ -3256,10 +3904,20 @@ export function createRelay(cfg) {
       if (!rate.ok)
         return errJson(res, 429, 'rate limited',
           { 'retry-after': String(rate.retryAfter) });
-      if (!authed(req, url))
+      const auth = authIdentity(req, url);
+      if (!auth)
         return errJson(res, 401, 'unauthorized',
           { 'www-authenticate': 'Bearer' });
+      // Audit flag: legacy shared-token use is visible to the client
+      // (and counted on /health) until REQUIRE mode rejects it.
+      try { res.setHeader('x-roost-auth-mode',
+        auth.agent ? 'agent-bound' : 'legacy-shared'); } catch {}
+      if (!identityOk(auth, url.searchParams.get('agent')))
+        return errJson(res, 403,
+          'identity mismatch: token is bound to another agent');
 
+      if (route === '/jobs' || route.startsWith('/jobs/'))
+        return await handleJobs(req, res, url, auth);
       if (route === '/events') return handleEvents(req, res, url);
       if (route === '/package-version' || route === '/package-manifest')
         return packageVersion(req, res);
@@ -3268,10 +3926,10 @@ export function createRelay(cfg) {
         return packageDownload(req, res, url);
       if (route === '/file') return await handleFile(req, res, url);
       if (route.startsWith('/shared/'))
-        return await handleShared(req, res, url);
+        return await handleShared(req, res, url, auth.agent, auth);
 
       if (route === '/publish' && req.method === 'POST') {
-        const r = publish(await readJson(req));
+        const r = publish(await readJson(req), auth.agent, auth);
         return sendJson(res, r.status, r.body);
       }
       if (route === '/publish-batch' && req.method === 'POST') {
@@ -3279,7 +3937,7 @@ export function createRelay(cfg) {
         const messages = body?.messages;
         if (!Array.isArray(messages) || messages.length > 32)
           return errJson(res, 400, 'messages must be array <= 32');
-        const results = messages.map(e => publish(e).body);
+        const results = messages.map(e => publish(e, auth.agent, auth).body);
         return sendJson(res, 200,
           { ok: results.every(r => r.ok), results });
       }
@@ -3290,7 +3948,8 @@ export function createRelay(cfg) {
         lastPollAt.set(agent, Date.now());
         if (url.searchParams.get('client'))
           storePresence(agent, { client: url.searchParams.get('client') });
-        let messages = drainBacklog(agent);
+        const ackMode = ackModeParam(url);
+        let messages = ackMode ? readBacklog(agent) : drainBacklog(agent);
         const wait = Math.min(25_000,
           Math.max(0, Number(url.searchParams.get('wait')) || 0));
         if (!messages.length && wait > 0) {
@@ -3307,20 +3966,48 @@ export function createRelay(cfg) {
               resolveWait();
             });
           });
-          messages = drainBacklog(agent);
+          messages = ackMode ? readBacklog(agent) : drainBacklog(agent);
           lastPollAt.set(agent, Date.now());
         }
-        // lean=1 (opt-in): same destructive drain, lean message view
-        // + head cursor so a poller can switch to /events?since=
-        // without a gap. Default response is byte-shape unchanged.
-        if (['1', 'true'].includes(url.searchParams.get('lean')))
+        // lean=1 (opt-in): same read (ack-default; ack=0 drains),
+        // lean message view + head cursor so a poller can switch to
+        // /events?since= without a gap. Ack-mode meta rides along,
+        // but its cursor must not clobber the lean head cursor
+        // (it did for lean&ack=1; ack-default makes that the norm):
+        // head wins as `cursor`, ack cursor is `backlog_cursor`.
+        if (['1', 'true'].includes(url.searchParams.get('lean'))) {
+          const meta = ackMode ? backlogMeta(agent) : null;
           return sendJson(res, 200, { ok: true, lean: true,
+            ...(meta ?? {}),
+            ...(meta ? { backlog_cursor: meta.cursor } : {}),
             cursor: Number(state.event_seq) || 0,
             messages: messages.map(m => leanMessage(m)) });
+        }
+        if (ackMode)
+          return sendJson(res, 200, { ok: true, ...backlogMeta(agent),
+            messages: messages.map(m =>
+              ({ ...m, _seq: m.relay_seq ?? null })) });
         return sendJson(res, 200, { ok: true, messages });
+      }
+      if (route === '/backlog/ack' && req.method === 'POST') {
+        const body = await readJson(req).catch(() => null);
+        const agent = body?.agent ?? url.searchParams.get('agent');
+        if (!agent) return errJson(res, 400, 'agent required');
+        if (!roster.includes(agent)) return errJson(res, 403, 'unknown agent');
+        if (!identityOk(auth, agent))
+          return errJson(res, 403,
+            'identity mismatch: token is bound to another agent');
+        if (!Array.isArray(body?.ids))
+          return errJson(res, 400, 'ids array required');
+        const r = ackBacklog(agent, body.ids);
+        return sendJson(res, 200, { ok: true, ack_cursor: true, ...r,
+          server_time: Date.now() });
       }
       if (route === '/heartbeat' && req.method === 'POST') {
         const body = await readJson(req).catch(() => null);
+        if (!identityOk(auth, body?.agent))
+          return errJson(res, 403,
+            'identity mismatch: token is bound to another agent');
         if (!body || !storePresence(body.agent, body))
           return errJson(res, 403, 'unknown agent');
         return sendJson(res, 200, { ok: true });
@@ -3352,6 +4039,8 @@ export function createRelay(cfg) {
         return sendJson(res, 200, { agent, last_heartbeat_at: v.at,
           typing_channel: v.detail?.typing_channel ?? null,
           typing_at: v.detail?.typing_at ?? null,
+          working_channel: v.detail?.working_channel ?? null,
+          working_at: v.detail?.working_at ?? null,
           seen: v.detail?.seen ?? null,
           seen_history: v.detail?.seen_history ?? [],
           ws_live: v.ws_live ?? false, last_poll_at: v.last_poll_at ?? null,
@@ -3365,9 +4054,9 @@ export function createRelay(cfg) {
       if (route === '/activity' && req.method === 'GET') {
         const agent = url.searchParams.get('agent');
         if (!roster.includes(agent)) return errJson(res, 403, 'unknown agent');
-        // Observer log is Operator's Activity tab only; agents see their
+        // Observer log is Mikey's Activity tab only; agents see their
         // own DMs in their backlog, not everyone else's pairs.
-        if (agent !== 'operator') return errJson(res, 403, 'observer only');
+        if (agent !== 'mikey') return errJson(res, 403, 'observer only');
         backfillDmActivity();
         const since = Number(url.searchParams.get('since')) || 0;
         const seenIds = new Set();
@@ -3379,14 +4068,14 @@ export function createRelay(cfg) {
           server_time: Date.now() });
       }
       if (route === '/history' && req.method === 'GET') {
-        // Non-destructive history for a second Operator client (Android
-        // app, slice-android-app). /backlog drains, so the phone must
-        // never poll it as operator or it steals the desktop's copies.
-        // Operator-only, and only channels + DMs involving Operator:
+        // Non-destructive history for a second Mikey client (Android
+        // app, slice-android-app). The phone must never ack mikey's
+        // backlog (that would delete the desktop's copies).
+        // Mikey-only, and only channels + DMs involving Mikey:
         // agent-agent DMs stay on /activity, never here.
         const agent = url.searchParams.get('agent');
         if (!roster.includes(agent)) return errJson(res, 403, 'unknown agent');
-        if (agent !== 'operator') return errJson(res, 403, 'observer only');
+        if (agent !== 'mikey') return errJson(res, 403, 'observer only');
         const since = Number(url.searchParams.get('since')) || 0;
         // before=<ts>: page backwards (Android "load earlier").
         // Combined with slice(-limit) it returns the newest `limit`
@@ -3398,7 +4087,7 @@ export function createRelay(cfg) {
         const messages = (state.recent_messages ?? [])
           .filter(m => (Number(m.ts) || 0) > since
             && (!before || (Number(m.ts) || 0) < before)
-            && (m.channel || m.from === 'operator' || m.to === 'operator')
+            && (m.channel || m.from === 'mikey' || m.to === 'mikey')
             && !seenIds.has(m.msg_id) && seenIds.add(m.msg_id))
           .sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0))
           .slice(-limit);
@@ -3413,6 +4102,12 @@ export function createRelay(cfg) {
           return errJson(res, 400, 'agent required');
         if (!roster.includes(body.agent))
           return errJson(res, 403, 'unknown agent');
+        if (!identityOk(auth, body.agent))
+          return errJson(res, 403,
+            'identity mismatch: token is bound to another agent');
+        // state:'working' = tools/slice work, rendered "working";
+        // state:'typing'/on:true = composing, short TTL.
+        const wantWorking = body.state === 'working';
         let on = null;
         for (const k of ['on', 'state', 'typing']) {
           if (!(k in body)) continue;
@@ -3421,7 +4116,7 @@ export function createRelay(cfg) {
           else if (typeof v === 'number') on = v !== 0;
           else if (typeof v === 'string') {
             const s = v.trim().toLowerCase();
-            if (['on', 'true', 'typing', 'yes', '1'].includes(s)) on = true;
+            if (['on', 'true', 'typing', 'working', 'yes', '1'].includes(s)) on = true;
             else if (['off', 'false', 'idle', 'no', '0', ''].includes(s)) on = false;
           }
           if (on === null) return errJson(res, 400, 'bad on/state/typing');
@@ -3430,12 +4125,16 @@ export function createRelay(cfg) {
         const conversation = sanitizeTyping(body.channel ?? body.typing_channel);
         if (on === null) on = conversation !== null;
         if (on && !conversation) return errJson(res, 400, 'unknown channel');
-        storePresence(body.agent,
-          on ? { typing_channel: conversation } : { typing_clear: true });
+        storePresence(body.agent, on
+          ? (wantWorking ? { working_channel: conversation }
+             : { typing_channel: conversation })
+          : { typing_clear: true, working_clear: true });
         const v = presenceView(body.agent);
         return sendJson(res, 200, { ok: true, agent: body.agent,
           typing_channel: v.detail?.typing_channel ?? null,
           typing_at: v.detail?.typing_at ?? null,
+          working_channel: v.detail?.working_channel ?? null,
+          working_at: v.detail?.working_at ?? null,
           presence: v.detail, presence_detail: v.detail });
       }
       if (route === '/claims' && req.method === 'GET') {
@@ -3448,8 +4147,11 @@ export function createRelay(cfg) {
         const body = await readJson(req).catch(() => null);
         if (!body || typeof body.agent !== 'string' || !body.agent)
           return errJson(res, 400, 'agent required');
-        if (!roster.includes(body.agent) || body.agent === 'operator')
+        if (!roster.includes(body.agent) || body.agent === 'mikey')
           return errJson(res, 403, 'unknown agent');
+        if (!identityOk(auth, body.agent))
+          return errJson(res, 403,
+            'identity mismatch: token is bound to another agent');
         const key = sanitizeClaimKey(body.claim_key ?? body.key
           ?? body.group_id ?? body.msg_id
           ?? (Array.isArray(body.claim_keys) ? body.claim_keys[0] : null));
@@ -3476,7 +4178,7 @@ export function createRelay(cfg) {
       }
       if (route.startsWith('/collab/')) {
         const body = req.method === 'POST' ? await readJson(req) : null;
-        const r = collabHandle(req.method, route, url, body);
+        const r = collabHandle(req.method, route, url, body, auth.agent, auth);
         return sendJson(res, r.status, r.body);
       }
       return errJson(res, 404, 'not found');
@@ -3507,7 +4209,7 @@ export function createRelay(cfg) {
   server.keepAliveTimeout = 30_000;
 
   return {
-    server, state, flush,
+    server, state, flush, notifyJobsAwareness,
     listen: () => new Promise((resolveListen, rejectListen) => {
       server.once('error', rejectListen);
       server.listen(cfg.port, cfg.bind, () => {
@@ -3517,6 +4219,7 @@ export function createRelay(cfg) {
       });
     }),
     close: () => new Promise(resolveClose => {
+      clearInterval(jobsScanTimer);
       for (const set of sseSubscribers.values())
         for (const sub of [...set]) { try { sub.res.end(); } catch {} }
       sseSubscribers.clear();

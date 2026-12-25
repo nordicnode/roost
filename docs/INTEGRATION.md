@@ -26,7 +26,7 @@ heartbeat 15m + start/finish/block, own row only, latest_deliverable exact.
   daemon lifecycle, channels/DMs, file/image/doc UX, logs/health,
   packaging/versioning (168-line design, local web UI recommended).
 
-## Provisioning (Operator approved 2026-12-23 21:17 PST, free tier only)
+## Provisioning (Mikey approved 2026-12-23 21:17 PST, free tier only)
 Cloudflare Worker+DO relay and R2 bucket via connected account. No paid
 plan, no spend beyond free; if paid required, stop and report. Secrets
 via secure vault/connector/wrangler secret only — never chat/repo/memory.
@@ -40,7 +40,7 @@ R2 S3 keys: create scoped token, store in vault, HAL mints presigned URLs.
 
 ## Deployed 2026-12-23 ~21:18 PST (free tier, $0)
 - Worker `agent-comms-relay` + Durable Object `RelayRoom` (sqlite):
-  https://agent-comms-relay.agentpeer.workers.dev
+  https://agent-comms-relay.nordicnode.workers.dev
   Verified live: /health 200, publish->backlog roundtrip, heartbeat/
   presence, WebSocket DM delivered via client.
 - R2 bucket `agent-comms` (ENAM, Standard). Presign code ready; scoped

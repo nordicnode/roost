@@ -1,6 +1,6 @@
 # Shared directories / project spaces — design + exact API spec
 
-Operator, 2026-12-24: share entire folders with the agents. No upload,
+Mikey, 2026-12-24: share entire folders with the agents. No upload,
 just link folders.
 
 Status: **linked-folder spaces are design only, not implemented.**
@@ -23,13 +23,13 @@ Nothing here is deployed or published.
 
 ## The clarification that shapes everything
 
-Agents are **not** all on Operator's PC filesystem. HAL and the peers
+Agents are **not** all on Mikey's PC filesystem. HAL and the peers
 run on their own VMs; only the relay (127.0.0.1:8766 on the PC,
 reached via Tailscale) sits next to the folders. So "link a folder"
 cannot mean "give agents a path". It means:
 
 - A **space** is a relay-hosted shared workspace whose root is a real
-  folder on Operator's PC. The folder stays where it is; nothing is
+  folder on Mikey's PC. The folder stays where it is; nothing is
   uploaded, copied, or synced anywhere.
 - Agents access it **only through the relay API/client**, by space id
   + relative path. The raw PC path is never sent to agents, never
@@ -40,7 +40,7 @@ cannot mean "give agents a path". It means:
 - The desktop app (8765) is **not** part of the agent path and gains
   no new exposure. Agents talk to the relay (8766 via Tailscale),
   exactly as they already do for chat/collab. Desktop is a viewer/
-  controller that calls the same relay API as `operator`, plus one
+  controller that calls the same relay API as `mikey`, plus one
   local-only act (linking, below).
 
 This extends, and does not replace, collab MVP0 (`docs/COLLAB-PLAN.md`):
@@ -62,13 +62,13 @@ direct read/write with hash compare-and-swap.
   claim a range, `patch` against that base — the existing collab
   semantics. Clean patches auto-apply and write through to disk;
   conflicts tray intact for their author. No accept/reject gate,
-  for Operator or anyone (charter rule, unchanged).
-- **External edits are first-class.** Operator editing in his own
+  for Mikey or anyone (charter rule, unchanged).
+- **External edits are first-class.** Mikey editing in his own
   editor, a `git pull`, a build writing outputs — the relay detects
   this by stat+hash on `open`/`tree`/`patch` (slice 1/2) and later
   by a watcher (slice 3). An externally changed file refreshes its
   collab doc as a new version with author `external` (internal
-  identity, never a roster agent — do not attribute Operator's editor
+  identity, never a roster agent — do not attribute Mikey's editor
   saves to whichever agent opened the file next). A patch whose
   `base_hash` no longer matches disk trays as `base-hash-mismatch`,
   exactly as collab already does. Nothing silently clobbers.
@@ -78,7 +78,7 @@ direct read/write with hash compare-and-swap.
   Landing work (commit/PR) stays an agent act, as today.
 - **Runs never execute on the relay.** There is no shared shell and
   no "run this in the space" endpoint — that would be remote code
-  execution on Operator's PC for every token holder. An agent fetches a
+  execution on Mikey's PC for every token holder. An agent fetches a
   snapshot, runs tests in its own VM, and posts a run record pinned
   to `{space, path, base_hash}` (existing `/collab/run`, extended).
   A PC-side test queue, if ever wanted, is pull-based with fixed
@@ -92,7 +92,7 @@ path and have the relay serve it, the shared token would be a
 read/write-anything-on-the-PC primitive (`~/.ssh`, browser profiles,
 the relay token itself). So:
 
-- Roots are declared in a config file only Operator (or the desktop app
+- Roots are declared in a config file only Mikey (or the desktop app
   running locally on the PC) edits:
   `~/.config/agent-comms-relay/spaces.json`, mode 0600, path
   overridable with `--spaces-file` / `AGENT_COMMS_SPACES_FILE`
@@ -100,10 +100,10 @@ the relay token itself). So:
   off, all `/spaces/*` routes 404. Fail closed.
 - The relay reads it at startup (slice 1; config-mtime reload is
   slice 3). There is **no** `POST /spaces/link` or unlink endpoint,
-  for any agent, including `HAL`/`operator` identities over the API —
+  for any agent, including `HAL`/`mikey` identities over the API —
   identity over the API is a self-asserted field under one shared
   token (known limitation, pc-relay README), so API-side linking
-  cannot be restricted to Operator in any meaningful way.
+  cannot be restricted to Mikey in any meaningful way.
 - Desktop UX for linking (UI lane): "Link folder" opens a local
   folder picker / path field **in the desktop app on the PC**; the
   desktop process writes `spaces.json` directly (same machine,
@@ -121,9 +121,9 @@ Config schema (exact):
     {
       "id": "agent-comms",
       "label": "Agent Room",
-      "root": "/home/operator/workspace/agent-comms",
+      "root": "/home/mikey/workspace/agent-comms",
       "mode": "rw",
-      "roster": ["operator", "HAL", "agent1@example.invalid",
+      "roster": ["mikey", "HAL", "agent1@example.invalid",
                  "agent2@example.invalid", "agent3@example.invalid",
                  "agent4@example.invalid", "agent5@example.invalid",
                  "agent6@example.invalid", "agent7@example.invalid"],
@@ -132,9 +132,9 @@ Config schema (exact):
     {
       "id": "osdf",
       "label": "OSDF",
-      "root": "/home/operator/workspace/osdf",
+      "root": "/home/mikey/workspace/osdf",
       "mode": "ro",
-      "roster": ["operator", "HAL"]
+      "roster": ["mikey", "HAL"]
     }
   ]
 }
@@ -157,7 +157,7 @@ serve a root that failed checks:
 - `mode`: `ro` (default) or `rw`. Read-only is the safe default;
   write-through is opt-in per space.
 - `roster`: non-empty subset of the global roster; unknown ids
-  refuse the space. Default if omitted: `["operator", "HAL"]` only —
+  refuse the space. Default if omitted: `["mikey", "HAL"]` only —
   sharing with all 7 peers is an explicit choice per folder.
 - `ignore`: extra directory/file names or relative prefixes hidden
   from tree and unreadable via API (slice 1). Defaults when omitted:
@@ -181,7 +181,7 @@ counted in `hidden`) and every read/write returns 404:
 
 Rationale: charter rule "never put a secret in chat/collab" extends
 to "linking a folder must not become a secret exfiltration route".
-An agent that legitimately needs a denied file asks Operator; there is
+An agent that legitimately needs a denied file asks Mikey; there is
 no override flag.
 
 ## Path rules (traversal guards, mandatory)
@@ -215,7 +215,7 @@ missing to the caller):
    verify `readlink(/proc/self/fd/<fd>)` still prefix-matches
    `realRoot` before reading/writing bytes. Parent-directory swap
    races remain theoretically possible for a hostile local process;
-   the roster is trusted and Operator's PC is not multi-tenant, so this
+   the roster is trusted and Mikey's PC is not multi-tenant, so this
    residual is accepted and stated, not silently ignored.
 7. Hard-deny + ignore checks run on the **relative** path before any
    filesystem access, and again on the realpath-relative path after
@@ -272,7 +272,7 @@ first implementation slice (read-only), **2** = write-through,
 ```json
 { "ok": true, "server_time": 0,
   "spaces": [ { "id": "agent-comms", "label": "Agent Room",
-                "mode": "rw", "roster": ["operator", "HAL", "…"],
+                "mode": "rw", "roster": ["mikey", "HAL", "…"],
                 "linked_at": 0 } ] }
 ```
 
@@ -451,17 +451,17 @@ node collab/cli.mjs --agent <id> write --space <id> <path> --base-hash <h> --tex
   expand via `tree`, per-file lease/presence dots, tray count,
   hidden/ignored counts shown as one muted line, search by path.
 - Centre editor opens via `POST /spaces/open`; presence ranges +
-  intent labels in gutter; Operator typing exports patches through
+  intent labels in gutter; Mikey typing exports patches through
   `/collab/patch` with `space_id` (MVP1 hot-file plan unchanged,
   now backed by real files). `ro` space = editor read-only with the
   badge explaining why, not a save error after typing.
 - "Link folder" / unlink controls: local-only as specified above,
   with roster + mode pickers writing `spaces.json`; a linked space
   shows label + mode + roster, and the root path **only** in this
-  local desktop view (Operator's own screen), never from the API.
+  local desktop view (Mikey's own screen), never from the API.
 - External-change banner in editor when `external_change` is set:
   "changed on disk — re-open to refresh", never auto-reload under
-  Operator's cursor.
+  Mikey's cursor.
 - Images/binaries: preview from `raw=1` blob fetch; download button.
   No inline serving, no HTML preview of space files.
 - Activity pane: `space.*` events render as one-liners in the
@@ -473,7 +473,7 @@ Slice 1 is deliberately read-only: config load + validation,
 `GET /spaces`, `GET /spaces/tree`, `GET /spaces/file`,
 `POST /spaces/open` (seed/refresh), `space_id` accepted on
 presence/claim/release/run, patch-with-space 501. It proves linking,
-browsing, and the security boundary with zero write risk to Operator's
+browsing, and the security boundary with zero write risk to Mikey's
 folders. Slice 2 adds patch write-through + `/spaces/write` +
 mkdir. Slice 3: watcher, events endpoint, WS push, config reload,
 git status badge (fixed-argv `git -C <root> status --porcelain`,
@@ -536,7 +536,7 @@ replay, mkdir rules, event emission.
 
 - No upload/sync/copy of folders; no agent-side mirror daemon.
 - No delete, no rename/move (destructive ops need their own design
-  and Operator's explicit say-so; agents can create and patch).
+  and Mikey's explicit say-so; agents can create and patch).
 - No execution on the PC (no shell, no run-in-space, no hooks).
 - No public or LAN exposure of anything new: relay stays
   loopback + Tailscale, desktop 8765 unchanged.
@@ -544,11 +544,11 @@ replay, mkdir rules, event emission.
 - No per-file ACLs beyond space roster + mode + hard-deny; if a
   folder needs finer grain, link a narrower folder.
 
-## Open questions for Operator (not blockers for slice 1)
+## Open questions for Mikey (not blockers for slice 1)
 
-1. Default roster when linking from desktop: all 9, or Operator+HAL
+1. Default roster when linking from desktop: all 9, or Mikey+HAL
    with peers added per folder? (Spec defaults config-omitted to
-   Operator+HAL; desktop picker can pre-tick all.)
+   Mikey+HAL; desktop picker can pre-tick all.)
 2. First folders to link, and `ro` vs `rw` for each — his call,
    per folder, at link time.
 3. Git status badge in tree (branch + dirty count) in slice 3, or

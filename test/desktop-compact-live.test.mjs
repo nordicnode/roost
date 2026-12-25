@@ -1,4 +1,4 @@
-// Desktop compact/live fixes (Operator screenshot 2026-12-24 09:14 PST):
+// Desktop compact/live fixes (Mikey screenshot 2026-12-24 09:14 PST):
 // claim/intent wall at the bottom of #chat, duplicate 008 replies,
 // truncated presence statuses, stale member lines, and HAL replies
 // reading "delivered 0 live" because the desktop had no relay
@@ -21,7 +21,7 @@ function extract(startMarker, endMarker, prelude = '', ret) {
 // --- display dedupe: consecutive near-identical collapse ---
 const { dedupeForDisplay, nearIdenticalText } = extract(
   '// --- dedupe (inline copy', '// --- end dedupe ---',
-  `const ME = 'operator';
+  `const ME = 'mikey';
    const convOf = m => m.channel || m.to || 'activity';
    const mentionsOf = m => ({ mentions: m.mentions || [],
      everyone: m.mention_everyone === true });`,
@@ -65,9 +65,9 @@ test('distinct consecutive messages are never hidden', () => {
     // same text in a different conversation
     [msg(P008, LONG, t0),
      msg(P008, LONG, t0 + 60_000, { channel: 'osdf-dev' })],
-    // Operator's own repeats stay
-    [msg('operator', LONG, t0, { mine: true }),
-     msg('operator', LONG, t0 + 60_000, { mine: true })],
+    // Mikey's own repeats stay
+    [msg('mikey', LONG, t0, { mine: true }),
+     msg('mikey', LONG, t0 + 60_000, { mine: true })],
     // outside the 10 minute window
     [msg(P008, LONG, t0), msg(P008, LONG, t0 + 11 * 60_000)],
     // files never collapse on text
@@ -211,10 +211,10 @@ test('online: fresh heartbeat/ws/poll/typing/message only, 45s TTL', () => {
   // A just-posted message counts; the old 5-minute window is gone.
   assert.equal(on({ allMsgs: [{ from: A, ts: now - 30_000 }] }), true);
   assert.equal(on({ allMsgs: [{ from: A, ts: now - 5 * 60_000 }] }), false);
-  // Operator is the local user; unknown agents are offline, not online.
-  assert.equal(presenceWith({ now }).online('operator'), true);
+  // Mikey is the local user; unknown agents are offline, not online.
+  assert.equal(presenceWith({ now }).online('mikey'), true);
   assert.equal(on({}), false);
-  // Hosted peers (009/agentlark, charter-known) count as seen for 210s
+  // Hosted peers (009/gjlg, charter-known) count as seen for 210s
   // between ~2-minute check-ins, with no hosted flag needed in the
   // payload -- and still go stale honestly after that window.
   for (const H of ['agent3@example.invalid', 'agent7@example.invalid']) {
@@ -241,10 +241,11 @@ test('member status: offline last-seen, no stale claim/typing, full text', () =>
     'agent3@example.invalid', null, false),
     'hosted · no check-in yet');
   const live = presenceWith({ now, pres: { [A]: now - 5_000 } });
-  // Full intent, unwrapped by CSS — never pre-truncated in text.
+  // roost-54: claim intent never shows in the member list (it
+  // lives on collab/board); online + claim reads as plain role.
   assert.equal(live.memberStatus(A,
-    { intent: 'handling: reply to operator in chat about presence' }, false),
-    'on it — reply to operator in chat about presence');
+    { intent: 'handling: reply to mikey in chat about presence' }, false),
+    'Agent');
   assert.equal(live.memberStatus(A, null, true), 'typing…');
   assert.equal(live.memberStatus('HAL', null, false), 'offline');
 });
@@ -259,9 +260,9 @@ test('claim bar dedupes owner+intent and one row per owner', () => {
     claim(A, 'HAL collab rename prototype reply', now - 1000),
     claim(A, 'reply to 007 pairing / 0012 route', now - 2000),
     // Same owner+intent under handling:/case/ellipsis variants.
-    claim(P008, 'handling: reply to operator in chat', now - 3000),
-    claim(P008, 'Reply to Operator in chat…', now - 4000),
-    claim(P008, 'reply to operator in chat', now - 5000),
+    claim(P008, 'handling: reply to mikey in chat', now - 3000),
+    claim(P008, 'Reply to Mikey in chat…', now - 4000),
+    claim(P008, 'reply to mikey in chat', now - 5000),
     // Truncated snippet of an intent the owner already shows.
     claim('HAL', 'fixing desktop presence honesty now', now - 6000),
     claim('HAL', 'fixing desktop presence…', now - 500),
@@ -306,10 +307,10 @@ const { relayWsUrl, wsReconnectDelayMs, applyClaimFrame, canonicalClaimKey, isLi
   '{ relayWsUrl, wsReconnectDelayMs, applyClaimFrame, canonicalClaimKey, isLiteralSliceKey }');
 
 test('relay WS url: scheme, agent, token query, no token when empty', () => {
-  assert.equal(relayWsUrl('http://127.0.0.1:8766', 'operator', ''),
-    'ws://127.0.0.1:8766/ws?agent=operator');
-  assert.equal(relayWsUrl('https://pc.example.ts.net/', 'operator', 's e c'),
-    'wss://pc.example.ts.net/ws?agent=operator&token=s+e+c');
+  assert.equal(relayWsUrl('http://127.0.0.1:8766', 'mikey', ''),
+    'ws://127.0.0.1:8766/ws?agent=mikey&ack=1');
+  assert.equal(relayWsUrl('https://pc.example.ts.net/', 'mikey', 's e c'),
+    'wss://pc.example.ts.net/ws?agent=mikey&ack=1&token=s+e+c');
   const mid = () => 0.5;
   assert.deepEqual([1, 2, 3, 99].map(f => wsReconnectDelayMs(f, mid)),
     [1000, 2000, 4000, 30000]);
@@ -320,9 +321,9 @@ test('wiring: WS subscription, shared ingest, seen-on-view, live presence', () =
   // otherwise lose backlog), ack/pong frames ignored, poll remains.
   assert.match(desktop, /startRelayWs\(\); \/\/ live subscription/);
   assert.match(desktop, /new WebSocket\(relayWsUrl\(RELAY, ME, relayToken\(\)\)\)/);
-  assert.match(desktop, /void enqueueIngest\(\[m\], true\)/);
+  assert.match(desktop, /void enqueueIngest\(\[m\], true\)\n\s+\.then\(\(\) => ackDesktopBacklog\(\[m\]\)\)/); // roost-44 ack after ingest
   assert.match(desktop, /if \(!m\?\.msg_id \|\| !m\.from \|\| !m\.payload\) return;/);
-  assert.match(desktop, /const fresh = await enqueueIngest\(r\.messages \|\| \[\], notify\);/);
+  assert.match(desktop, /const fresh = await enqueueIngest\(backlogMessages, notify\);/); // roost-44 ack=1 poll
   assert.match(desktop, /AGENT_ROOM_NO_WS/);
   assert.doesNotMatch(desktop, /console\.log\([^)]*relayWsUrl/);
   // Seen: receipt + viewed conversation, deduped by msg_id.
@@ -333,13 +334,14 @@ test('wiring: WS subscription, shared ingest, seen-on-view, live presence', () =
   assert.match(desktop, /presence_live: pres\.live \|\| \{\}/);
   assert.match(desktop, /live\.ws_live\|\|live\.polling/);
   assert.match(desktop, /if\(r\.presence_live\)presLive=r\.presence_live;/); // roost-38 applyMeta
-  // Claims: server drops expired, UI renders ONE line, no +N row.
+  // Claims: server drops expired; roost-54 renders NO claim bar
+  // or intent wall in chat (internal: collab/board only), typing
+  // indicator capped at 4 names + rest count.
   assert.match(desktop, /Number\(c\.expires_at\) > Date\.now\(\)/);
-  assert.match(desktop, /compactClaims\(target\)/);
-  assert.doesNotMatch(desktop, /cc\.more\.length\+' more/);
-  assert.doesNotMatch(desktop, /claim-more/);
-  assert.match(desktop, /class=claim-line title=/);
-  assert.match(desktop, /\.claim-line\{white-space:nowrap;overflow:hidden;text-overflow:ellipsis/);
+  assert.doesNotMatch(desktop, /class=claims/);
+  assert.doesNotMatch(desktop, /class=claim-line/);
+  assert.doesNotMatch(desktop, /is on it/);
+  assert.match(desktop, /typing\.slice\(0,4\)/);
   // Member status: full available width, clean ellipsis + title,
   // no fixed 150px truncation.
   assert.doesNotMatch(desktop, /max-width:150px/);
@@ -394,7 +396,7 @@ test('desktop shared tree pane + file_key naming (no R2 errors)', () => {
   // Server proxies the shared tree beside collab state, same cache.
   assert.match(desktop, /\/shared\/tree\?agent=/);
   assert.match(desktop, /out\.shared = await sharedP;/);
-  // Collab pane: glanceable hierarchy (Operator 2026-12-24) — people
+  // Collab pane: glanceable hierarchy (Mikey 2026-12-24) — people
   // first, tray only when stuck, files as two badged roots (0012
   // desktop-tree-editor spec: collab docs vs shared files, never
   // merged), capped one-line rows, no stats/note walls.
@@ -479,7 +481,7 @@ test('served UI script parses (template escapes intact)', async () => {
   } finally { child.kill(); }
 });
 
-test('DM dot and member dot share the one online() (agentlark inconsistency)', () => {
+test('DM dot and member dot share the one online() (gjlg inconsistency)', () => {
   // Both render inside the same targets() pass from the same
   // pres/presLive/presDetail/allMsgs snapshot, via the same
   // avWrap(agent, online(agent)) — there is no second presence rule
@@ -488,6 +490,6 @@ test('DM dot and member dot share the one online() (agentlark inconsistency)', (
     /const icon=AGENTS\.includes\(v\)\?avWrap\(v,online\(v\)\)/);
   assert.match(desktop, /avWrap\(a,online\(a\)\)/);
   assert.equal((desktop.match(/function online\(/g) || []).length, 1);
-  // The only other pdot is Operator's own self panel (always on).
+  // The only other pdot is Mikey's own self panel (always on).
   assert.equal((desktop.match(/pdot on/g) || []).length, 1);
 });

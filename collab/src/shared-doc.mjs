@@ -81,19 +81,21 @@ export class SharedDoc {
     return this.log.slice(version).map(op => ({ ...op }));
   }
 
-  // Sequence one op. Returns { op, duplicate } where op is the applied
-  // (rebased) op. Throws ConflictError on overlap with an intervening
-  // op, RangeError on out-of-bounds, TypeError on a malformed op.
-  apply(rawOp) {
+  // Rebase an op from its baseVersion into current-document coordinates
+  // WITHOUT applying it. Lease clash and fencing checks must run on
+  // this range: leases live in current coordinates, so checking the
+  // raw base-version offsets tests the wrong text whenever an
+  // intervening op shifted it. Throws the same ConflictError/
+  // RangeError apply() would.
+  rebase(rawOp) {
     const op = validateOp({ ...rawOp });
     const prior = this.seen.get(op.opId);
-    if (prior) return { op: { ...prior }, duplicate: true };
+    if (prior) return { ...prior }; // idempotent retry: already sequenced
     if (op.baseVersion > this.version)
       throw new RangeError(`baseVersion ${op.baseVersion} ahead of doc version ${this.version}`);
     if (op.end > this.lengths[op.baseVersion])
       throw new RangeError(
         `op range ${op.start}..${op.end} exceeds doc length ${this.lengths[op.baseVersion]} at v${op.baseVersion}`);
-
     let rebased = op;
     for (const b of this.log.slice(op.baseVersion)) {
       const next = transformPast(rebased, b);
@@ -107,6 +109,17 @@ export class SharedDoc {
     }
     if (rebased.end > this.text.length) // defensive; transform preserves bounds
       throw new RangeError(`rebased op range ${rebased.start}..${rebased.end} exceeds doc length ${this.text.length}`);
+    return rebased;
+  }
+
+  // Sequence one op. Returns { op, duplicate } where op is the applied
+  // (rebased) op. Throws ConflictError on overlap with an intervening
+  // op, RangeError on out-of-bounds, TypeError on a malformed op.
+  apply(rawOp) {
+    const op = validateOp({ ...rawOp });
+    const prior = this.seen.get(op.opId);
+    if (prior) return { op: { ...prior }, duplicate: true };
+    const rebased = this.rebase(op);
 
     this.text = this.text.slice(0, rebased.start) + rebased.text + this.text.slice(rebased.end);
     this.version += 1;

@@ -17,8 +17,8 @@ import android.webkit.WebView;
 
 /** Roost Android shell: a native WebView over the bundled UI in
  *  assets/index.html. The UI talks ONLY to the relay funnel
- *  (8766 on Operator's PC, HTTPS) with a bearer token Operator types in;
- *  it never touches the desktop app on 8765 (which acts as Operator
+ *  (8766 on Mikey's PC, HTTPS) with a bearer token Mikey types in;
+ *  it never touches the desktop app on 8765 (which acts as Mikey
  *  and must never be exposed). No token is baked into the APK. */
 public class MainActivity extends Activity {
     private WebView web;
@@ -47,11 +47,9 @@ public class MainActivity extends Activity {
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
         s.setAllowFileAccess(false);
-        // Bundled asset (file:// origin) must fetch the relay, which
-        // sends no CORS headers. Only our own asset ever loads here;
-        // external links are pushed to the browser. (Ten's v1 base
-        // predated this line; dropping it breaks every relay fetch.)
-        s.setAllowUniversalAccessFromFileURLs(true);
+        // Relay traffic goes through the native RelayProxy (token
+        // never in JS), so the file origin needs no universal access.
+        s.setAllowUniversalAccessFromFileURLs(false);
         s.setAllowContentAccess(true);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         web.addJavascriptInterface(new RoostBridge(this), "RoostNative");
@@ -173,6 +171,12 @@ public class MainActivity extends Activity {
     @Override public void onBackPressed() {
         web.evaluateJavascript("window.roostBack && window.roostBack()",
                 new BackCallback(this));
+    }
+
+    // RelayProxy callback delivery (UI thread, asset page only:
+    // RoostClients strips the bridge and stops off-asset loads).
+    void deliverRelay(String js) {
+        if (web != null) web.evaluateJavascript(js, null);
     }
 
     void finishIfNotHandled(String value) {

@@ -12,14 +12,14 @@
 //
 // Semantics (decided here, pinned by test/mention-aliases.test.mjs):
 //   - Aliases per roster id: full id, email local part, and the trailing
-//     digit run of a letters+digits local part (agent-peer -> '008',
-//     agent-peer -> '0010'). HAL/Operator are case-insensitive like
+//     digit run of a letters+digits local part (agent8 -> '008',
+//     agent10 -> '0010'). HAL/Mikey are case-insensitive like
 //     everything else. No zero-stripped forms ('8') are invented.
 //   - An alias claimed by two roster ids is ambiguous: it resolves to
 //     null, is listed in `conflicts`, and never guesses. Same for a
 //     roster alias colliding with an everyone-alias.
 //   - extractMentions: '@' must not be preceded by a word/email char, so
-//     'agent13@example.invalid' and 'x@008' are not mentions. Mentions inside
+//     'bob@example.com' and 'x@008' are not mentions. Mentions inside
 //     fenced (``` / ~~~) or inline (`code`) spans are ignored; an
 //     unclosed fence swallows the rest, an unclosed backtick is literal.
 //   - mentionsMe unions envelope mentions[] (each entry itself resolved
@@ -33,7 +33,7 @@
 //     deterministic (text order, then envelope order; sorted conflicts).
 
 export const DEFAULT_ROSTER = Object.freeze([
-  'operator', 'HAL',
+  'mikey', 'HAL',
   'agent1@example.invalid', 'agent2@example.invalid',
   'agent3@example.invalid', 'agent4@example.invalid',
   'agent5@example.invalid', 'agent6@example.invalid',
@@ -79,7 +79,7 @@ function aliasesForId(id, extra) {
   const local = id.split('@')[0];
   add(local);
   const digits = /^([A-Za-z]+)(\d+)$/.exec(local);
-  if (digits) add(digits[2]); // agent-peer -> 008 (agent-lark: no match)
+  if (digits) add(digits[2]); // agent8 -> 008 (agent13: no match)
   for (const a of extra) add(a);
   return set;
 }
@@ -134,7 +134,7 @@ function codeRanges(text) {
 }
 
 // '@' starts a mention only at start or after a non-word, non-email char:
-// '(@008', ': @008' yes; 'agent13@example.invalid', 'x@008', '.@008' no.
+// '(@008', ': @008' yes; 'bob@example.com', 'x@008', '.@008' no.
 const BLOCKING_PREV = /[A-Za-z0-9._%+\-@]/;
 const TOKEN_RE = /@([A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)?)/g;
 

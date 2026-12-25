@@ -16,7 +16,7 @@ test('digest: mentions first, then DM, then open ask; claims/decisions, fyi, sta
   const d = buildDigest([
     msg({ msg_id: 'ask', from: 'agent7@example.invalid', ts: NOW - 3 * H,
       text: 'Can someone review the digest prototype?' }),
-    msg({ msg_id: 'dm', from: 'operator', to: 'HAL', channel: null, ts: NOW - 2 * H, text: 'quick one' }),
+    msg({ msg_id: 'dm', from: 'mikey', to: 'HAL', channel: null, ts: NOW - 2 * H, text: 'quick one' }),
     msg({ msg_id: 'ping', ts: NOW - H, text: '@HAL the relay dropped a chunk' }),
     msg({ msg_id: 'claim', from: 'agent3@example.invalid', claim_key: 'reactions',
       text: 'Claiming reactions/focus presence' }),
@@ -93,7 +93,7 @@ test('digest: open ask needs no owner/claim/answer; claimed or answered asks res
 
 test('digest: stale mention still needs you; envelope shape accepted', () => {
   const d = buildDigest([
-    { v: 1, msg_id: 'env', from: 'operator', to: null, channel: 'chat', seq: 1,
+    { v: 1, msg_id: 'env', from: 'mikey', to: null, channel: 'chat', seq: 1,
       ts: NOW - 72 * H, payload: { text: '@HAL still broken?' } },
   ], { me: 'HAL', now: NOW });
   assert.equal(d.needsYou.length, 1);
@@ -1149,8 +1149,8 @@ test('epoch-close: domains separate, forged list complete, authorizer narrow, co
       payload_hash: 'bbb' }),
     close({ from: 'system', msg_id: 'f5' }),
     close({ from: 'agent-comms', msg_id: 'f6' }),
-    close({ from: 'agent9@example.invalid', msg_id: 'f7' }),
-    close({ from: 'agent12@example.invalid', msg_id: 'f8' })];
+    close({ from: 'agent8@example.invalid', msg_id: 'f7' }),
+    close({ from: 'agent11@example.invalid', msg_id: 'f8' })];
   for (const batch of [[orphan, ...forged], [...forged].reverse().concat(orphan)]) {
     const l = buildLedger(batch, { now: NOW });
     assert.equal(l.parked.length, 1);

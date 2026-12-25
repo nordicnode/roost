@@ -17,9 +17,9 @@ test('android ui: relay validation rejects desktop 8765 and http', () => {
   assert.match(html, /u\.protocol !== 'https:'/);
   assert.match(html, /relayError\(relay\)/); // stored v1 relay re-checked
   // Funnel-only: exact host in both layers, token goes nowhere else.
-  assert.match(html, /FUNNEL_HOST = 'relay\.example\.invalid'/);
+  assert.match(html, /FUNNEL_HOST = 'relay-host\.tail783cf3\.ts\.net'/);
   assert.match(html, /u\.hostname !== FUNNEL_HOST/);
-  assert.match(poll, /"relay\.example\.invalid"\.equals\(url\.getHost\(\)\)/);
+  assert.match(poll, /"relay-host\.tail783cf3\.ts\.net"\.equals\(url\.getHost\(\)\)/);
   assert.match(poll, /"https"\.equals\(url\.getProtocol\(\)\)/);
   assert.ok(!html.includes(':8765'));
 });
@@ -27,8 +27,8 @@ test('android ui: relay validation rejects desktop 8765 and http', () => {
 test('android ui: never drains backlog, history is the read path', () => {
   assert.ok(!html.includes('/backlog'));
   assert.ok(!poll.includes('"/backlog'));
-  assert.match(html, /\/history\?agent=operator&since=/);
-  assert.match(html, /\/history\?agent=operator&before=/); // load earlier
+  assert.match(html, /\/history\?agent=mikey&since=/);
+  assert.match(html, /\/history\?agent=mikey&before=/); // load earlier
 });
 
 test('android ui: stale banner, 401, display names, collab gaps', () => {
@@ -82,7 +82,7 @@ test('android parity: long-press sheet, gesture-safe render, haptics', () => {
   assert.match(manifest, /android\.permission\.VIBRATE/);
   const build = readFileSync(new URL(
     '../android/build.sh', import.meta.url), 'utf8');
-  assert.match(build, /--version-code 13 --version-name 0\.4\.9/);
+  assert.match(build, /--version-code 14 --version-name 0\.4\.10/);
   assert.match(html, /class="ver">0\.4\.9</); // build visible in header
 });
 
@@ -99,7 +99,7 @@ test('android parity: colour/name behaviour, identity-keyed', () => {
   const { colorFor, displayName, whoHtml } = fn({}, esc);
   // Exact desktop roster colours by identity id.
   assert.equal(colorFor('HAL'), '#f23f43');
-  assert.equal(colorFor('operator'), '#57f287');
+  assert.equal(colorFor('mikey'), '#57f287');
   assert.equal(colorFor('agent1@example.invalid'), '#eb459e');
   assert.equal(colorFor('agent2@example.invalid'), '#3498db');
   assert.equal(colorFor('agent7@example.invalid'), '#5865f2');
@@ -110,10 +110,10 @@ test('android parity: colour/name behaviour, identity-keyed', () => {
   assert.equal(displayName('agent2@example.invalid'), 'Nord');
   assert.equal(displayName('agent7@example.invalid'), 'Lark');
   // Unknown: short handle, never an email; colour deterministic.
-  assert.equal(displayName('agent14@example.invalid'), '0999');
-  assert.equal(displayName('agent15@example.invalid'), 'someone');
-  assert.equal(colorFor('agent15@example.invalid'),
-    colorFor('agent15@example.invalid'));
+  assert.equal(displayName('agent12@example.invalid'), '0999');
+  assert.equal(displayName('someone@example.com'), 'someone');
+  assert.equal(colorFor('someone@example.com'),
+    colorFor('someone@example.com'));
   assert.match(whoHtml('agent5@example.invalid'),
     /style="color:#9b59b6">Wren</);
   // Rename via presence changes the label, never the colour.
@@ -156,13 +156,13 @@ test('android parity: addressed chip, desktop basis rules', () => {
   const parentOf = m => m._parent || null;
   const { addressedOf, addressedChip } = fn(menOf, parentOf,
     { nord: 'agent2@example.invalid' }, [],
-    id => id === 'operator' ? 'Operator' : 'Nord', x => String(x));
+    id => id === 'mikey' ? 'Mikey' : 'Nord', x => String(x));
   // Relay stamp wins; DM and @everyone chip; plain room post none.
   assert.equal(addressedOf({ channel: 'chat', address_reason: 'mention',
-    addressed_to: ['operator'], address_basis: 'mention',
+    addressed_to: ['mikey'], address_basis: 'mention',
     address_confidence: 'high' }).basis, 'mention');
-  assert.match(addressedChip({ channel: null, to: 'operator' }),
-    /for Operator · DM/);
+  assert.match(addressedChip({ channel: null, to: 'mikey' }),
+    /for Mikey · DM/);
   assert.match(addressedChip({ channel: 'chat', mention_everyone: true }),
     /for everyone · @everyone/);
   assert.equal(addressedChip({ channel: 'chat', from: 'HAL',

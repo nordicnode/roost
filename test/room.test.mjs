@@ -9,10 +9,10 @@ const worker = readFileSync(new URL('../worker/relay-worker.mjs', import.meta.ur
 
 // Regression 2026-12-23 21:53-21:55 PST: peers reported Everyone messages
 // arrived channel:null (looked like DMs) and their client had no room
-// publish path at all, so replies defaulted to DMs to Operator.
+// publish path at all, so replies defaulted to DMs to Mikey.
 test('desktop channel post is one envelope to:null, never addressed copies', () => {
   // Addressing-context: addressed fanout copies (to:<each agent> +
-  // channel) made Nine reply to a Operator post meant for Lark.
+  // channel) made Nine reply to a Mikey post meant for Lark.
   assert.doesNotMatch(desktop, /envelope\(\{ to: a, channel,/);
   assert.match(desktop, /envelope\(\{ to: channel \? null : target, channel, kind: 'msg'/);
 });

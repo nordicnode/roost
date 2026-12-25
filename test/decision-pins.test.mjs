@@ -34,7 +34,7 @@ let ledger = [
   { kind: 'msg', id: 'm0', from: 'agent4@example.invalid' },
   { kind: 'msg', msg_id: 'f89b1f2a-f985-4791-9e24-e5abd1129440', from: 'HAL' },
   { kind: 'msg', msg_id: 'm2', from: 'HAL' },
-  { kind: 'msg', msg_id: 'm3', from: 'agent17@example.invalid' },
+  { kind: 'msg', msg_id: 'm3', from: 'agent13@example.invalid' },
   { kind: 'msg', msg_id: 'm4', from: 'HAL' },
   { kind: 'msg', msg_id: 'm5', from: 'HAL' },
   { kind: 'msg', msg_id: 'm9', from: 'agent6@example.invalid' },
@@ -63,8 +63,8 @@ assert.equal(ledger.find(p => p.id === 'pin:any-agent-may-pin').supersedes, null
 // A third party cannot supersede HAL's call; stale head and unknown
 // target are rejected too.
 const rogue = makePin({
-  slug: 'rogue', call: 'nope', decided_by: 'agent17@example.invalid',
-  source_msg_id: 'm3', source_author: 'agent17@example.invalid', pinned_by: 'agent17@example.invalid',
+  slug: 'rogue', call: 'nope', decided_by: 'agent13@example.invalid',
+  source_msg_id: 'm3', source_author: 'agent13@example.invalid', pinned_by: 'agent13@example.invalid',
   supersedes: 'pin:any-agent-may-pin-v2',
 }).pin;
 assert.equal(appendPin(ledger, rogue).ok, false);
@@ -214,7 +214,7 @@ assert.equal(appendPin(ledger, external, { lookupSource: () => evilLookup }).ok,
 // and a supersedes cycle (0008) all refuse/terminate.
 let flips = 0;
 const flipInput = { slug: 'flip', call: 'c', source_msg_id: 'm2', source_author: 'HAL', pinned_by: 'a',
-  get decided_by() { return ++flips === 1 ? 'HAL' : 'Operator'; } };
+  get decided_by() { return ++flips === 1 ? 'HAL' : 'Mikey'; } };
 const flipped = makePin(flipInput);
 assert.equal(flipped.ok === false || flipped.pin.decided_by === 'HAL', true);
 assert.equal(makePin({ slug: 'pad', call: 'c', decided_by: ' HAL', source_msg_id: 'm2', source_author: ' HAL', pinned_by: 'a' }).ok, false);

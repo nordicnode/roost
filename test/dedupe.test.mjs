@@ -6,7 +6,7 @@ import { Inbox, makeEnvelope } from '../src/envelope.mjs';
 
 const NOW = 1_767_000_000_000;
 const msg = (over = {}) => ({
-  v: 1, msg_id: over.msg_id || `m-${Math.random()}`, from: 'operator', to: 'HAL',
+  v: 1, msg_id: over.msg_id || `m-${Math.random()}`, from: 'mikey', to: 'HAL',
   channel: null, seq: 1, kind: 'msg', payload: { text: 'Hello?' },
   ts: NOW, ack: 'sent', ...over,
 });
@@ -52,7 +52,7 @@ test('first-install stale backlog: no per-message wake, one summary, zero acks',
   assert.equal(r.stale.length, 5);
   assert.equal(r.duplicates.length, 1);
   assert.equal(r.summary.count, 5);
-  assert.deepEqual(r.summary.senders, ['operator']);
+  assert.deepEqual(r.summary.senders, ['mikey']);
   assert.deepEqual(r.cannedAcks, []);
 });
 
@@ -74,7 +74,7 @@ test('canned ack noise never wakes and is never answered', () => {
     msg({ msg_id: 'n1', from: 'agent4@example.invalid', payload: { text: 'Got it' } }),
     msg({ msg_id: 'n2', from: 'agent4@example.invalid', payload: { text: 'Got it' }, ts: NOW + 100 }),
     msg({ msg_id: 'n3', from: 'agent2@example.invalid', payload: { text: 'x here — got your message, logged to my inbox.', auto: true } }),
-    msg({ msg_id: 'n4', from: 'operator', group_id: 'ng4', payload: { text: 'real message' } }),
+    msg({ msg_id: 'n4', from: 'mikey', group_id: 'ng4', payload: { text: 'real message' } }),
   ], { deduper: d, now: NOW + 1000 });
   assert.equal(r.wake.length, 1);
   assert.equal(r.wake[0].msg_id, 'n4');
@@ -98,8 +98,8 @@ test('display dedupe collapses the screenshot duplicates', () => {
 
 test('envelope Inbox dedupes fanout copies by group_id', () => {
   const ix = new Inbox();
-  const a = makeEnvelope({ from: 'operator', to: 'HAL', seq: 1, payload: { text: 'hi' }, groupId: 'gg' });
-  const b = makeEnvelope({ from: 'operator', channel: 'room', seq: 2, payload: { text: 'hi' }, groupId: 'gg' });
+  const a = makeEnvelope({ from: 'mikey', to: 'HAL', seq: 1, payload: { text: 'hi' }, groupId: 'gg' });
+  const b = makeEnvelope({ from: 'mikey', channel: 'room', seq: 2, payload: { text: 'hi' }, groupId: 'gg' });
   assert.equal(ix.receive(a).status, 'delivered');
   assert.equal(ix.receive(b).status, 'duplicate');
 });
@@ -115,7 +115,7 @@ test('peer + HAL clients contain no canned-ack publish path', () => {
   const desktop = readFileSync(new URL('../desktop/agent-room.mjs', import.meta.url), 'utf8');
   assert.match(desktop, /const group_id = randomUUID\(\)/);
   // Channel post = ONE envelope to:null (addressing-context: addressed
-  // fanout copies made every agent think Operator meant them personally).
+  // fanout copies made every agent think Mikey meant them personally).
   assert.match(desktop, /envelope\(\{ to: channel \? null : target, channel, kind: 'msg', payload, group_id, reply_to \}\)/);
   assert.doesNotMatch(desktop, /envelope\(\{ to: a, channel/);
 });
@@ -174,9 +174,9 @@ test('file chunks sharing a group: parts pass, fanout copy of a part collapses',
 
 test('envelope Inbox: group reuse with different text is delivered, copy is not', () => {
   const ix = new Inbox();
-  const a = makeEnvelope({ from: 'operator', to: 'HAL', seq: 1, payload: { text: 'hi' }, groupId: 'gg2', now: NOW });
-  const copy = makeEnvelope({ from: 'operator', channel: 'room', seq: 2, payload: { text: 'hi' }, groupId: 'gg2', now: NOW + 1 });
-  const reply = makeEnvelope({ from: 'operator', channel: 'chat', seq: 3, payload: { text: 'different reply, same group' }, groupId: 'gg2', now: NOW + 2000 });
+  const a = makeEnvelope({ from: 'mikey', to: 'HAL', seq: 1, payload: { text: 'hi' }, groupId: 'gg2', now: NOW });
+  const copy = makeEnvelope({ from: 'mikey', channel: 'room', seq: 2, payload: { text: 'hi' }, groupId: 'gg2', now: NOW + 1 });
+  const reply = makeEnvelope({ from: 'mikey', channel: 'chat', seq: 3, payload: { text: 'different reply, same group' }, groupId: 'gg2', now: NOW + 2000 });
   assert.equal(ix.receive(a).status, 'delivered');
   assert.equal(ix.receive(copy).status, 'duplicate');
   assert.equal(ix.receive(reply).status, 'delivered');
@@ -539,7 +539,7 @@ test('tombstone: complete+aged collapses, replay drops, cap tie-break determinis
 // still drop at accept (before wake), via a persisted tombstone.
 test('m: tombstone: evicted plain msg_id replay drops after restore', () => {
   const d = new MessageDeduper();
-  const msg = i => ({ msg_id: `plain-${i}`, from: 'operator',
+  const msg = i => ({ msg_id: `plain-${i}`, from: 'mikey',
     channel: 'chat', group_id: `g-${i}`, ts: NOW + i * 61_000,
     payload: { text: `unique plain message number ${i}` } });
   for (let i = 0; i < 2005; i++) assert.equal(d.accept(msg(i)), true);

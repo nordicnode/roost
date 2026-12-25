@@ -1,4 +1,4 @@
-// slice-remove-left-icon-bar (Operator, #roost-dev 2026-12-24): remove
+// slice-remove-left-icon-bar (Mikey, #roost-dev 2026-12-24): remove
 // the whole left icon bar (logo / R / O / B / @ / clock / collab).
 // Every destination it carried already lives in the sidebar
 // (channels, mentions, activity, collab, docs, DMs), the header, and

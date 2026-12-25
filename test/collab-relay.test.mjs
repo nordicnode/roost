@@ -329,7 +329,7 @@ test('collab: presence stored, expires after 30s on read (008 spec)', async () =
 test('collab: roster-only, path traversal and size caps rejected', async () => {
   const { post } = room();
   assert.equal((await post('/collab/open',
-    { agent: 'agent16@example.invalid', path: 'f.txt' })).status, 403);
+    { agent: 'stranger@example.com', path: 'f.txt' })).status, 403);
   assert.equal((await post('/collab/presence', { status: 'idle' })).status, 400);
   for (const path of ['../etc/passwd', '/abs.txt', 'a/../b.txt', 'a//b.txt',
       'a\\b.txt', './f.txt', ''])
@@ -346,10 +346,10 @@ test('collab: roster-only, path traversal and size caps rejected', async () => {
     idempotency_key: 'missing-doc' })).status, 404);
   assert.equal((await post('/collab/patch', { agent: A, path: 'f.txt',
     base_version: 0, ops: [{ start: 0, end: 3, text: 'x' }] })).status, 400);
-  // operator is on the collab roster (human presence/open allowed).
-  const operator = (await post('/collab/presence',
-    { agent: 'operator', status: 'online', intent: 'watching' })).body;
-  assert.equal(operator.ok, true);
+  // mikey is on the collab roster (human presence/open allowed).
+  const mikey = (await post('/collab/presence',
+    { agent: 'mikey', status: 'online', intent: 'watching' })).body;
+  assert.equal(mikey.ok, true);
 });
 
 test('collab: concurrent claims for same range, exactly one wins', async () => {

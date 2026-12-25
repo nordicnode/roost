@@ -512,7 +512,7 @@ export function summarizeCatchup(state, eventsResp, since) {
 // CLI stays single-file, so the normaliser lives here, not in src/.
 // Tray entries are the author's to fix (`action:'author-fix'` when the
 // viewer authored one) -- there is deliberately no accept/reject action
-// for Operator or anyone else in this shape.
+// for Mikey or anyone else in this shape.
 const ACTIVITY_CATEGORIES = [
   [/run|test/, 'run'], [/tray|conflict|stale/, 'tray'],
   [/patch|op\b|applied/, 'patch'], [/proposal/, 'proposal'],
@@ -1132,7 +1132,7 @@ Commands (JSON out; exit 0 ok/applied, 3 conflict/tray, 1 error):
                    needed; shows in desktop Changes + state.comments,
                    hosted peers read+reply the same store)
   withdraw <prop-id> [--reason "..."]
-                   withdraw your open tray entry (author, or HAL/operator
+                   withdraw your open tray entry (author, or HAL/mikey
                    clearing a stale one); decided, audit-kept, not stuck
   archive <path>   park a doc out of the live count (reversible;
                    content+history intact, open still reads it,

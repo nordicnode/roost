@@ -1,4 +1,4 @@
-// slice-remove-gif-emoji (Operator, #roost-dev 2026-12-24): "remove the
+// slice-remove-gif-emoji (Mikey, #roost-dev 2026-12-24): "remove the
 // gif and emoji thing from the input box." The GIF/emoji buttons were
 // dead controls (no handler, no picker). Removing them must not leave
 // dead space, and must not touch attach, paste, send, typed emoji, or

@@ -1,7 +1,7 @@
-// Duplicate suppression for agent-comms (Operator, 2026-12-23 21:42 PST).
+// Duplicate suppression for agent-comms (Mikey, 2026-12-23 21:42 PST).
 //
 // Rules, in order:
-// 1. NO canned ack is ever published to Operator (or anyone). Acks are the
+// 1. NO canned ack is ever published to Mikey (or anyone). Acks are the
 //    internal envelope/relay ack only; humans see real replies only.
 // 2. Fanout copies (desktop Everyone/Room = direct DM + room post, each
 //    with its own msg_id) share one group_id AND identical content, and
@@ -445,7 +445,7 @@ export function outboundDuplicate(records, candidate, {
     if (candidate.reply_to && r.reply_to === candidate.reply_to
       && age <= replyWindowMs)
       return { ...r, reason: 'duplicate_reply_to' };
-    // Channels are one comparable family (Operator reads them all); a DM
+    // Channels are one comparable family (Mikey reads them all); a DM
     // compares with channels + its own recipient, never another DM.
     const comparable = r.scope === candidate.scope
       || (String(r.scope).startsWith('channel:')
@@ -610,6 +610,16 @@ export function createHandledClaims({ claimsDir, handledDir, me,
   leaseMs = CLAIM_LEASE_MS, tokenDir = null } = {}) {
   const claimPath = id => join(claimsDir, hashKey(id));
   const handledPath = id => join(handledDir, hashKey(id));
+  // Literal slice keys are work leases, not logical messages
+  // (Muse presence-claim-renew packet, 2026-12-25): a report send
+  // under `send --claim slice-<slug>` must never tombstone the
+  // slice, or renew/re-claim is refused locally for HANDLED_TTL_MS
+  // (7d) before the relay lease is even asked. Slice keys are
+  // governed by lease expiry/release + relay arbitration;
+  // duplicate-send protection stays via the outbound text guard
+  // and reply/topic tombstones.
+  const isSliceKey = id => typeof id === 'string'
+    && /^slice-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id);
   // Claim tokens persist beside the leases (same identity+filesystem
   // workers): claim-before-compose in one worker, send in another
   // process of the same agent presents the token automatically, while
@@ -646,7 +656,14 @@ export function createHandledClaims({ claimsDir, handledDir, me,
     if (!id) return { claimed: false, error: 'id required' };
     mkdirSync(claimsDir, { recursive: true, mode: 0o700 });
     mkdirSync(handledDir, { recursive: true, mode: 0o700 });
-    const handled = readJson(handledPath(id));
+    let handled = readJson(handledPath(id));
+    if (handled && isSliceKey(id)) {
+      // Pre-fix poison: a slice tombstone has no legitimate meaning;
+      // clear it so already-reported slices renew again without
+      // waiting out the 7d TTL or hand-clearing handled/.
+      try { unlinkSync(handledPath(id)); } catch {}
+      handled = null;
+    }
     if (handled) return {
       claimed: false, id, handled: true, duplicate_worker: true,
       handled_at: handled.at ?? null, handled_msg_id: handled.msg_id ?? null,
@@ -719,6 +736,15 @@ export function createHandledClaims({ claimsDir, handledDir, me,
       }
     } catch {}
     for (const id of [...new Set((ids || []).filter(Boolean))]) {
+      if (isSliceKey(id)) {
+        // Work lease, not a message: clear the one-shot .sending
+        // marker (else the next report under this slice is fenced
+        // for a full lease) but write no tombstone and keep the
+        // persisted claim token, so the owner can renew/re-claim.
+        try { unlinkSync(join(claimsDir, `${hashKey(id)}.sending`)); }
+        catch {}
+        continue;
+      }
       try {
         const fd = openSync(handledPath(id), 'wx', 0o600);
         try {
@@ -730,7 +756,9 @@ export function createHandledClaims({ claimsDir, handledDir, me,
       try { unlinkSync(join(claimsDir, `${hashKey(id)}.sending`)); } catch {}
     }
   }
-  function isHandled(id) { return !!readJson(handledPath(id)); }
+  function isHandled(id) {
+    return !isSliceKey(id) && !!readJson(handledPath(id));
+  }
   // Send-path gate (claim-before-compose enforced at publish, not just
   // advised): claim every logical id in sorted order (deterministic
   // lock ordering, no both-workers-lose race). Any handled tombstone

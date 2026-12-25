@@ -14,7 +14,7 @@ import javax.crypto.spec.GCMParameterSpec;
 
 /** Relay token at rest: AES-256-GCM, key in Android Keystore (never
  *  leaves the device), ciphertext+IV in private SharedPreferences.
- *  The token is entered by Operator in the app; it is never baked into
+ *  The token is entered by Mikey in the app; it is never baked into
  *  the APK, the repo, or chat. allowBackup=false in the manifest. */
 final class TokenStore {
     private static final String ALIAS = "roost_relay_token";

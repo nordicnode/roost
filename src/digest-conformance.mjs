@@ -2,7 +2,7 @@
 //
 // Every digest/ledger implementation (HAL canonical, peer prototypes)
 // runs these exact cases so the same drifts stop being rediscovered one
-// file at a time (agent-peer, 2026-12-24). Semantics pinned here:
+// file at a time (agent9, 2026-12-24). Semantics pinned here:
 //   - a plain reply_to NEVER answers an ask (non-owner, or owner's
 //     progress note alike); it only bumps last-activity
 //   - an ask closes only on explicit `resolves` from its owner
@@ -401,7 +401,7 @@ export function digestConformanceCases(now = Date.now()) {
           from: 'agent-comms', close_reason: 'expired',
           msg_id: 'f4', ts: now - H },
         { kind: 'epoch-close', claim_key: 'k', prev_fence: 1,
-          from: 'agent9@example.invalid', close_reason: 'expired',
+          from: 'agent8@example.invalid', close_reason: 'expired',
           msg_id: 'f5', ts: now - H }],
       expect: { parked: ['c2'],
         forgedCloses: ['f1', 'f2', 'f3', 'f4', 'f5'],

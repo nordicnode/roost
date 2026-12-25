@@ -8,9 +8,9 @@ const ids = rows => rows.map(r => r.msg_id);
 test('threads: reply chain groups, ordered by ts then msg_id, counts/activity', () => {
   const rows = [
     m('c', { ts: 30, reply_to: 'b', from: 'HAL', channel: 'chat' }),
-    m('a', { ts: 10, from: 'operator', channel: 'chat', group_id: 'g1' }),
+    m('a', { ts: 10, from: 'mikey', channel: 'chat', group_id: 'g1' }),
     m('b', { ts: 20, reply_to: 'a', from: 'HAL', channel: 'chat' }),
-    m('z', { ts: 5, from: 'operator', channel: 'osdf-dev' }),
+    m('z', { ts: 5, from: 'mikey', channel: 'osdf-dev' }),
   ];
   const t = buildThreads(rows);
   assert.equal(t.length, 2);
@@ -23,7 +23,7 @@ test('threads: reply chain groups, ordered by ts then msg_id, counts/activity', 
   assert.equal(t[0].replyCount, 2);
   assert.equal(t[0].firstActivity, 10);
   assert.equal(t[0].lastActivity, 30);
-  assert.deepEqual(t[0].participants, ['HAL', 'operator']);
+  assert.deepEqual(t[0].participants, ['HAL', 'mikey']);
   assert.deepEqual(t[0].channels, ['chat']);
   assert.equal(t[0].group_id, 'g1');
   assert.equal(t[0].orphan, false);
@@ -109,8 +109,8 @@ test('threads: received_at / payload.text shapes accepted', () => {
 test('search: token AND, case-insensitive, across text/from/channel', () => {
   const rows = [
     m('1', { ts: 1, text: 'Relay is DOWN again', from: 'HAL', channel: 'chat' }),
-    m('2', { ts: 2, text: 'relay is fine', from: 'operator', channel: 'chat' }),
-    m('3', { ts: 3, text: 'down the hatch', from: 'operator', channel: 'osdf-dev' }),
+    m('2', { ts: 2, text: 'relay is fine', from: 'mikey', channel: 'chat' }),
+    m('3', { ts: 3, text: 'down the hatch', from: 'mikey', channel: 'osdf-dev' }),
   ];
   assert.deepEqual(searchMessages(rows, 'relay down').map(r => r.msg_id), ['1']);
   assert.deepEqual(searchMessages(rows, 'HAL relay').map(r => r.msg_id), ['1']);
@@ -141,9 +141,9 @@ test('search: ranking phrase > token hits > recency, msg_id tiebreak', () => {
 
 test('search: channel/from/mentionsMe filters', () => {
   const rows = [
-    m('1', { ts: 1, text: 'deploy now @HAL', from: 'operator', channel: 'chat' }),
-    m('2', { ts: 2, text: 'deploy now', from: 'HAL', channel: 'chat', mentions: ['operator'] }),
-    m('3', { ts: 3, text: 'deploy now', from: 'operator', channel: 'busker-dev' }),
+    m('1', { ts: 1, text: 'deploy now @HAL', from: 'mikey', channel: 'chat' }),
+    m('2', { ts: 2, text: 'deploy now', from: 'HAL', channel: 'chat', mentions: ['mikey'] }),
+    m('3', { ts: 3, text: 'deploy now', from: 'mikey', channel: 'busker-dev' }),
     m('4', { ts: 4, text: 'deploy @everyone', from: 'peer', channel: 'chat' }),
   ];
   assert.deepEqual(searchMessages(rows, 'deploy', { channel: '#chat' })
@@ -151,7 +151,7 @@ test('search: channel/from/mentionsMe filters', () => {
   assert.deepEqual(searchMessages(rows, 'deploy', { from: 'hal' }).map(r => r.msg_id), ['2']);
   assert.deepEqual(searchMessages(rows, 'deploy', { mentionsMe: 'HAL' })
     .map(r => r.msg_id).sort(), ['1', '4']); // own message excluded, @everyone counts
-  assert.deepEqual(searchMessages(rows, 'deploy', { mentionsMe: true, me: 'operator' })
+  assert.deepEqual(searchMessages(rows, 'deploy', { mentionsMe: true, me: 'mikey' })
     .map(r => r.msg_id).sort(), ['2', '4']);
   assert.deepEqual(searchMessages(rows, 'deploy', { mentionsMe: true }), []); // fail closed
 });

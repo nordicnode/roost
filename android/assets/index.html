@@ -1,6 +1,7 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; connect-src https://relay.example.invalid; font-src data:; base-uri 'none'; form-action 'none'">
 <title>Roost</title>
 <style>
 :root{--bg:#1e1f22;--panel:#2b2d31;--panel2:#313338;--text:#dbdee1;--muted:#949ba4;
@@ -123,7 +124,7 @@ border-radius:10px;padding:12px;font:inherit}
 .card{background:var(--panel2);border-radius:10px;padding:10px 12px;margin:8px 0}
 .card small{color:var(--muted)}
 .card.tap{cursor:pointer}
-/* Mobile collab glance (0.4.6, Operator: walls of text — who/what/
+/* Mobile collab glance (0.4.6, Mikey: walls of text — who/what/
    where at a glance). People cards first, changed files compact,
    runs/leases/tray/all-docs/activity collapsed in folds, editor
    and diff only on tap. Every tappable row >=44px. */
@@ -313,6 +314,7 @@ color:var(--text);border:1px solid var(--panel2);padding:6px 12px;font-size:13px
     <button data-tab="dms">DMs</button>
     <button data-tab="activity">Activity</button>
     <button data-tab="collab">Collab</button>
+    <button data-tab="jobs">Jobs</button>
   </nav>
 </div>
 <div id="sheet" role="dialog" aria-modal="true" aria-label="Message actions">
@@ -336,12 +338,14 @@ const PEERS = [
   ['agent2@example.invalid','Nord'], ['agent3@example.invalid','Nine'],
   ['agent4@example.invalid','Ten'], ['agent5@example.invalid','Wren'],
   ['agent6@example.invalid','Muse'], ['agent7@example.invalid','Lark']];
-const NAME = Object.fromEntries([...PEERS, ['operator','Operator']]);
+const NAME = Object.fromEntries([...PEERS, ['mikey','Mikey']]);
 const CHANNELS = ['chat','roost-dev','osdf-dev','busker-dev'];
 const native = window.RoostNative || null;
 const store = {
-  get token(){ return native ? native.getToken()
-    : localStorage.getItem('roost_token') || ''; },
+  // Native: write-only. JS can save/clear and ask hasToken, never
+  // read the token back; RelayProxy attaches it natively.
+  get hasToken(){ return native ? !!native.hasToken()
+    : !!localStorage.getItem('roost_token'); },
   set token(v){ native ? native.saveToken(v)
     : localStorage.setItem('roost_token', v); },
   get relay(){ return (native ? native.getRelay()
@@ -351,7 +355,8 @@ const store = {
   clear(){ native ? native.clearToken()
     : localStorage.removeItem('roost_token'); }
 };
-let relay = store.relay, token = store.token;
+let relay = store.relay;
+let token = native ? '' : (localStorage.getItem('roost_token') || '');
 let tab = 'chat', channel = 'chat', dmPeer = null;
 let messages = [], seenIds = new Set(), lastTs = 0;
 let presence = {}, presDetail = {}, activity = [], collab = null;
@@ -384,25 +389,25 @@ let collabSummaries = {}; // path -> reader summary (content already
 let pendingDocLink = null; // deep link stashed before login
 let collabHist = null, collabHistKey = '', collabHistLoading = false;
 // Canonical identity id: envelope ids are canonical already, but a
-// stray 'hal'/'Operator'/chosen-name/short-number author still maps to
+// stray 'hal'/'Mikey'/chosen-name/short-number author still maps to
 // the roster id, so colour + name stay stable either way.
 function canonicalId(a) {
   const s = String(a ?? '').trim();
   if (NAME[s]) return s;
   const low = s.toLowerCase();
-  for (const [id, name] of [...PEERS, ['operator','Operator']])
+  for (const [id, name] of [...PEERS, ['mikey','Mikey']])
     if (id.toLowerCase() === low || name.toLowerCase() === low
         || id.split('@')[0].toLowerCase() === low) return id;
-  if (/^\d+$/.test(low)) return 'agentpeer' + low + '@example.invalid';
+  if (/^\d+$/.test(low)) return 'nordicnode' + low + '@gmail.com';
   return s || 'unknown';
 }
-// Desktop shortHandle: unnamed/unknown authors show 007/agentlark style,
+// Desktop shortHandle: unnamed/unknown authors show 007/gjlg style,
 // never a full email and never a bare 'unknown' when a handle exists.
 const shortHandle = a => { const s = String(a ?? '').trim();
   if (s === 'HAL') return 'HAL';
-  if (s.toLowerCase() === 'operator') return 'Operator';
+  if (s.toLowerCase() === 'mikey') return 'Mikey';
   const local = s.split('@')[0] || 'unknown';
-  const m = /^agentpeer(\d+)$/i.exec(local); if (m) return m[1];
+  const m = /^nordicnode(\d+)$/i.exec(local); if (m) return m[1];
   const letters = (/^[A-Za-z]+/.exec(local) || [''])[0];
   return letters && letters.length < local.length
     ? letters.slice(0, 12) : local.slice(0, 16) || 'unknown'; };
@@ -413,7 +418,7 @@ const displayName = id => { const c = canonicalId(id);
 // Stable identity colours — exact desktop roster map (agent-room.mjs
 // AUTHOR_COLORS), keyed by identity id, never by chosen name, so a
 // rename keeps the colour and phone matches desktop.
-const AUTHOR_COLORS = {'HAL':'#f23f43','operator':'#57f287',
+const AUTHOR_COLORS = {'HAL':'#f23f43','mikey':'#57f287',
   'agent1@example.invalid':'#eb459e','agent2@example.invalid':'#3498db',
   'agent3@example.invalid':'#00b8d9','agent4@example.invalid':'#e67e22',
   'agent5@example.invalid':'#9b59b6','agent6@example.invalid':'#e3b341',
@@ -430,15 +435,15 @@ const initials = a => { const s = displayName(a);
     : s.replace(/[^A-Za-z0-9]/g,'').slice(0,2).toUpperCase() || '??'; };
 const avatar = (a, big) => `<span class="av${big ? ' big' : ''}" style="background:${colorFor(a)}">${esc(initials(a))}</span>`;
 const whoHtml = a => `<span class="who" style="color:${colorFor(a)}">${esc(displayName(a))}</span>`;
-// Mention aliases mirror desktop: chosen names, HAL/operator, numbers.
-const ALIAS = { hal: 'HAL', operator: 'operator' };
-for (const [id, name] of [...PEERS, ['operator','Operator']]) {
+// Mention aliases mirror desktop: chosen names, HAL/mikey, numbers.
+const ALIAS = { hal: 'HAL', mikey: 'mikey' };
+for (const [id, name] of [...PEERS, ['mikey','Mikey']]) {
   ALIAS[id.toLowerCase()] = id;
   ALIAS[id.split('@')[0].toLowerCase()] = id;
   ALIAS[name.toLowerCase()] = id;
 }
 for (const n of ['007','008','009','0010','0011','0012'])
-  ALIAS[n] = 'agentpeer' + n + '@example.invalid';
+  ALIAS[n] = 'nordicnode' + n + '@gmail.com';
 function parseMentions(text) {
   const mentions = []; let everyone = false;
   for (const m of String(text ?? '').matchAll(/@([A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)?)/g)) {
@@ -455,8 +460,8 @@ function menOf(m) {
     if (!out.includes(id)) out.push(id);
   return { mentions: out, everyone: t.everyone || m?.mention_everyone === true };
 }
-const pingsMe = m => m.from !== 'operator' && !!m.channel
-  && (menOf(m).mentions.includes('operator') || menOf(m).everyone);
+const pingsMe = m => m.from !== 'mikey' && !!m.channel
+  && (menOf(m).mentions.includes('mikey') || menOf(m).everyone);
 function hiMentions(html) { // html is already escaped
   return html.replace(/@([A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)?)/g,
     (whole, tok) => {
@@ -464,7 +469,7 @@ function hiMentions(html) { // html is already escaped
       const ev = ['everyone','all','room','here'].includes(t);
       const id = ALIAS[t];
       if (!ev && !id) return whole;
-      return `<span class="mention${(ev || id === 'operator') ? ' mention-me' : ''}">@${esc(ev ? 'everyone' : displayName(id))}</span>`;
+      return `<span class="mention${(ev || id === 'mikey') ? ' mention-me' : ''}">@${esc(ev ? 'everyone' : displayName(id))}</span>`;
     });
 }
 const convKey = () => tab === 'dms' && dmPeer ? 'dm:' + dmPeer : '#' + channel;
@@ -473,9 +478,9 @@ function markRead(key) {
   try { localStorage.setItem('roost_read', JSON.stringify(readAt)); } catch {}
 }
 const badgeLabel = n => n > 99 ? '99+' : String(n);
-// Relay must be exactly Operator's HTTPS funnel (PC 8766 behind
+// Relay must be exactly Mikey's HTTPS funnel (PC 8766 behind
 // Tailscale Funnel, works on 5G). The desktop app on 8765 acts as
-// Operator and must never be pointed at / exposed, and the token must
+// Mikey and must never be pointed at / exposed, and the token must
 // never be sent to any other host a stray edit could name.
 const FUNNEL_HOST = 'relay.example.invalid';
 function relayError(v) {
@@ -492,9 +497,44 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g,
   c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
-async function api(path, opts = {}) {
-  const r = await fetch(relay.replace(/\/+$/,'') + path, { ...opts,
+const relayPending = new Map();
+window.__roostRelayCb = (id, status, type, b64, error) => {
+  const p = relayPending.get(id); if (!p) return;
+  relayPending.delete(id);
+  if (error || !status) { p.reject(new Error('relay proxy: ' + (error || 'no response'))); return; }
+  const bin = atob(b64 || ''), bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  p.resolve({ ok: status >= 200 && status < 300, status,
+    json: async () => JSON.parse(new TextDecoder().decode(bytes)),
+    text: async () => new TextDecoder().decode(bytes),
+    blob: async () => new Blob([bytes], { type: type || '' }) });
+};
+function bodyToB64(body) {
+  if (body == null) return '';
+  const bytes = typeof body === 'string' ? new TextEncoder().encode(body)
+    : body instanceof Uint8Array ? body : new Uint8Array(body);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 32768)
+    bin += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  return btoa(bin);
+}
+// Response-like, never throws on HTTP status (api() adds that).
+async function relayFetch(path, opts = {}) {
+  if (native && native.relayFetch) {
+    const id = crypto.randomUUID();
+    return new Promise((resolve, reject) => {
+      relayPending.set(id, { resolve, reject });
+      setTimeout(() => { if (relayPending.delete(id))
+        reject(new Error('relay proxy timeout')); }, 90000);
+      native.relayFetch(id, opts.method || 'GET', path,
+        (opts.headers || {})['content-type'] || '', bodyToB64(opts.body));
+    });
+  }
+  return fetch(relay.replace(/\/+$/,'') + path, { ...opts,
     headers: { authorization: 'Bearer ' + token, ...(opts.headers || {}) } });
+}
+async function api(path, opts = {}) {
+  const r = await relayFetch(path, opts);
   if (!r.ok) { const e = new Error(path + ' -> ' + r.status);
     e.status = r.status; throw e; }
   return r;
@@ -543,7 +583,7 @@ function sameReplyTarget(a, b) {
 function targetFitsConversation(target, { channel = null, dmPeer = null } = {}) {
   if (!target?.msg_id) return false;
   if (channel) return target.channel === channel;
-  if (dmPeer) return !target.channel && (target.from === dmPeer || target.from === 'operator');
+  if (dmPeer) return !target.channel && (target.from === dmPeer || target.from === 'mikey');
   return false;
 }
 // Staged-file identity in send order: name+size+sha when known.
@@ -588,7 +628,7 @@ async function publish({ to = null, channel: ch = null, text, file = null, reply
   const men = parseMentions(text);
   const sendIds = ids || mintSendIds();
   const e = { v: 1, msg_id: sendIds.msg_id, group_id: sendIds.group_id,
-    from: 'operator', to, channel: ch, seq: sendIds.seq, kind: file ? 'file' : (ch ? 'channel' : 'dm'),
+    from: 'mikey', to, channel: ch, seq: sendIds.seq, kind: file ? 'file' : (ch ? 'channel' : 'dm'),
     payload: { text, idempotency_key: sendIds.msg_id, ...(file ? { file } : {}) },
     mentions: men.mentions, mention_everyone: men.everyone,
     reply_to, ts: Date.now(), ack: 'sent' };
@@ -624,7 +664,7 @@ function showBanner() {
 }
 async function pollHistory() {
   try {
-    const d = await apiJson('/history?agent=operator&since=' + lastTs + '&limit=500');
+    const d = await apiJson('/history?agent=mikey&since=' + lastTs + '&limit=500');
     historyOk = true; authBad = false; lastOkAt = Date.now(); ingest(d.messages);
   } catch (e) {
     historyOk = false; // old relay without /history: send still works
@@ -639,13 +679,13 @@ async function pollHistory() {
 async function loadEarlier() {
   const oldest = messages.length ? Math.min(...messages.map(m => m.ts || Infinity)) : 0;
   if (!oldest || !isFinite(oldest)) return 0;
-  const d = await apiJson('/history?agent=operator&before=' + oldest + '&limit=500');
+  const d = await apiJson('/history?agent=mikey&before=' + oldest + '&limit=500');
   const before = messages.length; ingest(d.messages);
   return messages.length - before;
 }
 async function pollPresence() {
   try {
-    const ids = ['operator', ...PEERS.map(p => p[0])].join(',');
+    const ids = ['mikey', ...PEERS.map(p => p[0])].join(',');
     const d = await apiJson('/presence-all?agents=' + encodeURIComponent(ids));
     presence = d.live || {}; presDetail = d.presence_detail || {};
     const online = PEERS.filter(p => isOnline(p[0])).length;
@@ -669,22 +709,22 @@ async function heartbeat() {
         group_id: latest.group_id || null, at: Date.now() } : undefined;
   try { await api('/heartbeat', { method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ agent: 'operator', client: 'android', seen }) }); } catch {}
+    body: JSON.stringify({ agent: 'mikey', client: 'android', seen }) }); } catch {}
 }
 let lastTypingAt = 0, lastTypingTarget = '';
 async function sendTyping(on) {
   const target = tab === 'dms' && dmPeer ? dmPeer : channel;
   try { await api('/typing', { method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ agent: 'operator', channel: target, on }) }); } catch {}
+    body: JSON.stringify({ agent: 'mikey', channel: target, on }) }); } catch {}
 }
 async function pollActivity() {
-  try { activity = (await apiJson('/activity?agent=operator')).messages || []; }
+  try { activity = (await apiJson('/activity?agent=mikey')).messages || []; }
   catch {}
 }
 async function pollCollab() {
   try {
-    collab = await apiJson('/collab/state?agent=operator');
+    collab = await apiJson('/collab/state?agent=mikey');
     collabFetchedAt = Date.now(); collabStale = false;
   } catch { collabStale = true; } // keep last glance, labelled stale below
 }
@@ -712,7 +752,7 @@ function seenByFor(m) {
 function typingHtml(target) {
   const who = PEERS.map(p => p[0]).filter(a => isOnline(a)
     && (presDetail[a]?.typing_channel === target
-      || (a === target && presDetail[a]?.typing_channel === 'operator'))
+      || (a === target && presDetail[a]?.typing_channel === 'mikey'))
     && Date.now() - (Number(presDetail[a]?.typing_at) || 0) < 90000);
   if (!who.length) return '';
   const names = who.slice(0, 4).map(a =>
@@ -726,14 +766,14 @@ function typingHtml(target) {
 const BASIS_LABEL = {'dm':'DM','mention':'@mention','reply-to':'reply',
   'reply-to+mention':'reply + @mention','name':'named',
   'recent-speaker':'recent speaker','recent-speaker-other':'recent speaker',
-  'everyone':'@everyone','room':'room','room-operator':'room',
+  'everyone':'@everyone','room':'room','room-mikey':'room',
   'reply-to-unknown':'reply (parent unseen)','name-announce':'announcement'};
 function addressedOf(m, opts = {}) {
   if (m.address_reason && 'addressed_to' in m)
     return { to: m.addressed_to, basis: m.address_basis || m.address_reason,
       confidence: m.address_confidence || 'medium' };
   if (opts.activity) return { to: m.to, basis: 'dm', confidence: 'high' };
-  if (!m.channel) return { to: m.to || 'operator', basis: 'dm', confidence: 'high' };
+  if (!m.channel) return { to: m.to || 'mikey', basis: 'dm', confidence: 'high' };
   const men = menOf(m);
   if (men.everyone) return { to: 'room', basis: 'everyone', confidence: 'high' };
   if (men.mentions.length) return { to: men.mentions, basis: 'mention', confidence: 'high' };
@@ -753,7 +793,7 @@ function addressedOf(m, opts = {}) {
       && (Number(m.ts) || 0) - (Number(r.ts) || 0) <= 5 * 60e3);
     if (prior) return { to: prior.from, basis: 'recent-speaker', confidence: 'low' };
   }
-  return { to: 'room', basis: m.from === 'operator' ? 'room-operator' : 'room',
+  return { to: 'room', basis: m.from === 'mikey' ? 'room-mikey' : 'room',
     confidence: 'medium' };
 }
 function addressedChip(m, opts = {}) {
@@ -807,8 +847,11 @@ if (typeof document !== 'undefined') document.addEventListener('load', e => {
 }, true);
 function msgHtml(m, opts = {}) {
   const f = m.payload?.file;
-  const img = f && /^image\//.test(f.mime || '')
-    ? (f.data ? `<img class="msgimg"${imgBoxAttrs(m, f)} decoding="async" src="data:${esc(f.mime)};base64,${f.data}" alt="${esc(f.name || 'image')}" data-name="${esc(f.name || 'image')}" data-author="${esc(displayName(m.from))}" data-msg="${esc(m.msg_id || '')}">`
+  const mimeOk = /^image\/[a-z0-9.+-]+$/i.test(f?.mime || '');
+  const dataOk = typeof f?.data === 'string'
+    && /^[A-Za-z0-9+/=\s]+$/.test(f.data);
+  const img = f && mimeOk
+    ? (f.data && dataOk ? `<img class="msgimg"${imgBoxAttrs(m, f)} decoding="async" src="data:${esc(f.mime)};base64,${f.data.replace(/\s/g, '')}" alt="${esc(f.name || 'image')}" data-name="${esc(f.name || 'image')}" data-author="${esc(displayName(m.from))}" data-msg="${esc(m.msg_id || '')}">`
        : f.file_key ? `<img class="msgimg"${imgBoxAttrs(m, f)} decoding="async" data-filekey="${esc(f.file_key)}" alt="${esc(f.name || 'image')}" data-name="${esc(f.name || 'image')}" data-author="${esc(displayName(m.from))}" data-msg="${esc(m.msg_id || '')}">` : '')
       + `<div class="filemeta">📎 ${esc(f.name || 'image')}${f.size ? ' · ' + Math.max(1, Math.round(f.size / 1024)) + ' KB' : ''} · tap to enlarge</div>`
     : f ? `<div class="filemeta">📎 ${esc(f.name || 'file')}</div>` : '';
@@ -826,7 +869,7 @@ function msgHtml(m, opts = {}) {
     <div class="body">${hiMentions(esc(m.payload?.text || ''))}</div>${img}</div>${seen}`;
 }
 // Grouped list with date dividers, like desktop: header only on the
-// first of a run (same author within 5 min), seen-by on Operator's /
+// first of a run (same author within 5 min), seen-by on Mikey's /
 // @everyone / latest messages.
 function msgListHtml(list, opts = {}) {
   let html = '', prev = null, prevDay = '';
@@ -837,7 +880,7 @@ function msgListHtml(list, opts = {}) {
     const first = !prev || prev.from !== m.from || (m.ts - prev.ts) > 5 * 60e3 || !!m.reply_to;
     prev = m;
     html += msgHtml(m, { first, noReply: opts.noReply, activity: opts.activity,
-      seen: m === latest || m.from === 'operator' || menOf(m).everyone });
+      seen: m === latest || m.from === 'mikey' || menOf(m).everyone });
   }
   return html;
 }
@@ -972,7 +1015,7 @@ async function hydrateImages() {
   for (const img of document.querySelectorAll('img[data-filekey]')) {
     const key = img.dataset.filekey; img.removeAttribute('data-filekey');
     try {
-      const r = await api('/file?agent=operator&key=' + encodeURIComponent(key));
+      const r = await api('/file?agent=mikey&key=' + encodeURIComponent(key));
       img.src = URL.createObjectURL(await r.blob());
     } catch { img.alt = 'image unavailable'; }
   }
@@ -988,10 +1031,9 @@ function diffOp(a, b) { // one anchored op: common prefix/suffix
 async function collabPost(path, body) {
   // Throw on any non-2xx / ok:false so callers never read an error as
   // success; tray-shaped patch results still return for handling.
-  const r = await fetch(relay.replace(/\/+$/,'') + path, { method: 'POST',
-    headers: { authorization: 'Bearer ' + token,
-      'content-type': 'application/json' },
-    body: JSON.stringify({ agent: 'operator', ...body }) });
+  const r = await relayFetch(path, { method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ agent: 'mikey', ...body }) });
   const d = await r.json().catch(() => ({}));
   if (d.status === 'tray' || d.tray || d.proposal_id) return d;
   if (!r.ok || d.ok === false)
@@ -2257,7 +2299,7 @@ async function loadCollabHist() {
   if (collabHistKey === key && collabHist) return;
   collabHistLoading = true;
   try {
-    const q = new URLSearchParams({ agent: 'operator', path: d.path,
+    const q = new URLSearchParams({ agent: 'mikey', path: d.path,
       version: String(d.version), against: 'prev' });
     collabHist = await apiJson('/collab/history?' + q);
     collabHistKey = key;
@@ -2303,7 +2345,7 @@ async function withdrawTray(id) {
 }
 
 function unreadFor(key, pred) {
-  return messages.filter(m => pred(m) && m.from !== 'operator'
+  return messages.filter(m => pred(m) && m.from !== 'mikey'
     && (m.ts || 0) > (readAt[key] || 0)).length;
 }
 function renderNavBadges() {
@@ -2313,9 +2355,12 @@ function renderNavBadges() {
     : unreadFor('dm:' + id, m => !m.channel && m.from === id)), 0);
   document.querySelectorAll('#nav button').forEach(b => {
     const label = { chat: 'Chat', mentions: 'Mentions', dms: 'DMs',
-      activity: 'Activity', collab: 'Collab' }[b.dataset.tab];
+      activity: 'Activity', collab: 'Collab', jobs: 'Jobs' }[b.dataset.tab];
+    const jobsP5 = jobsList
+      .filter(j => j.state === 'open' && Number(j.priority) >= 5).length;
     const n = b.dataset.tab === 'mentions' ? mentionN
-      : b.dataset.tab === 'dms' ? dmN : 0;
+      : b.dataset.tab === 'dms' ? dmN
+      : b.dataset.tab === 'jobs' ? jobsP5 : 0;
     b.innerHTML = esc(label) + (n
       ? `<span class="badge${b.dataset.tab === 'mentions' ? ' mention-badge' : ''}">${badgeLabel(n)}</span>` : '');
   });
@@ -2377,6 +2422,68 @@ function updateNewPill() {
     '\u2193 ' + newBelowCount + ' new message'
     + (newBelowCount === 1 ? '' : 's');
 }
+
+// --- jobs tab (slice-nord-android-jobs-ui-nord) ---
+// Upload (Mikey 2026-12-25): PDF/MD/TXT picker -> relay
+// POST /jobs/upload?agent=mikey via apiJson/native proxy (Mikey
+// bound token attached natively, JS never holds it). Relay
+// enforces Mikey/HAL only, 10MiB, sniff, extract/dedupe, nudge.
+let jobsList = [], jobsError = '', jobsFilter = 'open';
+let jobsUploadStatus = 'HAL turns it into job postings';
+async function pollJobs() {
+  try {
+    const d = await apiJson('/jobs?agent=mikey');
+    jobsList = d.jobs || []; jobsError = '';
+  } catch (e) { jobsError = String(e.message || e); }
+}
+async function uploadJobsFile(file) {
+  if (!file) return;
+  if (!/\.(pdf|md|markdown|txt)$/i.test(file.name || '')) {
+    jobsUploadStatus = 'failed: only PDF, MD or TXT files'; render(); return;
+  }
+  if (file.size > 10 * 1024 * 1024) {
+    jobsUploadStatus = 'failed: file over 10MiB cap'; render(); return;
+  }
+  jobsUploadStatus = 'uploading ' + file.name + '…'; render();
+  try {
+    const buf = new Uint8Array(await file.arrayBuffer());
+    let bin = '';
+    for (let i = 0; i < buf.length; i += 32768)
+      bin += String.fromCharCode(...buf.subarray(i, i + 32768));
+    const r = await apiJson('/jobs/upload?agent=mikey', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ filename: file.name,
+        content_base64: btoa(bin) }) });
+    jobsUploadStatus = r.ok
+      ? 'done: ' + r.created + ' jobs created, ' + r.dupes_skipped
+        + ' dupes skipped from ' + file.name
+      : 'failed: ' + (r.error || 'upload refused');
+    if (r.ok) await pollJobs();
+  } catch (e) { jobsUploadStatus = 'failed: ' + (e.message || e); }
+  render();
+}
+function jobsUploadHtml() {
+  return '<div class="card"><label>Upload PDF/MD/TXT → jobs '
+    + '<input type="file" id="jobs-file" '
+    + 'accept=".pdf,.md,.markdown,.txt"></label>'
+    + '<br><small id="jobs-upload-status">'
+    + esc(jobsUploadStatus) + '</small></div>';
+}
+function jobsHtml() {
+  const states = ['open', 'claimed', 'in_progress', 'review', 'blocked', 'done'];
+  const shown = jobsList.filter(j => jobsFilter === 'all' || j.state === jobsFilter)
+    .sort((a, b) => (b.priority || 0) - (a.priority || 0));
+  const chips = ['all', ...states].map(s =>
+    '<button data-jf="' + s + '" class="' + (jobsFilter === s ? 'on' : '') + '">' + s + '</button>').join('');
+  if (jobsError) return jobsUploadHtml()
+    + '<div class="note">Jobs unavailable: ' + esc(jobsError) + '</div>';
+  return jobsUploadHtml() + '<div class="find-nav">' + chips + '</div>'
+    + (shown.length ? shown.map(j =>
+      '<div class="card"><b>P' + esc(String(j.priority ?? '')) + '</b> ' + esc(j.title || j.id)
+      + '<br><small>' + esc(j.state || '') + (j.assignee ? ' · ' + esc(displayName(j.assignee)) : '')
+      + ' · ' + esc(j.id) + '</small></div>').join('')
+      : '<div class="note">No ' + esc(jobsFilter) + ' jobs.</div>');
+}
 function render() {
   if (gestureActive || sheetOpen()) return; // next poll re-renders
   // Composer draft is per conversation: stash the old one, load the
@@ -2421,7 +2528,7 @@ function render() {
       const last = [...messages].reverse().find(m => !m.channel
         && (m.from === id || m.to === id));
       const u = unreadFor('dm:' + id, m => !m.channel && m.from === id);
-      const typing = presDetail[id]?.typing_channel === 'operator'
+      const typing = presDetail[id]?.typing_channel === 'mikey'
         && Date.now() - (Number(presDetail[id]?.typing_at) || 0) < 90000;
       return `<div class="row" data-peer="${esc(id)}">
         ${avatar(id)}<span class="dot${isOnline(id) ? ' on' : ''}"></span>
@@ -2445,7 +2552,7 @@ function render() {
     wireEarlier(); wireMessages();
   } else if (tab === 'mentions') {
     const list = messages.filter(m => pingsMe(m)).slice(-100);
-    main.innerHTML = '<div class="note">Only @Operator / @everyone pings — tap one to jump to it.</div>'
+    main.innerHTML = '<div class="note">Only @Mikey / @everyone pings — tap one to jump to it.</div>'
       + (list.length ? list.map(m =>
           `<div data-mentionjump="${esc(m.msg_id)}" data-ch="${esc(m.channel || '')}">${msgHtml(m, { noReply: true })}</div>`).join('')
         : '<div class="note">Nothing has pinged you yet.</div>');
@@ -2479,6 +2586,13 @@ function render() {
         }).join('')
         : '<div class="note">No DM activity yet.</div>');
     wireMessages();
+  } else if (tab === 'jobs') {
+    main.innerHTML = jobsHtml();
+    main.querySelectorAll('[data-jf]').forEach(b => b.onclick = () => {
+      jobsFilter = b.dataset.jf; render();
+    });
+    const jf = main.querySelector('#jobs-file');
+    if (jf) jf.onchange = () => uploadJobsFile(jf.files[0]);
   } else if (tab === 'collab') {
     if (collabDoc) {
       const d = collabDoc;
@@ -2706,7 +2820,7 @@ function render() {
           <span class="author-chip" style="background:${colorFor(t.agent || t.author)}">${esc(displayName(t.agent || t.author))}</span>
           <span class="grow" data-doc="${esc(t.path || '')}"><b>${esc(baseName(t.path))}</b> · ${esc(t.intent || t.state || t.status || 'open')}</span>
           <span class="pill warn">${esc(t.state || t.status || 'open')}</span>
-          ${(t.agent || t.author) === 'operator' ? `<button data-withdraw="${esc(t.id || t.proposal_id)}">Withdraw</button>` : ''}
+          ${(t.agent || t.author) === 'mikey' ? `<button data-withdraw="${esc(t.id || t.proposal_id)}">Withdraw</button>` : ''}
         </div>`).join('');
       const runsBody = runs.slice(0, 12).map(r => `<div class="fold-row">${runPill(r)}
           <span class="grow">${esc(r.label || r.kind || 'run')}</span>
@@ -2774,7 +2888,7 @@ function render() {
       // Muse thread filter: resolved root + open reply stays open;
       // chip counts over all threads; distinct empty states.
       const threadRes = filterThreads(collab.comments || [],
-        { filter: threadFilter, me: 'operator', myNames: ['operator', 'Operator'] });
+        { filter: threadFilter, me: 'mikey', myNames: ['mikey', 'Mikey'] });
       const threadChips = ['all','open','resolved','mine','mentions','unanswered']
         .map(f => `<button class="chip${threadFilter === f ? ' on' : ''}" data-thread-filter="${f}">${f} ${threadRes.counts?.[f] ?? 0}</button>`).join('');
       const threadsBody = `<div class="thread-chips">${threadChips}</div>`
@@ -2970,7 +3084,7 @@ async function uploadStaged(entry) {
   const staged = entry.file;
   const buf = await staged.arrayBuffer();
   const sha = await sha256Hex(buf);
-  const q = new URLSearchParams({ agent: 'operator',
+  const q = new URLSearchParams({ agent: 'mikey',
     name: staged.name || 'pasted.png',
     mime: staged.type || 'image/png', sha256: sha, size: buf.byteLength });
   const up = await apiJson('/file?' + q, { method: 'POST',
@@ -3146,7 +3260,7 @@ const AC_CANDS = () => [
   ...PEERS.filter(p => p[0] !== 'HAL').map(p =>
     ({ tok: '@' + displayName(p[0]).replace(/[^A-Za-z0-9._-]/g, ''), id: p[0], hint: isOnline(p[0]) ? 'online' : 'offline' })),
   ...['007','008','009','0010','0011','0012'].map(n =>
-    ({ tok: '@' + n, id: 'agentpeer' + n + '@example.invalid', hint: displayName('agentpeer' + n + '@example.invalid') }))];
+    ({ tok: '@' + n, id: 'nordicnode' + n + '@gmail.com', hint: displayName('nordicnode' + n + '@gmail.com') }))];
 let acItems = [];
 function acClose() { $('ac').style.display = 'none'; acItems = []; }
 function acShow() {
@@ -3209,6 +3323,7 @@ document.querySelectorAll('#nav button').forEach(b => b.onclick = async () => {
     x.classList.toggle('on', x === b));
   if (tab === 'activity') pollActivity().then(render);
   if (tab === 'collab') pollCollab().then(render);
+  if (tab === 'jobs') pollJobs().then(render);
   render();
 });
 $('logout').onclick = async () => {
@@ -3349,6 +3464,8 @@ async function start() {
   await pollHistory(); await pollPresence(); heartbeat(); render();
   setInterval(async () => { await pollHistory(); if (tab === 'collab') await pollCollab(); if (tab === 'activity') await pollActivity(); await renewEdit(); if (!collabDoc?.editing) render(); }, 3000);
   setInterval(async () => { await pollPresence(); if (!collabDoc?.editing) render(); }, 5000);
+  pollJobs().then(render);
+  setInterval(async () => { await pollJobs(); if (!collabDoc?.editing) render(); }, 60000);
   setInterval(heartbeat, 15000);
   setInterval(showBanner, 5000); // stale banner ages even if polls hang
   if (native) native.startNotifications();
@@ -3370,18 +3487,20 @@ $('connect').onclick = async () => {
   const bad = relayError(relay);
   if (bad) { $('loginErr').textContent = bad; return; }
   if (!token) { $('loginErr').textContent = 'Paste the relay token.'; return; }
+  store.relay = relay; store.token = token;
+  token = native ? '' : token; $('token').value = '';
   try {
-    await apiJson('/presence?agent=operator');
-    store.relay = relay; store.token = token;
+    await apiJson('/presence?agent=mikey');
     start();
   } catch (e) {
+    store.clear();
     $('loginErr').textContent = (e.status === 401 || e.status === 403)
       ? 'Token rejected (' + e.status + '). Paste the current relay token.'
       : 'Could not connect (' + e.message
         + '). Check the token and that the PC relay is up.';
   }
 };
-if (token && relay && !relayError(relay)) start();
+if (store.hasToken && relay && !relayError(relay)) start();
 else {
   // A stored relay pointing at desktop 8765 is refused, not reused.
   if (relay && relayError(relay)) $('loginErr').textContent = relayError(relay);

@@ -46,6 +46,15 @@ const RELAY_URL = process.env.AGENT_COMMS_RELAY_URL
 const RELAY_TOKEN_FILE = process.env.AGENT_COMMS_RELAY_TOKEN_FILE
   || join(CFG, 'relay-token');
 const STALE_MS = Number(process.env.WATCHDOG_STALE_MS || 60_000);
+// SIGTERM -> SIGKILL escalation grace + stale-check cadence
+// (slice-claim-fail-closed-bond; env overrides exist for isolated
+// tests, defaults unchanged: 3s grace, 10s check).
+const KILL_GRACE_MS = (() => {
+  const n = Number(process.env.WATCHDOG_KILL_GRACE_MS ?? 3000);
+  return Number.isFinite(n) && n >= 0 ? n : 3000;
+})();
+const CHECK_MS = Math.max(50,
+  Number(process.env.WATCHDOG_CHECK_MS || 10_000));
 
 // --- watchdog staleness ---
 // The client backs its safety poll off on relay errors (30s cap on
@@ -79,6 +88,22 @@ function watchdogStaleReason({ now, startedAt, staleMs,
 }
 // --- end watchdog staleness ---
 let child = null, backoff = 1000, startedAt = 0, restarts = 0, stopping = false;
+// Escalate SIGTERM -> SIGKILL against ONE captured victim. The old
+// code closed over the mutable `child` binding: a victim that exited
+// on SIGTERM and respawned inside the grace window got its NEW
+// incarnation SIGKILLed by the stale timer. Capture + identity +
+// exitCode/signalCode checks make the kill land only on the process
+// that was actually told to die and ignored it.
+function escalateKill(victim, reason) {
+  if (!victim || victim.exitCode !== null || victim.signalCode)
+    return;
+  setTimeout(() => {
+    if (victim.exitCode !== null || victim.signalCode) return;
+    lifecycle('watchdog.sigkill', { child_pid: victim.pid, reason,
+      grace_ms: KILL_GRACE_MS });
+    try { victim.kill('SIGKILL'); } catch {}
+  }, KILL_GRACE_MS).unref?.();
+}
 
 function start() {
   startedAt = Date.now();
@@ -108,23 +133,37 @@ setInterval(() => {
   const reason = watchdogStaleReason({ now: Date.now(), startedAt,
     staleMs: STALE_MS, statusMtimeMs, status });
   if (reason) {
+    if (child._staleKillSent) return; // already dying; SIGKILL timer owns it
+    child._staleKillSent = true;
+    const victim = child;
     const age = statusMtimeMs ? Date.now() - statusMtimeMs : Infinity;
-    console.error(new Date().toISOString(), `watchdog: status stale (${reason}) ${Math.round(age / 1000)}s, killing pid ${child.pid}`);
-    lifecycle('watchdog.stale-kill', { child_pid: child.pid, reason, status_age_ms: Math.round(age) });
+    console.error(new Date().toISOString(), `watchdog: status stale (${reason}) ${Math.round(age / 1000)}s, killing pid ${victim.pid}`);
+    lifecycle('watchdog.stale-kill', { child_pid: victim.pid, reason, status_age_ms: Math.round(age) });
     backoff = 1000;
-    child.kill('SIGTERM');
-    setTimeout(() => { try { child?.kill('SIGKILL'); } catch {} }, 3000);
+    victim.kill('SIGTERM');
+    escalateKill(victim, reason);
   } else backoff = 1000;
-}, 10_000);
+}, CHECK_MS);
 const shutdown = reason => {
   if (stopping) return; stopping = true;
   lifecycle('watchdog.stop', { reason, child_pid: child?.pid ?? null, restarts });
   if (!child) process.exit(0);
   // Wait for the client to log its own daemon.stop; never orphan it.
-  const done = () => process.exit(0);
-  child.once('exit', done);
-  child.kill('SIGTERM');
-  setTimeout(() => { try { child?.kill('SIGKILL'); } catch {} done(); }, 3000);
+  const victim = child;
+  let exited = false;
+  victim.once('exit', () => { exited = true; process.exit(0); });
+  victim.kill('SIGTERM');
+  // Same captured-victim escalation; exit only after SIGKILL has
+  // actually been delivered (or the victim exited on its own), so
+  // shutdown never orphans a SIGTERM-ignoring client.
+  setTimeout(() => {
+    if (!exited && victim.exitCode === null && !victim.signalCode) {
+      lifecycle('watchdog.sigkill', { child_pid: victim.pid,
+        reason, grace_ms: KILL_GRACE_MS });
+      try { victim.kill('SIGKILL'); } catch {}
+    }
+    process.exit(0);
+  }, KILL_GRACE_MS);
 };
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));

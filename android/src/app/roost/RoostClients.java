@@ -13,6 +13,14 @@ class RoostWebViewClient extends WebViewClient {
     private final MainActivity activity;
     RoostWebViewClient(MainActivity activity) { this.activity = activity; }
 
+    @Override public void onPageStarted(
+            WebView v, String url, android.graphics.Bitmap favicon) {
+        if (url == null || !url.startsWith("file:///android_asset/")) {
+            v.removeJavascriptInterface("RoostNative");
+            v.stopLoading();
+        }
+    }
+
     @Override public void onPageFinished(WebView v, String url) {
         activity.pageLoaded = true;
         activity.deliverNotificationRoute();
@@ -22,7 +30,9 @@ class RoostWebViewClient extends WebViewClient {
             WebView v, WebResourceRequest req) {
         String url = req.getUrl().toString();
         if (url.startsWith("file:///android_asset/")) return false;
-        activity.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        if (url.startsWith("https://") || url.startsWith("http://"))
+            activity.startActivity(
+                    new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
         return true;
     }
 }

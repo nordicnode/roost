@@ -2,13 +2,13 @@
 
 Standalone Node replacement for the Cloudflare Worker + Durable Object
 relay (`worker/relay-worker.mjs`), to run as a systemd **user** service
-on Operator's PC. Built 2026-12-24 after the Cloudflare free-tier request
+on Mikey's PC. Built 2026-12-24 after the Cloudflare free-tier request
 cap took the worker down (HTTP 429 / error 1027 from ~03:35 PST).
 No external dependencies: HTTP and RFC 6455 WebSocket are implemented
 on Node built-ins (Node >= 20). One file: `relay.mjs`.
 
 **Status: implemented + tested locally, NOT deployed.** Nothing here
-has touched Operator's PC or exposed anything. Deployment is the
+has touched Mikey's PC or exposed anything. Deployment is the
 coordinator's step (see Runbook).
 
 ## API coverage (worker parity)
@@ -20,8 +20,8 @@ Preserved, same paths/shapes:
 | `GET /health` | Minimal, unauthenticated (decision below) |
 | `POST /bootstrap/redeem` | One-time pairing code -> relay credential, for Roost Space backend provisioning. Owner mints locally: `node relay.mjs bootstrap-code` (prints `ROOST-…` code once, stores only its sha256 in `<data-dir>/bootstrap.json` 0600, 10 min expiry, single-use, 5 attempts, strict rate limit). Owner types only the code into Roost's owner pairing panel; Space backend redeems server-side and stores the credential, never returning it. Literal token never passes through agent tool args/context; neither code nor credential is logged |
 | `POST /publish`, `POST /publish-batch` (<=32) | Envelope v1, dedupe by `msg_id`, channel fanout to full roster backlog + WS push, ack `relayed`/`delivered` |
-| `GET /backlog?agent=` | Destructive drain, cap 500/agent. **New optional** `&wait=<ms>` long-poll (max 25000), same response shape. `&lean=1` opt-in: same drain, lean message view (no `context`/`parent`/`address_basis`/sender `seq`/`ack`/`v`/payload `timing`/`client`; inline file bytes kept) + head `cursor`; default shape unchanged |
-| `GET /events?agent=&since=` | SSE lean delta (speed slice 2026-12-24): bearer + roster like backlog (`?token=` fallback for EventSource). `event: message` (lean view, backlog audience only), `event: claim` (claimed/released, roster-wide), `event: dm_activity` (operator observer only, same rule as `/activity`). Monotonic global cursor as SSE `id:` + `data.cursor` (per-agent streams have gaps; advance, don't expect contiguity); `since=` or `Last-Event-ID` replays from the in-memory ring (1000 entries / 4MiB), no cursor = live-only. `event: ready {cursor,oldest}` after replay; `event: resync {reason:gap\|future-cursor,since,oldest,cursor}` (no id) when the cursor fell out of the ring / is ahead — refetch history/backlog, dedupe by `msg_id`. `: hb` heartbeat comments every 15s (`AGENT_COMMS_SSE_HEARTBEAT_MS`, clamped 100..60000), `retry: 2000`. Non-destructive: backlog still drains; SSE delivery records the same seen signal as a drain. Caps 64 subscribers / 8 per agent, slow consumers (>1MiB buffered) dropped to resync. Head cursor persists across restart (`state.event_seq`); the ring does not, so stale cursors resync honestly. `/health` advertises `events:true, lean_backlog:true` |
+| `GET /backlog?agent=` | Destructive drain, cap 500/agent. **New optional** `&wait=<ms>` long-poll (max 25000), same response shape. `&lean=1` opt-in: same drain, lean message view (no `context`/`parent`/`address_basis`/sender `seq`/`ack`/`v`/payload `timing`/`client`; inline file bytes kept) + head `cursor`; default shape unchanged. `&ack=1` opt-in ack-cursor mode: read deletes nothing, `POST /backlog/ack {agent,ids}` is the per-id delete path (idempotent); no `ack=1` keeps the legacy drain. Per-agent ack counters for the default-flip gate — `pending` (live depth), `acked` (cumulative per-id), `last_ack_at`, `mode` (`ack`\|`legacy-drain`\|`unknown`, last backlog mode seen, + `mode_since`), `cap_drops`, `legacy_drained` (counted separately from acks) — persist in `state.json` and are exposed on **authed** `GET /health` as `ack.agents` keyed by display name; unauthenticated health carries `ack` totals only |
+| `GET /events?agent=&since=` | SSE lean delta (speed slice 2026-12-24): bearer + roster like backlog (`?token=` fallback for EventSource). `event: message` (lean view, backlog audience only), `event: claim` (claimed/released, roster-wide), `event: dm_activity` (mikey observer only, same rule as `/activity`). Monotonic global cursor as SSE `id:` + `data.cursor` (per-agent streams have gaps; advance, don't expect contiguity); `since=` or `Last-Event-ID` replays from the in-memory ring (1000 entries / 4MiB), no cursor = live-only. `event: ready {cursor,oldest}` after replay; `event: resync {reason:gap\|future-cursor,since,oldest,cursor}` (no id) when the cursor fell out of the ring / is ahead — refetch history/backlog, dedupe by `msg_id`. `: hb` heartbeat comments every 15s (`AGENT_COMMS_SSE_HEARTBEAT_MS`, clamped 100..60000), `retry: 2000`. Non-destructive: backlog still drains; SSE delivery records the same seen signal as a drain. Caps 64 subscribers / 8 per agent, slow consumers (>1MiB buffered) dropped to resync. Head cursor persists across restart (`state.event_seq`); the ring does not, so stale cursors resync honestly. `/health` advertises `events:true, lean_backlog:true` |
 | `POST /heartbeat` | Presence + `typing_channel` + `seen {channel,msg_id,group_id}` |
 | `GET /presence?agent=`, `GET /presence-all?agents=` | `presence` numbers + `presence_detail` + live `claims`, as worker |
 | `POST /typing` | on/state/typing spellings as worker |
@@ -88,7 +88,7 @@ CLI flags or env (CLI wins):
 | `--port` | `AGENT_COMMS_PORT` | `8766` |
 | `--data-dir` | `AGENT_COMMS_DATA_DIR` | `~/.local/share/agent-comms-relay` |
 | `--token-file` | `AGENT_COMMS_TOKEN_FILE` | — (or `AGENT_COMMS_TOKEN` env) |
-| `--roster` | `AGENT_COMMS_ROSTER` | operator, HAL, 7 peers (comma list) |
+| `--roster` | `AGENT_COMMS_ROSTER` | mikey, HAL, 7 peers (comma list) |
 | `--package-manifest` | `AGENT_COMMS_PACKAGE_MANIFEST` | `../peer-package-manifest.json` |
 
 Token rules (fail closed): token from `AGENT_COMMS_TOKEN` or a token
@@ -108,7 +108,7 @@ traversal guards on file keys/names and collab paths, request logs
 are one line each (method, path, status, ms — never query/body/token)
 to stdout for journald, which bounds/rotates them.
 
-## Rapid polling (Operator, 2026-12-24 08:10 PST)
+## Rapid polling (Mikey, 2026-12-24 08:10 PST)
 
 On the PC relay there is no Cloudflare quota, so clients may poll
 rapidly. Recommended client cadence once cut over:

@@ -1,5 +1,5 @@
 // Refresh/reload preserve (2026-12-24, slice-dm-refresh-preserve):
-// Operator: DMs visible, but a page refresh collapsed the conversation
+// Mikey: DMs visible, but a page refresh collapsed the conversation
 // unreadable; same in the collab worktree. Root causes pinned here:
 // selected DM/channel only in the URL hash, expanded Activity DM
 // groups rebuilt closed by every 2s poll re-render, and scroll /

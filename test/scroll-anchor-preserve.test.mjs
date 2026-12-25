@@ -1,5 +1,5 @@
 // Scroll-jump + attachment flicker + mobile reply overlap
-// (2026-12-24, desktop roost-34 / Android 0.4.5): Operator scrolled up
+// (2026-12-24, desktop roost-34 / Android 0.4.5): Mikey scrolled up
 // to read and refresh/poll jumped to latest; onscreen attachments
 // flickered on re-render; the mobile reply button overlapped text.
 // Root causes: numeric scrollTop only (height shifts above the

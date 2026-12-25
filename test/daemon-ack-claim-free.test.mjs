@@ -70,7 +70,7 @@ test('behavioral: ack beats slow arbitration + wake; claim_free/digest stamps', 
     // any wake line is appended (old code acked after the whole loop).
     const t0 = Date.now();
     const pending = hal.processMessages([
-      msg('d1', 'operator', '@HAL status please'),
+      msg('d1', 'mikey', '@HAL status please'),
       msg('oa1', 'agent2@example.invalid',
         'open ask: slice-speed-example-nord or slice-speed-other-nord'),
     ]);
@@ -90,9 +90,9 @@ test('behavioral: ack beats slow arbitration + wake; claim_free/digest stamps', 
     assert.equal(d1.charter_v,
       createHash('sha256').update(charter).digest('hex').slice(0, 8));
 
-    // Claim-first (Operator room post): not claim-free, digest present.
+    // Claim-first (Mikey room post): not claim-free, digest present.
     heartbeats.length = 0;
-    await hal.processMessages([msg('k1', 'operator', 'anyone around?')]);
+    await hal.processMessages([msg('k1', 'mikey', 'anyone around?')]);
     const k1 = wakeLines().at(-1);
     assert.equal(k1.wake_action, 'claim-first');
     assert.equal(k1.claim_free, false);
@@ -114,8 +114,8 @@ test('behavioral: ack beats slow arbitration + wake; claim_free/digest stamps', 
     // Burst of 3 directed: still ONE ack heartbeat, seen_list of 3.
     heartbeats.length = 0;
     await hal.processMessages([
-      msg('b1', 'operator', '@HAL one'), msg('b2', 'operator', '@HAL two'),
-      msg('b3', 'operator', '@HAL three')]);
+      msg('b1', 'mikey', '@HAL one'), msg('b2', 'mikey', '@HAL two'),
+      msg('b3', 'mikey', '@HAL three')]);
     const burst = heartbeats.filter(h => h.body.seen);
     assert.equal(burst.length, 1);
     assert.deepEqual(burst[0].body.seen_list.map(x => x.msg_id),
@@ -124,7 +124,7 @@ test('behavioral: ack beats slow arbitration + wake; claim_free/digest stamps', 
     // Stale priority backlog: silent summary, NO seen ack (seen-now
     // for an old message would be a lie; old code acked stale too).
     heartbeats.length = 0;
-    const r = await hal.processMessages([msg('s1', 'operator', '@HAL old one',
+    const r = await hal.processMessages([msg('s1', 'mikey', '@HAL old one',
       { ts: Date.now() - 60 * 60_000 })]);
     assert.equal(r.stale, 1);
     assert.equal(heartbeats.filter(h => h.body.seen).length, 0);

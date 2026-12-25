@@ -10,7 +10,7 @@ import { RelayRoom } from '../worker/relay-worker.mjs';
 const PEERS = ['agent1@example.invalid', 'agent2@example.invalid',
   'agent3@example.invalid', 'agent4@example.invalid',
   'agent5@example.invalid', 'agent6@example.invalid', 'agent7@example.invalid'];
-const ROSTER = ['operator', 'HAL', ...PEERS];
+const ROSTER = ['mikey', 'HAL', ...PEERS];
 const [P007, P008, P009] = PEERS;
 
 function makeRoom() {
@@ -32,14 +32,14 @@ function makeRoom() {
   const typingOf = async agent => (await presence(agent)).typing_channel;
   let seq = 0;
   const publish = (over = {}) => post('/publish', {
-    v: 1, msg_id: `t-${++seq}`, from: 'operator', to: null, channel: 'chat',
+    v: 1, msg_id: `t-${++seq}`, from: 'mikey', to: null, channel: 'chat',
     seq, kind: 'msg', payload: { text: 'hello' }, ts: Date.now(),
     ack: 'sent', ...over,
   });
   return { store, room, post, presence, typingOf, publish };
 }
 
-test('operator #chat publish marks nobody typing (receiving is not composing)', async () => {
+test('mikey #chat publish marks nobody typing (receiving is not composing)', async () => {
   const { post, presence, typingOf, publish } = makeRoom();
   await post('/heartbeat', { agent: 'HAL',
     seen: { channel: 'chat', msg_id: 'm0', group_id: 'g0', at: 123 } });
@@ -82,9 +82,9 @@ test('DM marks nobody typing and clears sender', async () => {
     payload: { text: 'dm for you' } });
   assert.equal(await typingOf(P008), null);
   assert.equal(await typingOf(P007), null);
-  await publish({ from: P007, to: 'operator', channel: null,
-    payload: { text: 'for operator' } });
-  assert.equal(await typingOf('operator'), null);
+  await publish({ from: P007, to: 'mikey', channel: null,
+    payload: { text: 'for mikey' } });
+  assert.equal(await typingOf('mikey'), null);
 });
 
 test('POST /typing on/off, field aliases, roster and channel rejection', async () => {
@@ -115,7 +115,7 @@ test('POST /typing on/off, field aliases, roster and channel rejection', async (
   assert.equal(await typingOf(P008), P008);
 
   assert.equal((await post('/typing',
-    { agent: 'agent16@example.invalid', channel: 'chat', on: true })).status, 403);
+    { agent: 'stranger@example.com', channel: 'chat', on: true })).status, 403);
   assert.equal((await post('/typing',
     { channel: 'chat', on: true })).status, 400);
   assert.equal((await post('/typing',
@@ -175,7 +175,7 @@ test('backlog drain never marks typing, fresh or stale', async () => {
     new Request('http://x/backlog?agent=HAL'))).json();
   assert.equal(drained.messages.length, 1);
   assert.equal(await typingOf('HAL'), null);
-  store.set(`backlog:${P008}`, [{ v: 1, msg_id: 'old-1', from: 'operator',
+  store.set(`backlog:${P008}`, [{ v: 1, msg_id: 'old-1', from: 'mikey',
     to: null, channel: 'chat', seq: 1, kind: 'msg',
     payload: { text: 'old work' }, ts: Date.now() - 121_000, ack: 'sent' }]);
   await room.fetch(new Request(
@@ -211,7 +211,7 @@ test('clients: seen heartbeat never sets typing; claim/typing explicit; desktop 
     // Typing still settable explicitly: typing verb + claim path,
     // and a literal slice claim with no message defaults to #chat.
     assert.match(src, /export async function postTyping/, f);
-    assert.match(src, /await postTyping\(target, true\)/, f);
+    assert.match(src, /postTyping\((ch|target), true, 'working'\)/, f); // ack/claim = working, not typing
     assert.match(src, /isLiteralSliceKey\(id\) \? 'chat' : null/, f);
   }
   // Desktop: postSeen carries seen only (no typing), seen-by and

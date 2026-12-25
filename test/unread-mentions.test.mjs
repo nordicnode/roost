@@ -10,11 +10,11 @@ const ids = rows => rows.map(r => r.msg_id);
 
 const rows = [
   { msg_id: '1', ts: 10, from: 'HAL', channel: 'chat', text: 'deploy please @008' },
-  { msg_id: '2', ts: 20, from: 'operator', channel: 'chat', text: '@agent2@example.invalid look' },
+  { msg_id: '2', ts: 20, from: 'mikey', channel: 'chat', text: '@agent2@example.invalid look' },
   { msg_id: '3', ts: 30, from: 'HAL', channel: 'osdf-dev', text: '@009 only' },
   { msg_id: '4', ts: 40, from: 'HAL', channel: 'chat', text: 'run `@008` in code' },
   { msg_id: '5', ts: 50, from: P008, channel: 'chat', text: '@008 note to self' },
-  { msg_id: '6', ts: 60, from: 'operator', channel: 'chat', text: '@everyone standup' },
+  { msg_id: '6', ts: 60, from: 'mikey', channel: 'chat', text: '@everyone standup' },
   { msg_id: '7', ts: 70, from: 'HAL', channel: 'busker-dev', mentions: ['008'], text: 'envelope only' },
   { msg_id: '8', ts: 80, from: 'HAL', channel: 'chat', mention_everyone: true, text: '' },
   { msg_id: '9', ts: 90, from: 'HAL', channel: 'chat', mentioned_me: true, text: 'viewer flag' },
@@ -47,19 +47,19 @@ test('view: per-channel unread + mentions, totals, first mention, ordering', () 
     ['busker-dev', 'chat', 'osdf-dev']); // sorted, deterministic
 });
 
-test('identity spellings agree: alias, local part, full email, @HAL, @Operator', () => {
-  for (const self of ['008', '@008', 'agent-peer', P008, '@' + P008])
+test('identity spellings agree: alias, local part, full email, @HAL, @Mikey', () => {
+  for (const self of ['008', '@008', 'agent8', P008, '@' + P008])
     assert.deepEqual(ids(unreadMentionView(rows, self, null).mentionMessages),
       ['1', '2', '6', '7', '8', '9'], self);
   const halRows = [
-    { msg_id: 'a', ts: 1, from: 'operator', channel: 'chat', text: '@HAL ping' },
-    { msg_id: 'b', ts: 2, from: P008, channel: 'chat', text: '@Operator hi' },
+    { msg_id: 'a', ts: 1, from: 'mikey', channel: 'chat', text: '@HAL ping' },
+    { msg_id: 'b', ts: 2, from: P008, channel: 'chat', text: '@Mikey hi' },
     { msg_id: 'c', ts: 3, from: P008, channel: 'chat', text: '@everyone yo' },
   ];
   assert.deepEqual(ids(unreadMentionView(halRows, '@HAL', null).mentionMessages),
     ['a', 'c']);
   assert.deepEqual(
-    ids(unreadMentionView(halRows, '@Operator', null).mentionMessages), ['b', 'c']);
+    ids(unreadMentionView(halRows, '@Mikey', null).mentionMessages), ['b', 'c']);
   // includeEveryone: false drops broadcast-only mentions, keeps unread.
   const noAll = unreadMentionView(rows, P008, null, { includeEveryone: false });
   assert.deepEqual(ids(noAll.mentionMessages), ['1', '2', '7', '9']);
@@ -149,7 +149,7 @@ test('fanout evidence union: envelope only on DM copy still counts once', () => 
 test('own messages never count: from-alias, mine:true, own @everyone', () => {
   const own = [
     { msg_id: 'a', ts: 1, from: P008, channel: 'chat', text: '@008 self' },
-    { msg_id: 'b', ts: 2, from: 'agent-peer', channel: 'chat', text: '@everyone mine' },
+    { msg_id: 'b', ts: 2, from: 'agent8', channel: 'chat', text: '@everyone mine' },
     { msg_id: 'c', ts: 3, from: 'HAL', channel: 'chat', mine: true, text: '@008 flagged' },
     { msg_id: 'd', ts: 4, from: 'HAL', channel: 'chat', text: '@008 real' },
   ];
@@ -163,7 +163,7 @@ test('per-channel separation incl. DMs and channel aliases', () => {
     { msg_id: 'a', ts: 1, from: 'HAL', channel: 'room', text: '@008 x' },
     { msg_id: 'b', ts: 2, from: 'HAL', channel: '#osdf', text: '@008 x' },
     { msg_id: 'c', ts: 3, from: 'HAL', channel: null, to: P008, text: 'dm hi' },
-    { msg_id: 'd', ts: 4, from: 'operator', channel: null, to: 'room', text: '@everyone legacy' },
+    { msg_id: 'd', ts: 4, from: 'mikey', channel: null, to: 'room', text: '@everyone legacy' },
   ];
   const v = unreadMentionView(mixed, P008, null);
   assert.deepEqual(Object.keys(v.channels), ['chat', 'dm:hal', 'osdf-dev']);
@@ -210,8 +210,8 @@ test('markChannelRead: new cursors, immutable, never backwards', () => {
 
 test('ambiguous alias: never guessed, reported; ambiguous self fails closed', () => {
   const um = createUnreadMentions([
-    { id: 'agent21@example.invalid', aliases: ['ops'] },
-    { id: 'agent13@example.invalid', aliases: ['ops'] },
+    { id: 'alice@example.com', aliases: ['ops'] },
+    { id: 'bob@example.com', aliases: ['ops'] },
     'HAL',
   ]);
   const amb = [
@@ -222,14 +222,14 @@ test('ambiguous alias: never guessed, reported; ambiguous self fails closed', ()
     { msg_id: 'e', ts: 0, from: 'HAL', channel: 'chat', text: '@ops already read' },
   ];
   const cursors = { chat: { ts: 0, msg_id: 'e' } };
-  const forAlice = um.view(amb, 'agent21@example.invalid', cursors);
+  const forAlice = um.view(amb, 'alice@example.com', cursors);
   assert.deepEqual(ids(forAlice.mentionMessages), ['b']); // a/c/d never guessed
   assert.deepEqual(
     forAlice.ambiguous.map(a => [a.msg_id, a.alias, a.source, a.counted]),
     [['a', 'ops', 'text', false], ['c', 'ops', 'envelope', false],
      ['d', 'ops', 'text', false]]); // e is read: not reported
   assert.deepEqual(forAlice.ambiguous[0].candidates,
-    ['agent21@example.invalid', 'agent13@example.invalid']);
+    ['alice@example.com', 'bob@example.com']);
   assert.equal(forAlice.channels.chat.unread, 4); // still unread, just no ping
   const forBob = um.view(amb, '@bob', cursors);
   assert.deepEqual(ids(forBob.mentionMessages), ['d']); // via @bob only
@@ -239,7 +239,7 @@ test('ambiguous alias: never guessed, reported; ambiguous self fails closed', ()
   const badSelf = um.view(amb, '@ops', cursors);
   assert.equal(badSelf.identity, null);
   assert.equal(badSelf.identityKind, 'ambiguous');
-  assert.deepEqual(badSelf.candidates, ['agent21@example.invalid', 'agent13@example.invalid']);
+  assert.deepEqual(badSelf.candidates, ['alice@example.com', 'bob@example.com']);
   assert.equal(badSelf.totals.mentions, 0);
   assert.equal(badSelf.channels.chat.unread, 4);
   assert.equal(badSelf.ambiguous.length, 3);

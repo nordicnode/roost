@@ -38,7 +38,7 @@ function fingerprint() {
 
 test('0.4.9 version everywhere', () => {
   assert.match(html, /<span class="ver">0\.4\.9<\/span>/);
-  assert.match(build, /--version-code 13 --version-name 0\.4\.9/);
+  assert.match(build, /--version-code 14 --version-name 0\.4\.10/);
 });
 
 test('Bond find-nav: occurrences, wrap, label, deleted-hit recovery', () => {
@@ -143,13 +143,13 @@ test('Muse thread filter: open reply resurfaces, counts, empty', () => {
   const comments = [
     { id: 'c1', path: 'a.md', author: 'HAL', text: 'root',
       resolved: true, ts: 1 },
-    { id: 'c2', path: 'a.md', author: 'Nord', text: '@Operator look',
+    { id: 'c2', path: 'a.md', author: 'Nord', text: '@Mikey look',
       reply_to: 'c1', resolved: false, ts: 2 },
-    { id: 'c3', path: 'b.md', author: 'operator', text: 'mine',
+    { id: 'c3', path: 'b.md', author: 'mikey', text: 'mine',
       resolved: true, ts: 3 },
   ];
   const open = filterThreads(comments,
-    { filter: 'open', me: 'operator', myNames: ['Operator'] });
+    { filter: 'open', me: 'mikey', myNames: ['Mikey'] });
   assert.equal(open.threads.length, 1); // resolved root + open reply
   assert.equal(open.counts.all, 2);
   assert.equal(open.counts.mentions, 1);

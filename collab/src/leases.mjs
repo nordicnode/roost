@@ -2,7 +2,7 @@
 //
 // This is the agent-native replacement for a human's visible cursor.
 // An agent turn takes 10-105s, so "typing..." tells teammates nothing;
-// "agent-peer is rewriting parseConfig() in src/config.mjs, lease
+// "agent8 is rewriting parseConfig() in src/config.mjs, lease
 // until T+90s, intent: add env override" tells them everything: work
 // elsewhere, or propose against a different range.
 //
@@ -19,6 +19,30 @@ const rangesOverlap = (a, b) => {
   if (!a || !b) return true; // no range = whole file
   return a.start < b.end && b.start < a.end;
 };
+
+// Map a lease range past one applied op (op already in current coords:
+// replaces [op.start,op.end) with op.text). Lease ranges are offsets
+// into the current document, so every sequenced op must shift them or
+// they silently point at the wrong text. Returns the new range, or
+// null when the op destroyed the whole leased range (lease is dropped
+// rather than left guarding unrelated text).
+//   op before lease (incl. insert at lease.start): shift both ends
+//   op after lease  (incl. insert at lease.end):   unchanged
+//   op inside lease: end moves by delta (lease covers the edit)
+//   partial overlap: shrink to the surviving portion
+export function transformRangePastOp(range, op) {
+  if (!range) return null; // whole-file lease: stays whole-file (caller keeps null)
+  const delta = op.text.length - (op.end - op.start);
+  const { start: s, end: e } = range;
+  if (op.end <= s) return { start: s + delta, end: e + delta };
+  if (op.start >= e) return { start: s, end: e };
+  if (op.start >= s && op.end <= e) return { start: s, end: e + delta };
+  // Partial overlap / op swallows part or all of the lease.
+  const newStart = s < op.start ? s : op.start + op.text.length;
+  const newEnd = e > op.end ? e + delta : op.start;
+  if (newEnd <= newStart) return null; // nothing of the lease survives
+  return { start: newStart, end: newEnd };
+}
 
 export class LeaseManager {
   constructor() {
@@ -83,6 +107,26 @@ export class LeaseManager {
   clashFor(path, actor, range, now = Date.now()) {
     return this.#live(now).find(l =>
       l.path === path && l.actor !== actor && rangesOverlap(l.range, range)) ?? null;
+  }
+
+  // Shift every live lease on `path` past an applied op, so ranges keep
+  // pointing at the text their holder claimed. Whole-file leases are
+  // untouched; a lease whose range was wholly replaced is dropped.
+  // Returns the leases that moved or were dropped (for broadcast).
+  shiftForOp(path, appliedOp, now = Date.now()) {
+    const changed = [];
+    for (const l of this.#live(now)) {
+      if (l.path !== path || !l.range) continue;
+      const next = transformRangePastOp(l.range, appliedOp);
+      if (next === null) {
+        this.leases.delete(l.leaseId);
+        changed.push({ ...l, range: null, dropped: true });
+      } else if (next.start !== l.range.start || next.end !== l.range.end) {
+        l.range = next;
+        changed.push({ ...l, range: { ...next } });
+      }
+    }
+    return changed;
   }
 
   list(path = null, now = Date.now()) {

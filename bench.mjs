@@ -2,7 +2,7 @@
 // Latency/reliability benchmark for agent-comms relay. Zero deps.
 // Usage: node bench.mjs [n]  (default 30 samples per path)
 import { randomUUID } from 'node:crypto';
-const RELAY = process.env.AGENT_COMMS_RELAY || 'https://agent-comms-relay.agentpeer.workers.dev';
+const RELAY = process.env.AGENT_COMMS_RELAY || 'https://agent-comms-relay.nordicnode.workers.dev';
 const N = Number(process.argv[2] || 30);
 const RUN = randomUUID().slice(0, 8);
 const A = `bench-a-${RUN}`, B = `bench-b-${RUN}`;

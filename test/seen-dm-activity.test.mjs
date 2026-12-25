@@ -1,5 +1,5 @@
-// Seen/DM-activity slice (2026-12-24): Operator's @everyone seen-by
-// missed hosted Nine/agentlark, and Bond->HAL DM never showed in Activity.
+// Seen/DM-activity slice (2026-12-24): Mikey's @everyone seen-by
+// missed hosted Nine/gjlg, and Bond->HAL DM never showed in Activity.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
@@ -43,9 +43,9 @@ async function start() {
 test('relay: hosted drain marks @everyone seen; history survives newer seen', async () => {
   const { relay, call } = await start();
   try {
-    const ping = env('operator', { payload: { text: '@everyone status?' } });
+    const ping = env('mikey', { payload: { text: '@everyone status?' } });
     assert.equal((await call('/publish', ping)).status, 200);
-    // Hosted check-in = backlog drain (Nine + agentlark, no daemon seen post).
+    // Hosted check-in = backlog drain (Nine + gjlg, no daemon seen post).
     for (const a of [NINE, GJLG]) {
       const d = await call(`/backlog?agent=${encodeURIComponent(a)}&client=hosted`);
       assert.ok(d.json.messages.some(m => m.msg_id === ping.msg_id));
@@ -61,32 +61,32 @@ test('relay: hosted drain marks @everyone seen; history survives newer seen', as
     assert.equal(p.json.seen.msg_id, 'later-msg');
     assert.ok(p.json.seen_history.some(x => x.msg_id === ping.msg_id));
     // @Nine ping resolves to 009.
-    const ninePing = env('operator', { payload: { text: '@Nine hi' } });
+    const ninePing = env('mikey', { payload: { text: '@Nine hi' } });
     const pub = await call('/publish', ninePing);
     assert.deepEqual(pub.json.mentions, [NINE]);
   } finally { await relay.close(); }
 });
 
-test('relay: agent-agent DM recorded in observer activity, not Operator backlog/DMs', async () => {
+test('relay: agent-agent DM recorded in observer activity, not Mikey backlog/DMs', async () => {
   const { relay, call } = await start();
   try {
     const dm = env(BOND, { to: 'HAL', channel: null,
       payload: { text: 'DM test from Bond' } });
     assert.equal((await call('/publish', dm)).status, 200);
-    const act = await call('/activity?agent=operator');
+    const act = await call('/activity?agent=mikey');
     assert.equal(act.status, 200);
     const rec = act.json.messages.find(m => m.msg_id === dm.msg_id);
     assert.ok(rec, 'Bond->HAL DM in activity log');
     assert.equal(rec.from, BOND); assert.equal(rec.to, 'HAL');
     assert.equal(rec.activity_observer, true);
-    // Not delivered to Operator as a DM, and agents cannot read the log.
-    const operatorBacklog = await call('/backlog?agent=operator');
-    assert.ok(!operatorBacklog.json.messages.some(m => m.msg_id === dm.msg_id));
+    // Not delivered to Mikey as a DM, and agents cannot read the log.
+    const mikeyBacklog = await call('/backlog?agent=mikey');
+    assert.ok(!mikeyBacklog.json.messages.some(m => m.msg_id === dm.msg_id));
     assert.equal((await call('/activity?agent=HAL')).status, 403);
-    // DMs involving Operator stay out of activity.
-    const mine = env(BOND, { to: 'operator', channel: null });
+    // DMs involving Mikey stay out of activity.
+    const mine = env(BOND, { to: 'mikey', channel: null });
     await call('/publish', mine);
-    const act2 = await call('/activity?agent=operator');
+    const act2 = await call('/activity?agent=mikey');
     assert.ok(!act2.json.messages.some(m => m.msg_id === mine.msg_id));
     // Recipient drain marks the DM seen for HAL.
     await call('/backlog?agent=HAL');
@@ -135,7 +135,7 @@ function mockRelay(backlogMsgs) {
 }
 
 test('hosted: poll/ack post seen_list; send+claim accept roost-dev', async () => {
-  const ping = { msg_id: 'ping-1', group_id: 'g1', from: 'operator',
+  const ping = { msg_id: 'ping-1', group_id: 'g1', from: 'mikey',
     to: null, channel: 'chat', ts: Date.now(),
     payload: { text: '@everyone status?' }, mention_everyone: true };
   const relay = mockRelay([ping]);
@@ -166,6 +166,6 @@ test('desktop: activity merge, seen history, Nine display name', () => {
   assert.match(desktop, /\/activity\?agent=/);
   assert.match(desktop, /dm_activity/);
   assert.match(desktop, /seen_history/);
-  assert.match(desktop, /'agent-peer@example\.invalid': 'Nine'/);
+  assert.match(desktop, /'agent9@gmail\.com': 'Nine'/);
   assert.match(desktop, /activity_observer/);
 });

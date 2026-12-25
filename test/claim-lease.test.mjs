@@ -76,15 +76,15 @@ test('claim lease: expiry frees stalled work, ttl clamped, bad input rejected', 
   assert.ok(b.claim.expires_at - b.claim.claimed_at <= 1_800_000); // max clamp
   assert.equal((await post('/claim', { agent: 'HAL' })).status, 400);
   assert.equal((await post('/claim',
-    { agent: 'agent16@example.invalid', claim_key: 'z' })).status, 403);
+    { agent: 'stranger@example.com', claim_key: 'z' })).status, 403);
   assert.equal((await post('/claim',
-    { agent: 'operator', claim_key: 'z' })).status, 403);
+    { agent: 'mikey', claim_key: 'z' })).status, 403);
 });
 
 test('reply publish matching claimed key releases lease; progress post does not', async () => {
   const { r, post, get } = room();
   await post('/claim', { agent: 'HAL', claim_key: 'g9', channel: 'chat',
-    intent: 'answering Operator' });
+    intent: 'answering Mikey' });
   const env = extra => ({ v: 1, msg_id: extra.msg_id, from: 'HAL', to: null,
     channel: 'chat', seq: 1, ack: 'sent', ts: Date.now(),
     payload: { text: 'hi' }, ...extra });
@@ -104,8 +104,11 @@ test('clients + desktop + charter carry claim/intent wiring', () => {
     assert.match(s, /'claims'/);
     assert.match(s, /'release'/);
   }
-  assert.match(desktop, /class=claims/);
-  assert.match(desktop, /is on it/);
+  // roost-54: claim intents are internal — no claim bar / intent
+  // wall in chat, only the capped typing indicator.
+  assert.doesNotMatch(desktop, /class=claims/);
+  assert.doesNotMatch(desktop, /is on it/);
+  assert.match(desktop, /class=typing/);
   assert.match(desktop, /claim-status/);
   assert.match(agents, /Claim first/);
 });

@@ -112,7 +112,7 @@ test('bytes: full tick vs delta/SSE, render sig before/after', () => {
   const meta = { presence: {}, presence_detail: {}, presence_live: {},
     claims: [], server_time: 1798160000000, display_names: {},
     cleared: {}, ui_version: '2026-12-24-roost-38' };
-  for (const a of ['operator', 'HAL', 'Bond', 'Nord', 'Nine', 'Ten', 'Wren', 'Muse', 'Lark']) {
+  for (const a of ['mikey', 'HAL', 'Bond', 'Nord', 'Nine', 'Ten', 'Wren', 'Muse', 'Lark']) {
     meta.presence[a] = 1798160000000;
     meta.presence_detail[a] = { typing_channel: null, seen: { msg_id: 'm1' },
       seen_history: Array.from({ length: 5 }, (_, i) => ({ msg_id: `s${i}` })) };
@@ -198,7 +198,7 @@ test('integration: full -> SSE push -> delta -> own send -> clear resync',
         return json({ messages: m }); }
       if (u.pathname === '/activity') { res.writeHead(404); return res.end(); }
       if (u.pathname === '/presence-all') return json({
-        presence: { operator: Date.now(), HAL: Date.now() },
+        presence: { mikey: Date.now(), HAL: Date.now() },
         presence_detail: typing
           ? { HAL: { typing_channel: typing, typing_at: Date.now() } } : {},
         live: {}, claims: [], server_time: Date.now() });

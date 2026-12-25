@@ -22,11 +22,11 @@ import org.json.JSONObject;
 
 /** FCM-free notifications (no signup/spend allowed): a foreground
  *  service polls the relay's non-destructive /history every 60s and
- *  notifies on DMs to Operator and @operator/@everyone mentions. It never
+ *  notifies on DMs to Mikey and @mikey/@everyone mentions. It never
  *  polls /backlog (destructive drain) and never opens a WebSocket as
- *  operator (connect drains the backlog too) — the desktop keeps its
+ *  mikey (connect drains the backlog too) — the desktop keeps its
  *  copies. A persistent low-priority notification is the honest
- *  cost of no-FCM; Operator can stop it by logging out in the app. */
+ *  cost of no-FCM; Mikey can stop it by logging out in the app. */
 public class PollService extends Service {
     private static final String CH_STATUS = "roost_status";
     private static final String CH_PINGS = "roost_pings";
@@ -101,8 +101,8 @@ public class PollService extends Service {
         if (token.isEmpty() || relay.isEmpty()) return;
         long since = p.getLong("notify_since", 0);
         URL url = new URL(relay.replaceAll("/+$", "")
-                + "/history?agent=operator&since=" + since + "&limit=100");
-        // Funnel only: exactly Operator's Tailscale Funnel host, never
+                + "/history?agent=mikey&since=" + since + "&limit=100");
+        // Funnel only: exactly Mikey's Tailscale Funnel host, never
         // the desktop app on 8765, never cleartext, never any other
         // host — even if a stale relay address is stored from an
         // old build. The token goes nowhere else.
@@ -129,11 +129,11 @@ public class PollService extends Service {
             maxTs = Math.max(maxTs, m.optLong("ts", 0));
             if (since == 0) continue; // first run: seed only, no spam
             String from = m.optString("from");
-            if ("operator".equals(from)) continue;
-            boolean dm = "operator".equals(m.optString("to"));
+            if ("mikey".equals(from)) continue;
+            boolean dm = "mikey".equals(m.optString("to"));
             boolean mention = m.optBoolean("mention_everyone")
                     || m.optJSONArray("mentions") != null
-                    && m.optJSONArray("mentions").toString().contains("\"operator\"");
+                    && m.optJSONArray("mentions").toString().contains("\"mikey\"");
             if (!dm && !mention) continue;
             String text = m.optJSONObject("payload") != null
                     ? m.optJSONObject("payload").optString("text", "") : "";

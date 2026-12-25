@@ -1,8 +1,8 @@
 // Addressed-to inference (2026-12-24, slice-addressing-context).
-// Incident: Lark posted `NAME:Lark` in #chat; 21s later Operator said
+// Incident: Lark posted `NAME:Lark` in #chat; 21s later Mikey said
 // "Took you long enough to get here." — obviously to Lark. Nine and
 // HAL both read it as addressed to them and Nine replied. Causes:
-// desktop fanout copies were literally `to:<each agent>`, Operator
+// desktop fanout copies were literally `to:<each agent>`, Mikey
 // channel posts with no mention were priority wake for everyone,
 // and wake lines stripped reply_to + recent context so "you" had
 // no antecedent in what agents actually read.
@@ -18,7 +18,7 @@
 //   4. Second-person pronoun + most recent other speaker in the same
 //      channel within 5 minutes (the Lark case; medium confidence:
 //      inferred-to-me is claim-first, inferred-to-other is observe)
-//   5. No signal: Operator in a channel = room, claim-first (exactly one
+//   5. No signal: Mikey in a channel = room, claim-first (exactly one
 //      first responder, arbitrated by relay claim reply:<group|msg>);
 //      peer chatter = room, observe/coalesce as before.
 // `NAME:<name>` is a self-announcement: addressed to nobody.
@@ -31,7 +31,7 @@
 import { effectiveChannel } from './channels.mjs';
 import { mentionsOf, DISPLAY_NAMES } from './mentions.mjs';
 
-export const ADDRESS_NAMES = { operator: 'Operator', HAL: 'HAL', ...DISPLAY_NAMES };
+export const ADDRESS_NAMES = { mikey: 'Mikey', HAL: 'HAL', ...DISPLAY_NAMES };
 const NAME_TO_ID = new Map(Object.entries(ADDRESS_NAMES)
   .map(([id, name]) => [name.toLowerCase(), id]));
 export const RECENT_SPEAKER_MS = 5 * 60_000;
@@ -97,8 +97,8 @@ export function inferAddressing(m, me, recent = []) {
       ['dm','mention','reply-to','name'].includes(reason)
         ? 'reply' : 'claim-first', conf);
     if (to === 'room') return done(to, reason,
-      ['everyone','room-operator','reply-to-unknown'].includes(reason)
-        && m.from === 'operator' || reason === 'everyone'
+      ['everyone','room-mikey','reply-to-unknown'].includes(reason)
+        && m.from === 'mikey' || reason === 'everyone'
         ? 'claim-first' : 'observe', conf);
     return done(to ?? null, reason, 'observe', conf);
   }
@@ -124,7 +124,7 @@ export function inferAddressing(m, me, recent = []) {
         : done(parent.from, 'reply-to-other', 'observe');
     if (!parent) // parent unknown: never assume it was me
       return done(null, 'reply-to-unknown',
-        m.from === 'operator' ? 'claim-first' : 'observe', 'low');
+        m.from === 'mikey' ? 'claim-first' : 'observe', 'low');
   }
   // Bare-name vocative at the start: "Lark —", "hey Lark,", "Lark:".
   const voc = /^(?:hey\s+|hi\s+|yo\s+)?([A-Za-z][A-Za-z0-9_-]*)\s*(?:—|--|-|,|:|\bplease\b)/i
@@ -148,9 +148,9 @@ export function inferAddressing(m, me, recent = []) {
         ? done(me, 'recent-speaker', 'claim-first', 'low')
         : done(prior.from, 'recent-speaker-other', 'observe', 'low');
   }
-  // No signal. Operator talking to the room still gets exactly one
+  // No signal. Mikey talking to the room still gets exactly one
   // first responder (claim-first), not a pile-on and not silence.
-  return m.from === 'operator'
-    ? done('room', 'room-operator', 'claim-first', 'medium')
+  return m.from === 'mikey'
+    ? done('room', 'room-mikey', 'claim-first', 'medium')
     : done('room', 'room', 'observe', 'medium');
 }

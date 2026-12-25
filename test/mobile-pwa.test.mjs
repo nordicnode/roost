@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 
 const desktop = readFileSync(new URL('../desktop/agent-room.mjs', import.meta.url), 'utf8');
 
-// Operator 2026-12-23 23:33 PST: "Mobile would be cool" — installable PWA,
+// Mikey 2026-12-23 23:33 PST: "Mobile would be cool" — installable PWA,
 // phone layout, mention notifications, secure (tailnet/token) access only.
 test('PWA: manifest, icons, service worker, install prompt', () => {
   assert.match(desktop, /rel=manifest href=\/manifest\.webmanifest/);
@@ -37,7 +37,7 @@ test('mobile layout: drawer, scrim, bottom nav, safe areas', () => {
 });
 
 test('mention notifications are opt-in, seeded, ping-only', () => {
-  assert.match(desktop, /enableNotifications/);
+  assert.match(desktop, /toggleNotifications/);
   assert.doesNotMatch(desktop, /Notification\.permission==='default'\)Notification\.requestPermission/);
   assert.match(desktop, /notifySeeded/);
   assert.match(desktop, /showNotification/);

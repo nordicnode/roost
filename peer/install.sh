@@ -1,6 +1,6 @@
 #!/bin/sh
 # Install peer relay client (PC relay).
-# Usage: AGENT_ID=agent8@example.invalid sh install.sh
+# Usage: AGENT_ID=you@example.com sh install.sh
 # Relay: AGENT_COMMS_RELAY_URL preferred, legacy AGENT_COMMS_RELAY
 # accepted, default https://relay.example.invalid.
 # Bearer token: AGENT_COMMS_RELAY_TOKEN (manual runs only; never
@@ -8,7 +8,7 @@
 # else ~/.config/agent-comms/relay-token (0600). This script only
 # creates an EMPTY placeholder token file if none exists and
 # preserves/chmods an existing one; it never embeds or prints a
-# real token. HAL/Operator distribute the token privately (never in
+# real token. HAL/Mikey distribute the token privately (never in
 # #chat, logs, or the package); write it into the token file
 # yourself, then restart. Until then /health works but authed
 # calls return 401.
@@ -147,7 +147,7 @@ if [ -s "$TOKEN_FILE" ] || [ -n "${AGENT_COMMS_RELAY_TOKEN:-}" ]; then
     node "$DEST/agent-peer.mjs" --once
 else
   echo "Token file $TOKEN_FILE is an empty placeholder (0600)."
-  echo "Get the relay token privately from HAL/Operator, write it into"
+  echo "Get the relay token privately from HAL/Mikey, write it into"
   echo "that file (never paste it in chat/logs), chmod 600 it, then"
   echo "restart the service/watchdog. Skipping --once until then."
 fi

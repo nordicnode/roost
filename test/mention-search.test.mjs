@@ -13,24 +13,24 @@ const ids = rows => rows.map(r => r.msg_id);
 
 const rows = [
   { msg_id: '1', ts: 10, from: 'HAL', channel: 'chat', text: 'deploy please @008' },
-  { msg_id: '2', ts: 20, from: 'operator', channel: 'chat', text: '@agent2@example.invalid look' },
+  { msg_id: '2', ts: 20, from: 'mikey', channel: 'chat', text: '@agent2@example.invalid look' },
   { msg_id: '3', ts: 30, from: 'HAL', channel: 'osdf-dev', text: '@009 only' },
   { msg_id: '4', ts: 40, from: 'HAL', channel: 'chat', text: 'run `@008` in code' },
   { msg_id: '5', ts: 50, from: P008, channel: 'chat', text: '@008 note to self' },
-  { msg_id: '6', ts: 60, from: 'operator', channel: 'chat', text: '@everyone standup' },
+  { msg_id: '6', ts: 60, from: 'mikey', channel: 'chat', text: '@everyone standup' },
   { msg_id: '7', ts: 70, from: 'HAL', channel: 'chat', mentions: ['008'], text: 'envelope only' },
   { msg_id: '8', ts: 80, from: 'HAL', channel: 'chat', mention_everyone: true, text: '' },
   { msg_id: '1', ts: 90, from: 'HAL', channel: 'chat', text: 'deploy please @008' }, // dup id
   null, 'junk',
 ];
 
-test('resolveIdentity: alias, full email, @HAL, @Operator, everyone, unknown', () => {
-  for (const t of ['008', '@008', 'agent-peer', P008, '@' + P008])
+test('resolveIdentity: alias, full email, @HAL, @Mikey, everyone, unknown', () => {
+  for (const t of ['008', '@008', 'agent8', P008, '@' + P008])
     assert.equal(resolveIdentity(t).id, P008, t);
   assert.deepEqual(resolveIdentity('@008').aliases,
-    ['008', 'agent-peer', P008]);
+    ['008', 'agent8', P008]);
   assert.equal(resolveIdentity('@HAL').id, 'HAL');
-  assert.equal(resolveIdentity('@Operator').id, 'operator');
+  assert.equal(resolveIdentity('@Mikey').id, 'mikey');
   assert.deepEqual(resolveIdentity('@everyone'),
     { kind: 'everyone', id: null, candidates: [], aliases: [] });
   assert.equal(resolveIdentity('@nobody').kind, 'unknown');
@@ -51,16 +51,16 @@ test('filterMentioning: alias + full email + envelope + everyone, code/own/dup e
   // Same set however the identity is spelled.
   assert.deepEqual(ids(filterMentioning(rows, P008).messages),
     ids(got.messages));
-  assert.deepEqual(ids(filterMentioning(rows, 'agent-peer').messages),
+  assert.deepEqual(ids(filterMentioning(rows, 'agent8').messages),
     ids(got.messages));
 });
 
-test('filterMentioning: @HAL / @Operator identities, includeEveryone/includeOwn switches', () => {
+test('filterMentioning: @HAL / @Mikey identities, includeEveryone/includeOwn switches', () => {
   const halRows = [
-    { msg_id: 'a', from: 'operator', text: '@HAL ping' },
+    { msg_id: 'a', from: 'mikey', text: '@HAL ping' },
     { msg_id: 'b', from: P008, text: '@hal again' },
     { msg_id: 'c', from: 'HAL', text: '@HAL self' },
-    { msg_id: 'd', from: P008, text: '@Operator hi' },
+    { msg_id: 'd', from: P008, text: '@Mikey hi' },
     { msg_id: 'e', from: P008, text: '@everyone yo' },
   ];
   assert.deepEqual(ids(filterMentioning(halRows, '@HAL').messages),
@@ -71,7 +71,7 @@ test('filterMentioning: @HAL / @Operator identities, includeEveryone/includeOwn 
   assert.deepEqual(
     ids(filterMentioning(halRows, '@HAL', { includeOwn: true }).messages),
     ['a', 'b', 'c', 'e']);
-  assert.deepEqual(ids(filterMentioning(halRows, '@Operator').messages),
+  assert.deepEqual(ids(filterMentioning(halRows, '@Mikey').messages),
     ['d', 'e']);
   // Broadcast search: only everyone mentions, own broadcast excluded.
   assert.deepEqual(ids(filterMentioning(halRows, '@everyone').messages), ['e']);
@@ -92,8 +92,8 @@ test('code-span and fenced mentions never match; unclosed backtick is literal', 
 
 test('ambiguous alias: excluded for every candidate, reported with candidates', () => {
   const ms = createMentionSearch([
-    { id: 'agent21@example.invalid', aliases: ['ops'] },
-    { id: 'agent13@example.invalid', aliases: ['ops'] },
+    { id: 'alice@example.com', aliases: ['ops'] },
+    { id: 'bob@example.com', aliases: ['ops'] },
     'HAL',
   ]);
   const amb = [
@@ -102,24 +102,24 @@ test('ambiguous alias: excluded for every candidate, reported with candidates', 
     { msg_id: 'c', from: 'HAL', mentions: ['ops'], text: '' },
     { msg_id: 'd', from: 'HAL', text: '@ops and @bob' },
   ];
-  const forAlice = ms.filterMentioning(amb, 'agent21@example.invalid');
+  const forAlice = ms.filterMentioning(amb, 'alice@example.com');
   assert.deepEqual(ids(forAlice.messages), ['b']); // 'a'/'c' never guessed
   assert.deepEqual(
     forAlice.ambiguous.map(a => [a.msg_id, a.alias, a.source, a.counted]),
     [['a', 'ops', 'text', false], ['c', 'ops', 'envelope', false],
      ['d', 'ops', 'text', false]]);
   assert.deepEqual(forAlice.ambiguous[0].candidates,
-    ['agent21@example.invalid', 'agent13@example.invalid']);
+    ['alice@example.com', 'bob@example.com']);
   const forBob = ms.filterMentioning(amb, '@bob');
   assert.deepEqual(ids(forBob.messages), ['d']); // matched via @bob only
   assert.equal(forBob.ambiguous.find(a => a.msg_id === 'd').counted, true);
-  assert.equal(ms.explainMention(amb[0], 'agent21@example.invalid').reason,
+  assert.equal(ms.explainMention(amb[0], 'alice@example.com').reason,
     'ambiguous_only');
   // Ambiguous identity itself fails closed with candidates reported.
   const bad = ms.filterMentioning(amb, '@ops');
   assert.deepEqual(bad.messages, []);
   assert.equal(bad.identityKind, 'ambiguous');
-  assert.deepEqual(bad.candidates, ['agent21@example.invalid', 'agent13@example.invalid']);
+  assert.deepEqual(bad.candidates, ['alice@example.com', 'bob@example.com']);
   assert.equal(ms.unreadMentionCount(amb, '@ops', null), 0);
 });
 
@@ -127,11 +127,11 @@ test('unknown identity / non-roster envelope ids fail closed, unknown reported',
   assert.deepEqual(filterMentioning(rows, '@nobody').messages, []);
   assert.equal(filterMentioning(rows, '@nobody').identityKind, 'unknown');
   const ex = explainMention(
-    { from: 'HAL', text: '@nobody hi', mentions: ['agent23@example.invalid', '008'] }, P008);
+    { from: 'HAL', text: '@nobody hi', mentions: ['agent15@example.invalid', '008'] }, P008);
   assert.equal(ex.matched, true);
   assert.deepEqual(ex.unknown, [
     { alias: 'nobody', source: 'text' },
-    { alias: 'agent23@example.invalid', source: 'envelope' },
+    { alias: 'agent15@example.invalid', source: 'envelope' },
   ]);
   assert.deepEqual(filterMentioning('nope', P008).messages, []);
   assert.deepEqual(filterMentioning(null, P008).messages, []);
@@ -149,7 +149,7 @@ test('mentioned_me only counts when the identity is the viewer (seam)', () => {
 test('payload.text shape, channel and alias-from pre-filters', () => {
   const shaped = [
     { msg_id: 'a', from: P008, channel: 'room', payload: { text: '@HAL x' } },
-    { msg_id: 'b', from: 'operator', channel: 'osdf', payload: { text: '@HAL x' } },
+    { msg_id: 'b', from: 'mikey', channel: 'osdf', payload: { text: '@HAL x' } },
     { msg_id: 'c', from: P0010, channel: 'chat', text: '@HAL x' },
   ];
   assert.deepEqual(ids(filterMentioning(shaped, 'HAL').messages),
@@ -183,7 +183,7 @@ test('searchMentioning with query: ranked by search core, mention pre-filtered',
   const corpus = [
     { msg_id: 'a', ts: 1, from: 'HAL', channel: 'chat', text: 'relay down @008' },
     { msg_id: 'b', ts: 2, from: 'HAL', channel: 'chat', text: 'relay down relay @0010' },
-    { msg_id: 'c', ts: 3, from: 'operator', channel: 'chat', text: 'relay only @008' },
+    { msg_id: 'c', ts: 3, from: 'mikey', channel: 'chat', text: 'relay only @008' },
     { msg_id: 'd', ts: 4, from: 'HAL', channel: 'chat', text: 'relay down `@008`' },
   ];
   const got = searchMentioning(corpus, P008, { query: 'relay down' });
@@ -232,7 +232,7 @@ test('unreadMentions: text-only alias counts (unread-cursor residual closed)', (
   const textOnly = [
     { msg_id: 'a', ts: 1, from: 'HAL', channel: 'chat', text: '@008 hi' },
     { msg_id: 'b', ts: 2, from: 'HAL', channel: 'chat', text: '`@008` hi' },
-    { msg_id: 'c', ts: 3, from: 'operator', channel: 'chat', text: '@HAL hi' },
+    { msg_id: 'c', ts: 3, from: 'mikey', channel: 'chat', text: '@HAL hi' },
   ];
   assert.equal(unreadMentionCount(textOnly, P008, null), 1);
   assert.equal(unreadMentionCount(textOnly, 'HAL', null), 1);
@@ -260,8 +260,8 @@ test('unreadMentions: unpositioned/unkeyed rows excluded and reported', () => {
 
 test('unreadMentions: ambiguous unread occurrences reported, never counted', () => {
   const ms = createMentionSearch([
-    { id: 'agent21@example.invalid', aliases: ['ops'] },
-    { id: 'agent13@example.invalid', aliases: ['ops'] },
+    { id: 'alice@example.com', aliases: ['ops'] },
+    { id: 'bob@example.com', aliases: ['ops'] },
     'HAL',
   ]);
   const amb = [
@@ -269,7 +269,7 @@ test('unreadMentions: ambiguous unread occurrences reported, never counted', () 
     { msg_id: 'b', ts: 2, from: 'HAL', channel: 'chat', text: '@ops new' },
     { msg_id: 'c', ts: 3, from: 'HAL', channel: 'chat', text: '@alice new' },
   ];
-  const got = ms.unreadMentions(amb, 'agent21@example.invalid',
+  const got = ms.unreadMentions(amb, 'alice@example.com',
     { ts: 1, msg_id: 'a' });
   assert.deepEqual(ids(got.messages), ['c']);
   assert.deepEqual(got.ambiguous.map(a => [a.msg_id, a.counted]),

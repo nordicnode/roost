@@ -1,7 +1,7 @@
 // PC relay SSE /events lean delta + lean backlog (speed slice
 // 2026-12-24): auth/roster same as backlog, monotonic cursor replay,
 // heartbeat comments, resync on gap/future cursor, DM privacy,
-// claim deltas, non-destructive vs backlog drain.
+// claim deltas, non-destructive vs backlog (ack-default).
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -111,7 +111,7 @@ test('events auth/roster/method/since guards match backlog', async () => {
     assert.equal((await connectEvents(base, '/events?agent=HAL',
       { token: null })).status, 401);
     assert.equal((await connectEvents(base,
-      '/events?agent=agent24@example.invalid')).status, 403);
+      '/events?agent=agent16@example.invalid')).status, 403);
     assert.equal((await connectEvents(base, '/events')).status, 400);
     assert.equal((await connectEvents(base,
       '/events?agent=HAL&since=-1')).status, 400);
@@ -161,7 +161,7 @@ test('live lean delta: shape, cursor, heartbeat, non-destructive', async () => {
     const hb = await sse.waitFor(f => f.comment?.startsWith('hb'),
       'heartbeat');
     assert.equal(hb.id, null);
-    // Non-destructive: backlog still drains the full envelope.
+    // Non-destructive: backlog still holds the full envelope.
     const backlog = await call('/backlog?agent=HAL');
     const full = backlog.json.messages.find(m => m.msg_id === msg.msg_id);
     assert.ok(full, 'backlog copy survives SSE delivery');
@@ -239,15 +239,15 @@ test('resync on future cursor and on restart gap; cursor persists', async () => 
   } finally { sse.close(); await second.relay.close(); }
 });
 
-test('DM privacy: recipient + operator observer only; claim deltas', async () => {
+test('DM privacy: recipient + mikey observer only; claim deltas', async () => {
   const { relay, base, call } = await start();
   const bystander = await connectEvents(base,
     '/events?agent=agent1@example.invalid');
-  const operator = await connectEvents(base, '/events?agent=operator');
+  const mikey = await connectEvents(base, '/events?agent=mikey');
   const recipient = await connectEvents(base,
     '/events?agent=agent2@example.invalid');
   try {
-    for (const c of [bystander, operator, recipient])
+    for (const c of [bystander, mikey, recipient])
       await c.waitFor(f => f.event === 'ready', 'ready');
     const dm = env('HAL', { channel: null,
       to: 'agent2@example.invalid', payload: { text: 'private dm' } });
@@ -255,7 +255,7 @@ test('DM privacy: recipient + operator observer only; claim deltas', async () =>
     const got = await recipient.waitFor(
       f => f.event === 'message' && f.data?.msg_id === dm.msg_id, 'dm');
     assert.equal(got.data.kind, 'dm');
-    const observed = await operator.waitFor(
+    const observed = await mikey.waitFor(
       f => f.event === 'dm_activity' && f.data?.msg_id === dm.msg_id,
       'dm_activity');
     assert.equal(observed.data.activity_observer, true);
@@ -276,25 +276,30 @@ test('DM privacy: recipient + operator observer only; claim deltas', async () =>
     await bystander.waitFor(
       f => f.event === 'claim' && f.data?.event === 'released', 'release');
   } finally {
-    bystander.close(); operator.close(); recipient.close();
+    bystander.close(); mikey.close(); recipient.close();
     await relay.close();
   }
 });
 
-test('lean backlog opt-in: smaller, cursor, default unchanged', async () => {
+test('lean backlog opt-in: smaller, cursor, ack-default read', async () => {
   const { relay, call } = await start();
   try {
     for (let i = 0; i < 3; i++)
       await call('/publish', { method: 'POST',
         body: env('agent2@example.invalid',
           { payload: { text: `seed context ${i}` } }) });
-    await call('/backlog?agent=HAL');
+    await call('/backlog?agent=HAL&ack=0'); // clear seeds (legacy drain)
     const text = '@HAL lean backlog check with some realistic length';
     const a = env('agent2@example.invalid', { payload: { text } });
     await call('/publish', { method: 'POST', body: a });
     const full = await call('/backlog?agent=HAL');
     assert.equal(full.json.lean, undefined);
+    assert.equal(full.json.ack_cursor, true); // bare = ack default
+    assert.equal(full.json.pending, 1);
     assert.ok(Array.isArray(full.json.messages[0].context));
+    // ack a per-id so only b remains for the lean read below
+    await call('/backlog/ack', { method: 'POST',
+      body: { agent: 'HAL', ids: [a.msg_id] } });
     const b = env('agent2@example.invalid', { payload: { text } });
     await call('/publish', { method: 'POST', body: b });
     const lean = await call('/backlog?agent=HAL&lean=1');
@@ -302,13 +307,22 @@ test('lean backlog opt-in: smaller, cursor, default unchanged', async () => {
     assert.equal(lean.json.messages.length, 1);
     assert.equal(lean.json.messages[0].msg_id, b.msg_id);
     assert.equal(lean.json.messages[0].cursor, lean.json.cursor);
+    assert.equal(lean.json.ack_cursor, true);
+    assert.equal(lean.json.pending, 1);
+    // ack cursor rides as backlog_cursor, never clobbering head cursor
+    assert.ok(lean.json.backlog_cursor < lean.json.cursor);
     assert.ok(!('context' in lean.json.messages[0]));
     assert.ok(!('parent' in lean.json.messages[0]));
     assert.ok(Buffer.byteLength(lean.text)
       < Buffer.byteLength(full.text) / 2,
       `lean ${Buffer.byteLength(lean.text)} vs full `
         + Buffer.byteLength(full.text));
-    // Destructive as ever, and lean=0 keeps the full shape.
+    // Lean bare read is non-destructive too (ack default); only
+    // explicit ack=0 drains. lean=0 keeps the full shape.
+    assert.equal((await call('/backlog?agent=HAL&lean=1'))
+      .json.messages.length, 1);
+    assert.equal((await call('/backlog?agent=HAL&lean=1&ack=0'))
+      .json.messages.length, 1);
     assert.equal((await call('/backlog?agent=HAL&lean=1'))
       .json.messages.length, 0);
     const c = env('agent2@example.invalid', { payload: { text } });

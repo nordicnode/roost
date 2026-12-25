@@ -7,7 +7,7 @@
 //        AGENT_ID=... node agent-peer.mjs send --channel osdf-dev "hi"
 //        AGENT_ID=... node agent-peer.mjs send --channel busker-dev "hi"
 //        AGENT_ID=... node agent-peer.mjs send "hi"                  (#chat, default)
-//        AGENT_ID=... node agent-peer.mjs send --to operator "hi"       (DM, explicit only)
+//        AGENT_ID=... node agent-peer.mjs send --to mikey "hi"       (DM, explicit only)
 //        AGENT_ID=... node agent-peer.mjs reply <msg_id|group_id> "hi" (same channel; DM stays DM)
 //        AGENT_ID=... node agent-peer.mjs health
 //        AGENT_ID=... node agent-peer.mjs claim <claim_key> ["one-line intent"]  (local+relay lease; first worker wins, save claim_token)
@@ -20,7 +20,7 @@
 //        AGENT_ID=... node agent-peer.mjs release <claim_key> --token <claim_token>
 //        AGENT_ID=... node agent-peer.mjs typing <chat|roost-dev|osdf-dev|busker-dev|off>
 //
-// Duplicate rules (Operator, 2026-12-23 21:42 PST; canonical: src/dedupe.mjs):
+// Duplicate rules (Mikey, 2026-12-23 21:42 PST; canonical: src/dedupe.mjs):
 // - NO canned ack is ever published. Real replies only, via `send`.
 // - Fanout copies dedupe on sender+group_id+content (channel/to ignored),
 //   else sender+content in 15s: direct+room copies wake once, distinct
@@ -29,14 +29,60 @@
 //   messages; one summary wake line max per batch.
 // - payload.auto / bare canned-ack texts: logged, never wake, never answer.
 // Wake hook must watch wake.jsonl (NOT inbox.jsonl, which logs everything).
-import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync, chmodSync, readdirSync, openSync, closeSync, unlinkSync, renameSync, statSync, readlinkSync } from 'node:fs';
+import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync, chmodSync, readdirSync, openSync, closeSync, unlinkSync, renameSync, statSync, readlinkSync, fsyncSync, rmSync, lstatSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, dirname, basename } from 'node:path';
+import { join, dirname, basename, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { randomUUID, randomBytes, generateKeyPairSync, createPrivateKey, createPublicKey, sign, createHash } from 'node:crypto';
 import net from 'node:net';
 import tls from 'node:tls';
 
-// PC relay (2026-12-24): Operator's PC via Tailscale Funnel to loopback
+// Main-module guard (slice peer-import-main-guard-wren; inline copy
+// of isMainModule in peer-import-main-guard-wren.mjs — keep in
+// sync). The tail dispatch runs ONLY when this file is the process
+// entry point: importing the exports must never start a second
+// daemon poller or dispatch the importer's argv (send/health/...)
+// against the relay. Identity is argv[1] vs import.meta.url, both
+// resolve()+realpathSync() canonicalized (relative argv, symlinked
+// entry/install dir), module side via fileURLToPath (space/#/?/
+// unicode percent-decoding); realpath failure (deleted main)
+// falls back to parent-realpath+basename, then resolved equality;
+// same (dev,ino) covers a hardlink alias / case-variant argv.
+// Missing/empty/non-string argv[1] (node -e, REPL) or any failure
+// is false = inert. No env var: watchdog absolute spawn, systemd
+// and every CLI form are unchanged. Residual: top-level init
+// (AGENT_ID exit, mkdir, keypair, state read) still runs on
+// import — lazy init is a separate slice; splice this guard first.
+export function isMainModule(argv1, moduleUrl, deps = {}) {
+  if (typeof argv1 !== 'string' || argv1 === '') return false;
+  const url = moduleUrl instanceof URL ? moduleUrl.href : moduleUrl;
+  if (typeof url !== 'string' || url === '') return false;
+  const realpath = deps.realpathSync ?? realpathSync;
+  const resolveFn = deps.resolve ?? resolve;
+  const toPath = deps.fileURLToPath ?? fileURLToPath;
+  const stat = deps.statSync ?? statSync;
+  let modulePath;
+  try { modulePath = toPath(url); } catch { return false; }
+  if (typeof modulePath !== 'string' || modulePath === '') return false;
+  const canon = p => {
+    const abs = resolveFn(p);
+    try { return realpath(abs); } catch {
+      try { return join(realpath(dirname(abs)), basename(abs)); }
+      catch { return abs; }
+    }
+  };
+  try {
+    if (canon(argv1) === canon(modulePath)) return true;
+  } catch { return false; }
+  try {
+    const a = stat(resolveFn(argv1));
+    const b = stat(modulePath);
+    return a.dev === b.dev && a.ino !== 0 && a.ino === b.ino;
+  } catch { return false; }
+}
+const IS_MAIN = isMainModule(process.argv[1], import.meta.url);
+
+// PC relay (2026-12-24): Mikey's PC via Tailscale Funnel to loopback
 // 127.0.0.1:8766. AGENT_COMMS_RELAY_URL preferred, legacy
 // AGENT_COMMS_RELAY accepted; Cloudflare is no longer the default.
 // Bearer auth on everything except GET /health. Token, in order:
@@ -55,7 +101,7 @@ const RAPID_RELAY = !IS_CLOUDFLARE_RELAY;
 const ME = process.env.AGENT_ID;
 if (!ME) { console.error('AGENT_ID required (your internal identity id)'); process.exit(2); }
 const CFG = join(homedir(), '.config', 'agent-comms');
-// Chosen display name (Operator 2026-12-24): name yourself, email stays
+// Chosen display name (Mikey 2026-12-24): name yourself, email stays
 // internal identity only. Set AGENT_DISPLAY_NAME, or write one line to
 // ~/.config/agent-comms/display-name; sent as display_name on presence
 // heartbeats so Roost shows it live. Identity/routing never changes.
@@ -82,6 +128,34 @@ const STATE = join(CFG, `${safe}-state.json`), INBOX = join(CFG, 'inbox.jsonl'),
 const PROCESSED_WAKE = process.env.AGENT_COMMS_PROCESSED_WAKE
   || join(homedir(), 'workspace', 'agent-comms', 'processed-wake.json');
 const STATUS = join(CFG, `${safe}-status.json`), CLAIMS = join(CFG, 'claims');
+// Atomic JSON state write (slice-claim-fail-closed-bond): write a
+// unique tmp file in the SAME directory, fsync it (durable state),
+// rename over the target, then fsync the directory so the rename
+// itself survives a crash. Readers only ever see the old or the new
+// complete file — never a torn truncation (the old save() wrote
+// STATE in place; a crash mid-write reset seq/seen on next start).
+// Ephemeral status passes fsync:false: rename atomicity without a
+// per-tick fsync tax (watchdog only needs a non-torn mtime/content).
+function writeJsonAtomic(path, value, { fsync = true } = {}) {
+  const tmp = `${path}.tmp-${process.pid}-${randomUUID()}`;
+  try {
+    const fd = openSync(tmp, 'wx', 0o600);
+    try {
+      writeFileSync(fd, JSON.stringify(value));
+      if (fsync) fsyncSync(fd);
+    } finally { closeSync(fd); }
+    renameSync(tmp, path);
+    if (fsync) {
+      try {
+        const dfd = openSync(dirname(path), 'r');
+        try { fsyncSync(dfd); } finally { closeSync(dfd); }
+      } catch { /* dir fsync unsupported: rename still atomic */ }
+    }
+  } catch (e) {
+    try { unlinkSync(tmp); } catch {}
+    throw e;
+  }
+}
 // Read per request so a privately provisioned/rotated token file is
 // picked up without a restart. Empty / placeholder file (created by
 // install.sh/update.sh before private distribution) = no token yet.
@@ -423,7 +497,7 @@ class TunnelWebSocket {
   }
 }
 function createRelayWebSocket() {
-  const base = `${RELAY.replace(/^http/, 'ws')}/ws?agent=${encodeURIComponent(ME)}`;
+  const base = `${RELAY.replace(/^http/, 'ws')}/ws?agent=${encodeURIComponent(ME)}&ack=1`;
   if (IS_TS_NET_RELAY && tunnelProxy()) return new TunnelWebSocket(base);
   const token = relayToken(); // header unsupported here: ?token=, never logged
   return new WebSocket(token ? `${base}&token=${encodeURIComponent(token)}` : base);
@@ -454,7 +528,18 @@ const fp = createHash('sha256').update(createPublicKey(priv).export({ type: 'spk
 const hadState = existsSync(STATE);
 let state = { seq: 0, seen: [], seenKeys: [], initialized: false,
   relay_failures: 0, relay_next_poll_at: 0 };
-try { state = { seenKeys: [], ...JSON.parse(readFileSync(STATE, 'utf8')) }; } catch {}
+try { state = { seenKeys: [], ...JSON.parse(readFileSync(STATE, 'utf8')) }; }
+catch {
+  // Corrupt/truncated state (pre-atomic-write crash debris): keep the
+  // evidence beside STATE instead of silently resetting seq/seen,
+  // and treat backlog as already-drained so recovery does not
+  // re-summary/re-wake the whole history.
+  if (hadState) {
+    try { renameSync(STATE, `${STATE}.corrupt-${Date.now()}`); } catch {}
+    state.initialized = true;
+    lifecycle('state.corrupt-quarantined', {});
+  }
+}
 // Clients installed before the dedupe fix have state but no initialized
 // flag: treat their existing backlog as already-drained (stale rule still
 // catches old messages), don't re-summary their whole history.
@@ -463,7 +548,7 @@ const seen = new Set(state.seen);
 const seenKeys = new Map(state.seenKeys);
 const save = () => {
   const cutoff = Date.now() - 24 * 3600e3;
-  writeFileSync(STATE, JSON.stringify({
+  writeJsonAtomic(STATE, {
     seq: state.seq, initialized: state.initialized,
     // Persisted relay backoff (see peer poll budget below): a watchdog
     // restart or cron --once must not poll straight through a 429
@@ -474,11 +559,11 @@ const save = () => {
     // m: tombstones cover ids evicted from the retained seen list.
     seenKeys: pruneSeenKeys(seenKeys, cutoff, 2000,
       { retainedMsgIds: new Set([...seen].slice(-2000)) }),
-  }), { mode: 0o600 });
+  });
 };
 
 // --- channels (inline copy of src/channels.mjs; keep in sync) ---
-// Operator 2026-12-23/24: #chat + #roost-dev + #osdf-dev + #busker-dev; old
+// Mikey 2026-12-23/24: #chat + #roost-dev + #osdf-dev + #busker-dev; old
 // everyone/room pair is gone, both alias to #chat for old clients.
 const CHANNELS = ['chat', 'roost-dev', 'osdf-dev', 'busker-dev'];
 const CHANNEL_ALIASES = new Map([['chat','chat'],['general','chat'],['room','chat'],
@@ -550,12 +635,13 @@ function parseSendArgs(args, { reply = false } = {}) {
     : 'usage: send [--channel <ch>|--to <agent>] [--reply-to <id>] [--file <path>] [--idempotency-key <key>|--msg-id <id>] [--force] "text"';
   const out = { ok: true, to: null, channel: null, reply_to: null,
     file: null, claim: null, claim_token: null,
-    idempotency_key: null, msg_id: null, force: false,
+    idempotency_key: null, msg_id: null, force: false, allow_stats: false,
     id: null, text: '' };
   const positional = [], seenFlags = new Set();
   for (let i = 0; i < (args || []).length; i++) {
     const a = args[i];
     if (a === '--force') { out.force = true; continue; }
+    if (a === '--allow-stats') { out.allow_stats = true; continue; }
     if (SEND_BOOL_CHANNELS.includes(a)) {
       if (out.channel && normalizeChannel(out.channel)
           !== normalizeChannel(a.slice(2)))
@@ -632,6 +718,38 @@ const CANNED = new Set(['got it', 'ack', 'acknowledged', 'received', 'logged',
   'got it — hal here, pinged. one sec', 'hal received. logged']);
 const isCanned = m => !!m?.payload?.auto || CANNED.has(normalizeText(m?.payload?.text))
   || /here — got your message, logged to my inbox/.test(normalizeText(m?.payload?.text));
+// Canned/stats chat guard (Mikey 2026-12-25 10:12 PST: "I hate the
+// canned responses" — Nine's "parked here — seen (mikey): detect
+// 0.25s, discovery -0.70s, total -0.45s. Main/heartbeat owns
+// substantive slice handling."). Seen receipt IS the ack: reply
+// naturally with substance or stay silent. Parked/seen/detect/
+// depth/renewal/lease stats go to board/collab/logs, never chat.
+// Outbound send is refused (nothing published) on these patterns;
+// --allow-stats is only for when Mikey explicitly asks for numbers
+// or relay debugging with the person fixing it. Keep in sync in
+// peer/agent-peer.mjs and hal-listener.mjs.
+const CANNED_PATTERNS = [
+  [/\bparked here\b/i, 'parked/seen template'],
+  [/\bseen\s*\(/i, 'seen template'],
+  [/\b(detect|discovery|hop|wake|sender|compose|publish|total)\b[^.!?]{0,40}-?\d+(?:\.\d+)?\s*(?:ms|s)\b/i, 'latency stats'],
+  [/\bdepth\s?\d\b/i, 'queue-depth stats'],
+  [/expires_at|--ttl|ttl-?ms|ttl\d{3,}/i, 'lease/ttl stats'],
+  [/\brenewed\b[^.!?]{0,60}\b(claim|lane|lease|depth|expires)/i, 'renewal stats'],
+  [/\b(claims?|lanes?|leases?)\s+renewed\b/i, 'renewal stats'],
+  [/owns substantive|main\/heartbeat owns|heartbeat owns[^.!?]*handling/i, 'handoff template'],
+  [/\bsole drainer\b|\bws_healthy\b|\bpresence (editing|refreshed)\b/i, 'presence stats'],
+  [/^\s*(got it|ack|acknowledged|received|logged|on it|seen)[.!]?\s*$/i, 'canned ack'],
+];
+export function cannedViolation(text) {
+  const t = String(text ?? '');
+  if (CANNED.has(normalizeText(t))) return 'canned ack';
+  for (const [re, why] of CANNED_PATTERNS) if (re.test(t)) return why;
+  return null;
+}
+const cannedRefusal = why => ({ ok: false, suppressed: true,
+  canned: true, reason: `canned/stats chat refused (${why})`,
+  hint: 'Seen receipt is the ack: reply naturally with substance or stay silent. Stats go to board/collab/logs. --allow-stats only if Mikey asked for numbers.' });
+
 const isFileChunk = m =>
   !!m?.payload?.file_chunk && typeof m.payload.file_chunk === 'object';
 // Valid chunk keys on transfer_id+index+count alone (channel/to
@@ -796,6 +914,17 @@ const NEAR_DUP_JACCARD = 0.65, NEAR_DUP_CONTAINMENT = 0.85, NEAR_DUP_MIN_TOKENS 
 const NEAR_DUP2_JACCARD = 0.40, NEAR_DUP2_CONTAINMENT = 0.55;
 const CLAIM_LEASE_MS = Number(process.env.AGENT_COMMS_CLAIM_LEASE_MS) || 5 * 60_000;
 const HANDLED_TTL_MS = 7 * 24 * 3600e3;
+// Claim-store retention (slice-wren-claim-retention-wren; inline
+// copy of claim-retention-wren.mjs — keep in sync). claims/,
+// claim-tokens/ and .sending markers were never pruned: up to 3
+// immortal claim files per reply plus unreleased slice claims,
+// orphan tokens and crash-leaked markers. Grace defaults to the
+// handled TTL so a claim never vanishes before the tombstone that
+// supersedes it; AGENT_COMMS_CLAIM_GRACE_MS overrides (e.g. 24h).
+const CLAIM_GRACE_MS = Number(process.env.AGENT_COMMS_CLAIM_GRACE_MS) > 0
+  ? Number(process.env.AGENT_COMMS_CLAIM_GRACE_MS) : HANDLED_TTL_MS;
+const CLAIM_PRUNE_INTERVAL_MS = 3600e3; // hourly, per process
+const CLAIM_PRUNE_CAP = 500; // Mikey-confirmed first-prune cap, per pass
 // Canonical duplicate hint (src/dedupe.mjs DUPLICATE_HINT; keep identical).
 const DUPLICATE_HINT =
   'duplicate suppressed — already sent; do not reword or retry (--force only for an intentional correction)';
@@ -839,7 +968,7 @@ function outboundDuplicate(records, candidate, {
     if (candidate.reply_to && r.reply_to === candidate.reply_to
       && age <= replyWindowMs)
       return { ...r, reason: 'duplicate_reply_to' };
-    // Channels are one comparable family (Operator reads them all); a DM
+    // Channels are one comparable family (Mikey reads them all); a DM
     // compares with channels + its own recipient, never another DM.
     const comparable = r.scope === candidate.scope
       || (String(r.scope).startsWith('channel:')
@@ -994,9 +1123,21 @@ function createOutboundGuard({ dir, windowMs = OUTBOUND_DEDUPE_WINDOW_MS } = {})
 // expires_at/claim_token, so claimedAtFor() timing stamps keep working
 // and legacy files (no expiry) expire leaseMs after claimed_at.
 function createHandledClaims({ claimsDir, handledDir, me,
-  leaseMs = CLAIM_LEASE_MS, tokenDir = null } = {}) {
+  leaseMs = CLAIM_LEASE_MS, tokenDir = null,
+  claimGraceMs = CLAIM_GRACE_MS,
+  claimPruneIntervalMs = CLAIM_PRUNE_INTERVAL_MS } = {}) {
   const claimPath = id => join(claimsDir, hashKey(id));
   const handledPath = id => join(handledDir, hashKey(id));
+  // Literal slice keys are work leases, not logical messages
+  // (Muse presence-claim-renew packet, 2026-12-25): a report send
+  // under `send --claim slice-<slug>` must never tombstone the
+  // slice, or renew/re-claim is refused locally for HANDLED_TTL_MS
+  // (7d) before the relay lease is even asked. Slice keys are
+  // governed by lease expiry/release + relay arbitration;
+  // duplicate-send protection stays via the outbound text guard
+  // and reply/topic tombstones.
+  const isSliceKey = id => typeof id === 'string'
+    && /^slice-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id);
   // Claim tokens persist beside the leases (same identity+filesystem
   // workers): claim-before-compose in one worker, send in another
   // process of the same agent presents the token automatically, while
@@ -1005,8 +1146,7 @@ function createHandledClaims({ claimsDir, handledDir, me,
   function saveToken(id, token) {
     if (!tokenDir || !token) return;
     try { mkdirSync(tokenDir, { recursive: true, mode: 0o700 });
-      writeFileSync(tokenPath(id), JSON.stringify({ id, token }),
-        { mode: 0o600 }); } catch {}
+      writeJsonAtomic(tokenPath(id), { id, token }); } catch {}
   }
   function loadToken(id) {
     if (!tokenDir) return null;
@@ -1031,7 +1171,14 @@ function createHandledClaims({ claimsDir, handledDir, me,
     if (!id) return { claimed: false, error: 'id required' };
     mkdirSync(claimsDir, { recursive: true, mode: 0o700 });
     mkdirSync(handledDir, { recursive: true, mode: 0o700 });
-    const handled = readJson(handledPath(id));
+    let handled = readJson(handledPath(id));
+    if (handled && isSliceKey(id)) {
+      // Pre-fix poison: a slice tombstone has no legitimate meaning;
+      // clear it so already-reported slices renew again without
+      // waiting out the 7d TTL or hand-clearing handled/.
+      try { unlinkSync(handledPath(id)); } catch {}
+      handled = null;
+    }
     if (handled) return {
       claimed: false, id, handled: true, duplicate_worker: true,
       handled_at: handled.at ?? null, handled_msg_id: handled.msg_id ?? null,
@@ -1051,9 +1198,7 @@ function createHandledClaims({ claimsDir, handledDir, me,
     const existing = readJson(path);
     if (token && existing?.claim_token && token === existing.claim_token) {
       const rec = { ...existing, expires_at: now + lease };
-      const tmp = `${path}.tmp-${process.pid}-${randomUUID()}`;
-      writeFileSync(tmp, JSON.stringify(rec), { mode: 0o600 });
-      renameSync(tmp, path); saveToken(id, rec.claim_token);
+      writeJsonAtomic(path, rec); saveToken(id, rec.claim_token);
       return { claimed: true, id, renewed: true,
         claimed_at: rec.claimed_at, expires_at: rec.expires_at,
         claim_token: rec.claim_token };
@@ -1093,6 +1238,94 @@ function createHandledClaims({ claimsDir, handledDir, me,
       throw e;
     }
   }
+  // Claim-store retention, folded into markHandled's existing
+  // opportunistic prune (same trigger, no timer; throttled hourly
+  // per process). A file goes only when provably dead + grace:
+  // claim expires_at+grace<now (legacy claimed_at+lease+grace,
+  // corrupt mtime+grace; live/future expiry and fresh mtime are
+  // never pruned), token only when its same-hash claim is absent
+  // or prune-eligible and token mtime+grace<now, .sending marker
+  // (and .expired/.stale/.tmp crash debris) mtime+lease+grace<now.
+  // Unknown names and non-regular files are skipped. Unlink is
+  // capture-verified (re-stat ino+mtime, singleton pattern) so a
+  // racing takeover's fresh claim is never unlinked. Best-effort
+  // per entry; return shapes unchanged.
+  let lastClaimPruneAt = -Infinity;
+  function pruneClaimStores(now) {
+    const grace = claimGraceMs, entries = [];
+    const scan = (dir, tokenStore) => {
+      let names = [];
+      try { names = readdirSync(dir); } catch { return; }
+      for (const name of names) {
+        const m = /^([0-9a-f]{64})(\.sending)?(\.(?:expired|stale|tmp)-.+)?$/
+          .exec(name);
+        if (!m || (!m[2] && !m[3] && name.length !== 64)) continue;
+        const path = join(dir, name);
+        let st;
+        try { st = lstatSync(path); } catch { continue; }
+        if (!st.isFile()) continue;
+        const kind = (m[2] || m[3]) ? 'marker'
+          : tokenStore ? 'token' : 'claim';
+        const e = { name, kind, hash: m[1], path,
+          mtimeMs: st.mtimeMs, ino: st.ino, del: false };
+        if (kind === 'claim') {
+          const rec = readJson(path);
+          const exp = Number(rec?.expires_at);
+          const claimed = Date.parse(rec?.claimed_at || rec?.at || '');
+          e.expiresAt = Number.isFinite(exp) && exp > 0 ? exp : null;
+          e.claimedAt = Number.isFinite(claimed) ? claimed : null;
+        }
+        entries.push(e);
+      }
+    };
+    scan(claimsDir, false);
+    if (tokenDir) scan(tokenDir, true);
+    const claimByHash = new Map();
+    for (const e of entries) {
+      if (e.mtimeMs > now) continue; // future mtime: keep
+      if (e.kind === 'marker') {
+        e.del = e.mtimeMs + leaseMs + grace < now;
+      } else if (e.kind === 'claim') {
+        if (e.expiresAt !== null && e.expiresAt > now) e.del = false;
+        else if (e.claimedAt !== null && e.claimedAt > now) e.del = false;
+        else if (e.mtimeMs + grace >= now) e.del = false; // fresh write
+        else if (e.expiresAt !== null) e.del = e.expiresAt + grace < now;
+        else if (e.claimedAt !== null)
+          e.del = e.claimedAt + leaseMs + grace < now;
+        else e.del = true; // corrupt, mtime+grace already elapsed
+        claimByHash.set(e.hash, e);
+      }
+    }
+    for (const e of entries) {
+      if (e.kind !== 'token' || e.mtimeMs > now) continue;
+      const claim = claimByHash.get(e.hash);
+      e.del = (!claim || claim.del) && e.mtimeMs + grace < now;
+    }
+    // Prune cap (retention-prune-cap-wren, Mikey 2026-12-25):
+    // oldest first, at most CLAIM_PRUNE_CAP deletions per pass;
+    // a token is never selected while its same-hash claim is
+    // deferred. Invalid cap fails closed (selects nothing).
+    const eligible = entries.filter(e => e.del)
+      .sort((a, b) => a.mtimeMs - b.mtimeMs);
+    const claimEligible = new Map(eligible
+      .filter(e => e.kind === 'claim').map(e => [e.hash, e]));
+    const chosen = new Set();
+    if (Number.isInteger(CLAIM_PRUNE_CAP) && CLAIM_PRUNE_CAP > 0) {
+      for (const e of eligible) {
+        if (chosen.size >= CLAIM_PRUNE_CAP) break;
+        if (e.kind === 'token' && claimEligible.has(e.hash)
+            && !chosen.has(claimEligible.get(e.hash))) continue;
+        chosen.add(e);
+      }
+    }
+    for (const e of chosen) {
+      try {
+        const st = lstatSync(e.path);
+        if (st.isFile() && st.ino === e.ino && st.mtimeMs === e.mtimeMs)
+          unlinkSync(e.path);
+      } catch {}
+    }
+  }
   function markHandled(ids, { msg_id = null, now = Date.now() } = {}) {
     mkdirSync(handledDir, { recursive: true, mode: 0o700 });
     // Opportunistic prune so tombstones stay bounded (7d).
@@ -1103,7 +1336,21 @@ function createHandledClaims({ claimsDir, handledDir, me,
         catch {}
       }
     } catch {}
+    // Same trigger: claims/claim-tokens retention (hourly throttle).
+    if (now - lastClaimPruneAt >= claimPruneIntervalMs) {
+      lastClaimPruneAt = now;
+      try { pruneClaimStores(now); } catch {}
+    }
     for (const id of [...new Set((ids || []).filter(Boolean))]) {
+      if (isSliceKey(id)) {
+        // Work lease, not a message: clear the one-shot .sending
+        // marker (else the next report under this slice is fenced
+        // for a full lease) but write no tombstone and keep the
+        // persisted claim token, so the owner can renew/re-claim.
+        try { unlinkSync(join(claimsDir, `${hashKey(id)}.sending`)); }
+        catch {}
+        continue;
+      }
       try {
         const fd = openSync(handledPath(id), 'wx', 0o600);
         try {
@@ -1115,7 +1362,9 @@ function createHandledClaims({ claimsDir, handledDir, me,
       try { unlinkSync(join(claimsDir, `${hashKey(id)}.sending`)); } catch {}
     }
   }
-  function isHandled(id) { return !!readJson(handledPath(id)); }
+  function isHandled(id) {
+    return !isSliceKey(id) && !!readJson(handledPath(id));
+  }
   // Send-path gate (claim-before-compose enforced at publish, not just
   // advised): claim every logical id in sorted order (deterministic
   // lock ordering, no both-workers-lose race). Any handled tombstone
@@ -1193,14 +1442,14 @@ const handledClaims = createHandledClaims({ claimsDir: join(CFG, 'claims'),
 // --- end outbound guard ---
 
 // --- mentions (inline copy of src/mentions.mjs; keep in sync) ---
-// @HAL/@operator/@everyone/@<email>/@agent-peer/@008 ping: mentioned
+// @HAL/@mikey/@everyone/@<email>/@agent8/@008 ping: mentioned
 // agent wakes immediately (priority), dedupe group_id first, no canned ack.
-const MENTION_ROSTER = ['operator','HAL','agent1@example.invalid','agent2@example.invalid',
+const MENTION_ROSTER = ['mikey','HAL','agent1@example.invalid','agent2@example.invalid',
   'agent3@example.invalid','agent4@example.invalid','agent5@example.invalid',
   'agent6@example.invalid','agent7@example.invalid'];
 const MENTION_ALIASES = new Map();
 for (const id of MENTION_ROSTER) { MENTION_ALIASES.set(id.toLowerCase(), id); MENTION_ALIASES.set(id.split('@')[0].toLowerCase(), id); }
-for (const n of ['007','008','009','0010','0011','0012']) MENTION_ALIASES.set(n, `agentpeer${n}@example.invalid`);
+for (const n of ['007','008','009','0010','0011','0012']) MENTION_ALIASES.set(n, `nordicnode${n}@gmail.com`);
 for (const [id,name] of Object.entries({'agent1@example.invalid':'Bond','agent2@example.invalid':'Nord','agent4@example.invalid':'Ten','agent5@example.invalid':'Wren','agent6@example.invalid':'Muse','agent3@example.invalid':'Nine','agent7@example.invalid':'Lark'})) MENTION_ALIASES.set(name.toLowerCase(),id); // @Nord etc (display-names.mjs)
 function parseMentions(text) {
   const mentions = []; let everyone = false;
@@ -1230,7 +1479,7 @@ function mentionsMe(m, me) {
 // pronoun+recent-speaker decide who a channel post is for; everyone
 // else observes (coalesced, do_not_reply). A channel envelope's `to`
 // is never evidence (legacy fanout addressed every recipient).
-const ADDRESS_NAMES = { operator: 'Operator', HAL: 'HAL', 'agent1@example.invalid': 'Bond', 'agent2@example.invalid': 'Nord', 'agent4@example.invalid': 'Ten', 'agent5@example.invalid': 'Wren', 'agent6@example.invalid': 'Muse', 'agent3@example.invalid': 'Nine', 'agent7@example.invalid': 'Lark' };
+const ADDRESS_NAMES = { mikey: 'Mikey', HAL: 'HAL', 'agent1@example.invalid': 'Bond', 'agent2@example.invalid': 'Nord', 'agent4@example.invalid': 'Ten', 'agent5@example.invalid': 'Wren', 'agent6@example.invalid': 'Muse', 'agent3@example.invalid': 'Nine', 'agent7@example.invalid': 'Lark' };
 const NAME_TO_ID = new Map(Object.entries(ADDRESS_NAMES)
   .map(([id, name]) => [name.toLowerCase(), id]));
 const RECENT_SPEAKER_MS = 5 * 60_000;
@@ -1296,8 +1545,8 @@ function inferAddressing(m, me, recent = []) {
       ['dm','mention','reply-to','name'].includes(reason)
         ? 'reply' : 'claim-first', conf);
     if (to === 'room') return done(to, reason,
-      ['everyone','room-operator','reply-to-unknown'].includes(reason)
-        && m.from === 'operator' || reason === 'everyone'
+      ['everyone','room-mikey','reply-to-unknown'].includes(reason)
+        && m.from === 'mikey' || reason === 'everyone'
         ? 'claim-first' : 'observe', conf);
     return done(to ?? null, reason, 'observe', conf);
   }
@@ -1323,7 +1572,7 @@ function inferAddressing(m, me, recent = []) {
         : done(parent.from, 'reply-to-other', 'observe');
     if (!parent) // parent unknown: never assume it was me
       return done(null, 'reply-to-unknown',
-        m.from === 'operator' ? 'claim-first' : 'observe', 'low');
+        m.from === 'mikey' ? 'claim-first' : 'observe', 'low');
   }
   // Bare-name vocative at the start: "Lark —", "hey Lark,", "Lark:".
   const voc = /^(?:hey\s+|hi\s+|yo\s+)?([A-Za-z][A-Za-z0-9_-]*)\s*(?:—|--|-|,|:|\bplease\b)/i
@@ -1347,10 +1596,10 @@ function inferAddressing(m, me, recent = []) {
         ? done(me, 'recent-speaker', 'claim-first', 'low')
         : done(prior.from, 'recent-speaker-other', 'observe', 'low');
   }
-  // No signal. Operator talking to the room still gets exactly one
+  // No signal. Mikey talking to the room still gets exactly one
   // first responder (claim-first), not a pile-on and not silence.
-  return m.from === 'operator'
-    ? done('room', 'room-operator', 'claim-first', 'medium')
+  return m.from === 'mikey'
+    ? done('room', 'room-mikey', 'claim-first', 'medium')
     : done('room', 'room', 'observe', 'medium');
 }
 
@@ -1378,23 +1627,23 @@ function annotateAddressing(m) {
 }
 
 // Claim-before-reply, cross-agent (slice-addressing-context): the
-// local handled gate only stops own workers. Replying to a Operator
+// local handled gate only stops own workers. Replying to a Mikey
 // channel post that was not addressed to me (room claim-first, or
 // addressed to someone else) must first win the relay claim
 // reply:<group_id|msg_id> (90s, released on publish so the thread
 // can continue). Loser is suppressed however reworded — semantic
 // duplicate across agents, not just per-agent outbound dedupe.
-// Relay unreachable: claimWithTyping falls back to the local lease
-// (fail-open, as with slice claims); wake_action:observe is the
-// primary guard there.
+// Relay unreachable/unconfirmed: claimWithTyping fails closed
+// (slice-claim-fail-closed-bond), so this gate suppresses the reply
+// rather than letting every agent answer the same Mikey post.
 async function claimFirstReplyGate(reply_to, { force = false, claim_token = null } = {}) {
   if (force || !reply_to) return { ok: true, async release() {} };
   const orig = findMessage(reply_to);
   const ch = orig ? effectiveChannel(orig) : null;
-  if (!orig || orig.from !== 'operator' || !ch) return { ok: true, async release() {} };
+  if (!orig || orig.from !== 'mikey' || !ch) return { ok: true, async release() {} };
   const a = inferAddressing(orig, ME, recentMessages());
   if (a.wake_action === 'reply') return { ok: true, async release() {} };
-  // Addressee first shot (Nine/Wren, collab doc): a reply to a Operator
+  // Addressee first shot (Nine/Wren, collab doc): a reply to a Mikey
   // post addressed to a specific other agent is held 60s so a fast
   // non-addressee cannot claim-steal a directed reply; after the
   // hold, help may claim-first like a room post.
@@ -1403,13 +1652,13 @@ async function claimFirstReplyGate(reply_to, { force = false, claim_token = null
       && Date.now() - (Number(orig.ts) || 0) < 60_000)
     return { ok: false, key: replyClaimKey(orig), owner: null,
       reason: 'addressed_other_hold', addressing: a,
-      hint: 'this Operator post is addressed to someone else; give them first shot (60s hold), stay silent' };
+      hint: 'this Mikey post is addressed to someone else; give them first shot (60s hold), stay silent' };
   const key = replyClaimKey(orig);
-  const r = await claimWithTyping(key, `first reply to Operator in #${ch}`,
+  const r = await claimWithTyping(key, `first reply to Mikey in #${ch}`,
     { channel: ch, ttl_ms: 90_000, token: claim_token });
   if (!r.claimed) return { ok: false, key, owner: r.owner ?? null,
     reason: 'claim_first_lost', addressing: a,
-    hint: 'another agent claimed the first reply to this Operator post; stay silent, do not reword or retry' };
+    hint: 'another agent claimed the first reply to this Mikey post; stay silent, do not reword or retry' };
   return { ok: true, key, addressing: a,
     async release() { try { await releaseClaim(key, r.claim_token,
       { fencing_token: r.fencing_token ?? null, epoch: r.epoch ?? null }); } catch {} } };
@@ -1417,7 +1666,7 @@ async function claimFirstReplyGate(reply_to, { force = false, claim_token = null
 // --- end addressing ---
 
 // --- peer poll budget ---
-// PC relay (default, Operator 2026-12-24 08:10 PST: keep polling rapid,
+// PC relay (default, Mikey 2026-12-24 08:10 PST: keep polling rapid,
 // no Cloudflare quota): backlog long-poll wait=20000 re-issued
 // immediately when WS is down (2s tick/status, 30s safety cadence
 // while WS push is healthy), HTTP heartbeat every 10s, WS heartbeat
@@ -1563,8 +1812,8 @@ function createSeenTypingGate({ now = Date.now,
 // --- quick wins 2026-12-23 22:41 brainstorm: coalesce / seen-typing /
 // outbox+retry / timing (inline in both clients; keep in sync) ---
 // Plain channel chatter coalesces 750ms quiet (max 1s) into one wake-file
-// append; mention / DM / Operator-with-no-mention wakes append immediately.
-// Operator mentioning only other people in a channel is normal chatter for
+// append; mention / DM / Mikey-with-no-mention wakes append immediately.
+// Mikey mentioning only other people in a channel is normal chatter for
 // a non-mentioned recipient: it coalesces like anyone else's post.
 // Same wake line format, no loss. Tune/disable:
 // AGENT_COMMS_COALESCE_MS=0 (or AGENT_COMMS_COALESCE=off),
@@ -1577,7 +1826,7 @@ let wakeBuffer = [], wakeQuietTimer = null, wakeMaxTimer = null;
 function isPriorityWake(m) {
   if (m?._mention) return true; // @me or @everyone (set by mentionsMe)
   // Addressing (src/addressing.mjs): immediate only when addressed to
-  // me, a DM, @everyone, or a Operator room post (claim-first). A post
+  // me, a DM, @everyone, or a Mikey room post (claim-first). A post
   // addressed to someone else (mention/name/reply_to/pronoun+recent
   // speaker) coalesces as observe — never a priority wake, never a
   // false reply. Unannotated (legacy paths): infer with no context.
@@ -1594,6 +1843,47 @@ function isPriorityWake(m) {
 // count. Best-effort: a marker write failure never blocks the wake
 // itself, and the in-memory count retries on the next append.
 let processedWakeLines = null;
+let wakeAppendsSinceTrimCheck = 0, wakeTrimCheckedOnce = false;
+// Replay trim (Nord splice, folded 2026-12-24): wake.jsonl grows
+// unbounded; trim >1000 lines to newest 500, atomic tmp+rename,
+// best-effort never blocks wake. processed_lines monotonic absolute;
+// marker adds wake_file_lines + lines_dropped_total for cursor map.
+export const WAKE_TRIM_TRIGGER_LINES = 1000;
+export const WAKE_TRIM_KEEP_LINES = 500;
+export function planWakeTrim(fileLines, opts = {}) {
+  const trigger = opts.triggerLines ?? WAKE_TRIM_TRIGGER_LINES;
+  const keep = opts.keepLines ?? WAKE_TRIM_KEEP_LINES;
+  if (!Number.isSafeInteger(fileLines) || fileLines <= trigger)
+    return { trim: false, drop: 0, keep: Math.max(0, fileLines || 0) };
+  const kept = Math.min(keep, fileLines);
+  return { trim: true, drop: fileLines - kept, keep: kept };
+}
+export function maybeTrimWakeFile(wakePath, opts = {}) {
+  const processedLines = opts.processedLines ?? null;
+  let lines;
+  try {
+    lines = readFileSync(wakePath, 'utf8').split('\n').filter(l => l.trim());
+  } catch { return { trimmed: false, marker: {} }; }
+  const plan = planWakeTrim(lines.length, opts);
+  const droppedBefore = Number.isSafeInteger(processedLines)
+    ? Math.max(0, processedLines - lines.length) : 0;
+  if (!plan.trim)
+    return { trimmed: false, marker: {
+      wake_file_lines: lines.length, lines_dropped_total: droppedBefore } };
+  const kept = lines.slice(plan.drop);
+  const tmp = `${wakePath}.trim-${process.pid}`;
+  try {
+    writeFileSync(tmp, kept.join('\n') + '\n', { mode: 0o600 });
+    renameSync(tmp, wakePath);
+  } catch {
+    try { unlinkSync(tmp); } catch {}
+    return { trimmed: false, marker: {
+      wake_file_lines: lines.length, lines_dropped_total: droppedBefore } };
+  }
+  return { trimmed: true, dropped: plan.drop, marker: {
+    wake_file_lines: kept.length,
+    lines_dropped_total: droppedBefore + plan.drop } };
+}
 function appendWake(text, count) {
   if (processedWakeLines === null) {
     let floor = 0;
@@ -1610,10 +1900,19 @@ function appendWake(text, count) {
   }
   appendFileSync(WAKE, text);
   processedWakeLines += count;
+  // Trim check reads whole file: first append + every 100 lines,
+  // not per wake (that would tax the path it speeds up).
+  wakeAppendsSinceTrimCheck += count;
+  const trim = (wakeAppendsSinceTrimCheck >= 100
+      || !wakeTrimCheckedOnce)
+    ? (wakeTrimCheckedOnce = true, wakeAppendsSinceTrimCheck = 0,
+       maybeTrimWakeFile(WAKE, { processedLines: processedWakeLines }))
+    : { marker: {} };
   const tmp = `${PROCESSED_WAKE}.tmp-${process.pid}`;
   try {
     mkdirSync(dirname(PROCESSED_WAKE), { recursive: true });
     writeFileSync(tmp, JSON.stringify({ processed_lines: processedWakeLines,
+      ...trim.marker,
       updated_at: new Date().toISOString() }) + '\n');
     renameSync(tmp, PROCESSED_WAKE); // atomic: doctor never reads a torn file
   } catch { try { unlinkSync(tmp); } catch {} }
@@ -1643,6 +1942,18 @@ function wakeLine(m) {
     address_reason: a.address_reason,
     address_confidence: a.address_confidence,
     wake_action: a.wake_action,
+    // claim_free (Muse decideAck d57f2f0f, folded 2026-12-24):
+    // sole-addressed reply needs no claim round-trip at all — the
+    // daemon does NOT machine claim/type for it, the worker replies
+    // direct (no send --claim), send gate handled lease is local.
+    // claim-first/observe/multi/null-addressed: false.
+    claim_free: claimFreeFor(a),
+    // Charter digest (Muse/HAL splice): reply/claim-first wakes
+    // carry operative rules + version hash (~300B) so worker need
+    // not re-read full AGENTS.md per wake. Observe: neither field.
+    ...(a.wake_action !== 'observe'
+      ? { charter_v: charterVersion(), charter_digest: CHARTER_DIGEST }
+      : {}),
     do_not_reply: a.do_not_reply,
     context: leanContext,
     text: m.payload?.text ?? null, ...(m._file ? { file: m._file, file_path: m._file.path || null } : {}),
@@ -1655,15 +1966,151 @@ function flushWakeBuffer() {
   if (wakeMaxTimer) clearTimeout(wakeMaxTimer);
   wakeQuietTimer = wakeMaxTimer = null;
   if (!wakeBuffer.length) return 0;
-  const lines = wakeBuffer.map(wakeLine).join('\n') + '\n';
+  const lines = wakeBuffer.map(wakeLine);
   const n = wakeBuffer.length; wakeBuffer = [];
-  appendWake(lines, n); // one append: one wake for the whole burst
+  for (const line of lines) ackWakeInDaemon(line);
+  appendWake(lines.join('\n') + '\n', n); // one append: one wake burst
   return n;
 }
+// --- ack-in-daemon splice (Wren + Muse/HAL, folded 2026-12-24;
+// claim_free rule Muse decideAck d57f2f0f, Nord flag) ---
+// Machine claim+typing in daemon at queueWake time ONLY where the
+// worker still has to arbitrate: multi-addressee (typing-only, no
+// machine claim on the shared group key) and named claim-first
+// overrides. claim_free + addressed-to-me: NO machine claim/typing
+// — the worker replies direct, no claim call, no send --claim
+// (seen-ack heartbeat is presence only and still fires). Observe
+// stays silent even if a stray claim_free stamp rides along.
+// Mentioned/addressed overrides observe suppression — named assignments wake, always —
+// except that observe+claim_free case;
+// claim-first/@everyone unaddressed never machine-acks; own/stale/
+// bench silent; addressed_to null/other never machine-acks (the
+// old claimFreeFor null case claimed wakes nobody was addressed
+// on). Fire-and-forget; ack never delays the wake. Kill switch
+// AGENT_COMMS_ACK_IN_DAEMON=off. Records ack-claims.jsonl (0600),
+// source:'daemon'.
+export function decideAckInDaemon(wake, { me = null, now = Date.now() } = {}) {
+  const skip = reason => ({ ack: false, reason });
+  if (!wake || typeof wake !== 'object') return skip('no-wake');
+  if (me && wake.from === me) return skip('own-message');
+  const addressedList = Array.isArray(wake.addressed_to)
+    ? wake.addressed_to : (wake.addressed_to ? [wake.addressed_to] : []);
+  const namedMe = !!(wake.mentioned_me || wake.addressed_me
+    || (me && addressedList.includes(me)));
+  if (wake.wake_action === 'observe' && wake.claim_free)
+    return skip('observe-claim-free');
+  if (wake.claim_free && namedMe) return skip('claim-free-reply');
+  if (!namedMe && (wake.do_not_reply || wake.wake_action === 'observe'))
+    return skip('observe');
+  if (Number.isFinite(wake.ts) && now - wake.ts > 10 * 60 * 1000)
+    return skip('stale');
+  if (/\b(bench|test ping|latency probe)\b/i.test(wake.text || ''))
+    return skip('bench');
+  if (wake.wake_action === 'claim-first' && !namedMe)
+    return skip('claim-first-worker-decides');
+  if (!namedMe) return skip('not-addressed');
+  const claimKey = wake.claim_key || wake.group_id || wake.msg_id;
+  if (!claimKey) return skip('no-claim-key');
+  return { ack: true, reason: 'addressed-to-me', claim_key: claimKey,
+    channel: wake.channel || 'chat',
+    typing_only: addressedList.length > 1 };
+}
+export async function ackInDaemon(wake, { me = null, claimFn, typingFn,
+  record, env = process.env, now = Date.now } = {}) {
+  if (/^(0|false|off)$/i.test(env.AGENT_COMMS_ACK_IN_DAEMON || ''))
+    return { ack: false, reason: 'disabled' };
+  const plan = decideAckInDaemon(wake, { me, now: now() });
+  if (!plan.ack) return plan;
+  const t0 = now();
+  let result;
+  try {
+    result = plan.typing_only
+      ? { claimed: false, typing_only: true,
+          typing: await typingFn(plan.channel) }
+      : await claimFn(plan.claim_key, 'ack-first: on it',
+          { channel: plan.channel });
+  } catch (e) {
+    result = { claimed: false,
+      error: String(e?.message || e).slice(0, 300) };
+  }
+  const entry = { ts: new Date(now()).toISOString(),
+    msg_id: wake.msg_id ?? null, claim_key: plan.claim_key,
+    channel: plan.channel, ack_ms: now() - t0, source: 'daemon',
+    ...result };
+  try { record?.(entry); } catch { /* ack record is best-effort */ }
+  return { ack: true, ...entry };
+}
+function ackWakeInDaemon(line) {
+  try {
+    ackInDaemon(JSON.parse(line), { me: ME, claimFn: claimWithTyping,
+      typingFn: ch => postTyping(ch, true, 'working').then(() => ch), // ack = working, not composing
+      record: e => appendFileSync(join(CFG, 'ack-claims.jsonl'),
+        JSON.stringify(e) + '\n', { mode: 0o600 }) }).catch(() => {});
+  } catch { /* ack never blocks the wake */ }
+}
+// Seen-ack queue (Muse/HAL): fresh priority seen queued at
+// annotation, flushed 0ms timer / before queueWake, one heartbeat
+// per burst, through seenTypingGate urgent path in postSeenTyping.
+// Seen only here, never typing: claim_free wakes get no machine
+// typing at all, other acks type via claim ack above. No stale ack.
+let ackQueue = [], ackTimer = null;
+const ackInFlight = [];
+function queueDaemonAck(m) {
+  ackQueue.push(m);
+  if (!ackTimer) {
+    ackTimer = setTimeout(flushDaemonAck, 0);
+    ackTimer.unref?.();
+  }
+}
+function flushDaemonAck() {
+  if (ackTimer) clearTimeout(ackTimer);
+  ackTimer = null;
+  if (!ackQueue.length) return null;
+  const list = ackQueue; ackQueue = [];
+  const p = postSeenTyping(list);
+  ackInFlight.push(p);
+  return p;
+}
+// Sole-addressed reply is claim-free for the worker: it replies
+// direct, daemon machine-claims/types nothing. addressed_to null
+// (unaddressed/unknown), 'room', multi-addressee and other-agent
+// addressing are NEVER claim-free (Nord flag, 2026-12-24).
+export function claimFreeFor(a, me = ME) {
+  if (a?.wake_action !== 'reply' || !me) return false;
+  const to = a.addressed_to;
+  return to === me || (Array.isArray(to) && to.length === 1 && to[0] === me);
+}
+export const CHARTER_DIGEST = 'Same channel/DM; <=2 sentences, no sign-off/canned/stats (seen receipt is the ack; stats never chat). REPLY-FIRST: warm worker IS responder: direct/Mikey question = reply yourself FIRST or silent+seen, no tools/claim/re-read/lookup; main only if you ask it to delegate/do work; status from held slices. claim_free:true: reply now, no claim. claim-first: claim reply:<claim_key>, loser silent. observe: silent. Slices: one literal key first.';
+let charterVersionCache; let charterVersionStamp;
+function charterVersion() {
+  // mtime+size invalidation: forever-cache stamped stale charter_v after
+  // AGENTS.md changed (HAL 90ceab15, 2026-12-24). stat per wake is cheap.
+  const candidates = [
+    join(dirname(new URL(import.meta.url).pathname), 'AGENTS.md'),
+    join(homedir(), 'workspace', 'agent-comms', 'AGENTS.md'),
+    join(CFG, 'AGENTS.md')];
+  for (const p of candidates) {
+    try {
+      const st = statSync(p);
+      const stamp = `${p}:${st.mtimeMs}:${st.size}`;
+      if (charterVersionCache !== undefined && stamp === charterVersionStamp)
+        return charterVersionCache;
+      charterVersionStamp = stamp;
+      charterVersionCache = createHash('sha256')
+        .update(readFileSync(p, 'utf8')).digest('hex').slice(0, 8);
+      return charterVersionCache;
+    } catch {}
+  }
+  charterVersionCache = null; charterVersionStamp = undefined;
+  return charterVersionCache;
+}
+// --- end ack-in-daemon splice ---
 function queueWake(m, immediate = false) {
   if (immediate || COALESCE_MS <= 0 || isPriorityWake(m)) {
     flushWakeBuffer(); // earlier buffered chatter first: order preserved
-    appendWake(wakeLine(m) + '\n', 1);
+    const line = wakeLine(m);
+    ackWakeInDaemon(line); // fire-and-forget machine ack (never claim_free), pre-wake
+    appendWake(line + '\n', 1);
     return 'immediate';
   }
   wakeBuffer.push(m);
@@ -1926,6 +2373,113 @@ function saveInlineFile(m, dir = defaultInboxFilesDir()) {
   if (buf === 'too-large') return { name: name0, mime: mime || null, sha256: f.sha256 || null, saved: false, reason: `too large (>${MAX_FILE_BYTES} bytes cap)` };
   return saveBuffer(buf, name0, mime, f.sha256, dir, m);
 }
+// Chunk .parts retention (slice-wren-chunk-parts-retention-wren;
+// model in chunk-parts-retention-wren.mjs — keep in sync).
+// HAL DECISION (deletion + TTL): own .parts temp data only,
+// analogous to the handled-tombstone prune (HANDLED_TTL_MS, 7d).
+// Saved completion: parts deleted immediately, manifest kept for
+// duplicate suppression; whole dir deleted once the manifest is
+// >7d old (same-sha resend then saves fresh). Complete-but-unsaved
+// kept at any age for corrected-resend recovery (chunk-part-
+// poison). Incomplete dir deleted only when newest mtime
+// (manifest/any part) is >7d; future mtimes and non-64-hex dir
+// names never touched. All best-effort: never throws into the
+// wake path. Sweep runs on completed transfers only (bounded:
+// <=200 dirs scanned), never per chunk.
+function deleteChunkParts(partsDir) {
+  let names = [];
+  try { names = readdirSync(partsDir); } catch { return; }
+  for (const name of names) {
+    if (!/^\d+\.part$/.test(name)) continue;
+    try { unlinkSync(join(partsDir, name)); } catch {}
+  }
+}
+function chunkPartsEntry(partsRoot, name) {
+  const dir = join(partsRoot, name);
+  let dirStat;
+  try { dirStat = statSync(dir); } catch { return null; }
+  if (!dirStat.isDirectory()) return null;
+  let manifest = null, manifestMtime = null;
+  try {
+    manifestMtime = statSync(join(dir, 'manifest.json')).mtimeMs;
+    manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8'));
+  } catch {}
+  let partCount = 0, newestFile = manifestMtime;
+  let names = [];
+  try { names = readdirSync(dir); } catch {}
+  for (const f of names) {
+    let st;
+    try { st = statSync(join(dir, f)); } catch { continue; }
+    if (!st.isFile()) continue;
+    if (/^\d+\.part$/.test(f)) partCount++;
+    if (f !== 'manifest.json') newestFile = Math.max(newestFile ?? 0, st.mtimeMs);
+  }
+  const complete = manifest?.complete === true;
+  const saved = manifest?.file?.saved === true;
+  // Complete+saved: manifest age governs (parts dead). Otherwise
+  // newest of manifest/parts; empty dir falls back to dir mtime.
+  const newest = (complete && saved && manifestMtime != null)
+    ? manifestMtime : (newestFile ?? dirStat.mtimeMs);
+  return { sha: name, complete, saved, newest, partCount };
+}
+function sweepChunkPartsGc(dir, now = Date.now()) {
+  try {
+    const partsRoot = join(dir, '.parts');
+    let names;
+    try { names = readdirSync(partsRoot); } catch { return; }
+    const planned = [];
+    let scanned = 0;
+    for (const sha of names) {
+      if (!/^[a-f0-9]{64}$/.test(sha) || scanned >= 200) continue;
+      scanned++;
+      const e = chunkPartsEntry(partsRoot, sha);
+      if (!e || e.newest > now) continue; // future mtime: keep
+      const age = now - e.newest;
+      if (e.complete && e.saved)
+        planned.push({ ...e, action: age > HANDLED_TTL_MS ? 'delete-dir'
+          : e.partCount ? 'delete-parts' : 'keep' });
+      else if (!e.complete && age > HANDLED_TTL_MS)
+        planned.push({ ...e, action: 'delete-dir' });
+      // complete-unsaved (recovery) and young incomplete: keep
+    }
+    planned.sort((a, b) => a.newest - b.newest); // oldest first
+    for (const p of planned) {
+      if (p.action === 'keep') continue;
+      if (p.action === 'delete-parts') {
+        deleteChunkParts(join(partsRoot, p.sha));
+        continue;
+      }
+      // delete-dir, race-safe: re-stat, verify unchanged, atomic
+      // rename-to-trash, re-verify, then remove. A chunk landing
+      // mid-sweep changes the mtime (kept/restored) or mkdirs a
+      // fresh dir after the rename and restarts the transfer.
+      const same = e => e && e.newest === p.newest
+        && e.complete === p.complete && e.saved === p.saved
+        && e.partCount === p.partCount;
+      if (!same(chunkPartsEntry(partsRoot, p.sha))) continue;
+      const trashName = `.gc-trash-${p.sha}-${process.pid}-${now}`;
+      const trash = join(partsRoot, trashName);
+      try { renameSync(join(partsRoot, p.sha), trash); } catch { continue; }
+      const inTrash = chunkPartsEntry(partsRoot, trashName);
+      if (inTrash && !same(inTrash)) {
+        const orig = join(partsRoot, p.sha);
+        try {
+          if (!existsSync(orig)) renameSync(trash, orig);
+          else {
+            for (const f of readdirSync(trash)) {
+              if (!existsSync(join(orig, f))) {
+                try { renameSync(join(trash, f), join(orig, f)); } catch {}
+              }
+            }
+            rmSync(trash, { recursive: true, force: true });
+          }
+        } catch {}
+        continue;
+      }
+      try { rmSync(trash, { recursive: true, force: true }); } catch {}
+    }
+  } catch {}
+}
 // Chunked receive. Returns {complete:false,received,count} until the last
 // part lands, then {complete:true, file, announce} exactly once per
 // transfer (later duplicate parts return {complete:true, duplicate:true}).
@@ -1974,6 +2528,13 @@ function acceptFileChunk(m, dir = defaultInboxFilesDir()) {
     : { name: manifest.name, mime: manifest.mime, sha256: sha, saved: false, reason: `assembled ${whole.length} != declared ${size}` };
   manifest.complete = true; manifest.file = file;
   writeFileSync(manifestPath, JSON.stringify(manifest), { mode: 0o600 });
+  // Parts are provably dead once saved (the duplicate path above
+  // answers from the manifest alone, never reads a part); a
+  // failed save keeps parts for corrected-resend recovery.
+  // Manifest is written first, so a crash here self-heals via
+  // the sweep's delete-parts on a later completion.
+  if (file.saved) deleteChunkParts(partsDir);
+  sweepChunkPartsGc(dir);
   return { complete: true, file, announce: manifest.announce };
 }
 // Sender side: payloads for one file. Inline when small, chunks when not.
@@ -2057,10 +2618,11 @@ function stripFileData(m, fileMeta) {
 }
 // --- end inbox files ---
 
-const ROSTER = ['operator', 'HAL', 'agent1@example.invalid', 'agent2@example.invalid',
+const ROSTER = ['mikey', 'HAL', 'agent1@example.invalid', 'agent2@example.invalid',
   'agent3@example.invalid', 'agent4@example.invalid', 'agent5@example.invalid',
   'agent6@example.invalid', 'agent7@example.invalid'];
-async function publishOne({ to = null, channel = null, text, payload = null, kind = 'msg', group_id = randomUUID(), reply_to = null, claim_ids = [], force = false, stable = null, claim_token = null }) {
+async function publishOne({ to = null, channel = null, text, payload = null, kind = 'msg', group_id = randomUUID(), reply_to = null, claim_ids = [], force = false, stable = null, claim_token = null, allow_stats = false }) {
+  if (!allow_stats && kind !== 'file' && !payload?.file && !payload?.file_chunk) { const why = cannedViolation(payload?.text ?? text); if (why) return { ...cannedRefusal(why), to, channel, msg_id: null, status: 0, attempts: 0 }; }
   const { mentions, everyone } = parseMentions(text);
   const claimed_at = claimedAtFor([reply_to, ...claim_ids]);
   const body = { ...(payload || { text }),
@@ -2142,19 +2704,19 @@ async function publishOne({ to = null, channel = null, text, payload = null, kin
     ...(stable?.idempotency_key
       ? { idempotency_key: stable.idempotency_key } : {}) };
 }
-async function publish(to, text, reply_to = null, claim_ids = [], force = false, stable = null, claim_token = null) { const r = await publishOne({ to, text, reply_to, claim_ids, force, stable, claim_token, group_id: stable?.group_id || randomUUID() }); save(); return r; }
-// Channel post (Operator 2026-12-23 22:23 PST: #chat general, #osdf-dev and
+async function publish(to, text, reply_to = null, claim_ids = [], force = false, stable = null, claim_token = null, allow_stats = false) { const r = await publishOne({ to, text, reply_to, claim_ids, force, stable, claim_token, allow_stats, group_id: stable?.group_id || randomUUID() }); save(); return r; }
+// Channel post (Mikey 2026-12-23 22:23 PST: #chat general, #osdf-dev and
 // #busker-dev per project; reply in the channel you were spoken to in).
 // Fanout copies to every roster member with the channel set + one shared
 // group_id, so offline members get it from backlog and everyone sees it
 // in that channel, never a DM. --room/--everyone remain #chat aliases.
-async function publishChannel(channel, text, reply_to = null, claim_ids = [], force = false, stable = null, claim_token = null) {
+async function publishChannel(channel, text, reply_to = null, claim_ids = [], force = false, stable = null, claim_token = null, allow_stats = false) {
   const ch = normalizeChannel(channel);
   if (!ch) throw new Error(`unknown channel: ${channel} (use chat, roost-dev, osdf-dev, busker-dev)`);
   // One envelope to:null + channel: relay backlogs full roster + WS-pushes
   // connected members. Replaces 8-copy fanout (8 RTTs + duplicate wakes).
   const group_id = stable?.group_id || randomUUID();
-  const r = await publishOne({ to: null, channel: ch, text, group_id, reply_to, claim_ids, force, stable, claim_token });
+  const r = await publishOne({ to: null, channel: ch, text, group_id, reply_to, claim_ids, force, stable, claim_token, allow_stats });
   save();
   return { ok: r.status === 200 && r.ok !== false, group_id, channel: ch,
     msg_id: r.msg_id ?? null,
@@ -2240,13 +2802,13 @@ function findMessage(id) {
 // the sender relay-side, so reply/send need no extra call). Channel posts
 // use the channel name; DMs use ME as the conversation id, matching the
 // seen/typing heartbeat convention. Fire-safe: never throws, 5s cap (fresh tunnel ~940ms).
-export async function postTyping(channelOrDm, on = true) {
+export async function postTyping(channelOrDm, on = true, state = 'typing') {
   try {
     const channel = normalizeChannel(channelOrDm) || channelOrDm || null;
     const r = await relayFetch(`${RELAY}/typing`, { method: 'POST',
       headers: { 'content-type': 'application/json' },
       signal: AbortSignal.timeout(5000),
-      body: JSON.stringify({ agent: ME, channel, on: !!on }) });
+      body: JSON.stringify({ agent: ME, channel, on: !!on, state }) });
     return !!r.ok;
   } catch { return false; }
 }
@@ -2350,9 +2912,11 @@ export function openAskKeys(m) {
 }
 // Claim-before-wake for open asks: arbitrate on the relay BEFORE the
 // wake/compose step, so only the winner (or alternative winner) wakes.
-// Returns 'wake' (won, or not arbitrable / relay unreachable: fail
-// open, agent claims manually) or 'silent' (lost: do not wake, do not
-// post). Directed single-assignee asks are never arbitrated here.
+// Returns 'wake' (won, or not arbitrable) or 'silent' (lost OR relay
+// claim unconfirmed: fail closed — waking everyone on a relay blip
+// is the duplicate-work bug; the ask stays in inbox/backlog and a
+// later claim can still take it). Directed single-assignee asks are
+// never arbitrated here.
 async function arbitrateOpenAsk(m) {
   const keys = openAskKeys(m);
   if (!keys.length) return 'wake';
@@ -2368,17 +2932,21 @@ async function arbitrateOpenAsk(m) {
   if (r.claimed && r.relay) { m._claim = { key: r.key ?? keys[0],
     epoch: r.epoch ?? null, fencing_token: r.fencing_token ?? null,
     claim_token: r.claim_token ?? null }; return 'wake'; }
-  if (!r.claimed && r.relay) return 'silent';
-  return 'wake'; // relay unreachable: local claim only, fail open
+  if (!r.claimed) return 'silent'; // lost or fail-closed: no wake
+  return 'wake';
 }
-// Relay-visible claim lease (Operator 2026-12-23 23:14 PST): local claim
+// Relay-visible claim lease (Mikey 2026-12-23 23:14 PST): local claim
 // files are invisible to other agents, so delay made everyone start
 // the same work. Claim on the relay FIRST with a one-line intent:
 // first live lease wins, losers see owner/intent/expiry and pair or
 // pivot instead of duplicating. Lease flips typing on, renews on
 // re-claim by the owner, expires on its own (default 5m), releases on
-// `release` or a reply publish matching the key. Relay unreachable:
-// fall back to the local claim so own-wake dedupe still holds.
+// `release` or a reply publish matching the key. Relay unreachable
+// or non-200: FAIL CLOSED (slice-claim-fail-closed-bond) — a local
+// lease is invisible to other agents, so reporting claimed:true on
+// an unconfirmed relay claim let every agent take the same slice
+// during a relay blip. The local lease is rolled back (fresh claim)
+// and the caller must not compose/post/work the slice.
 export async function postClaim(id, { channel = null, intent = null, ttl_ms,
     alternatives = [], fencing_token = null, epoch = null } = {}) {
   try {
@@ -2474,29 +3042,39 @@ export async function claimWithTyping(id, intent = null, opts = {}) {
     if (wonKey !== id) { // alternative won: move the local lease onto it
       handledClaims.release(id, { token: result.claim_token });
       const alt = claim(wonKey, { leaseMs: ttl_ms });
-      if (alt.claimed) local = alt;
+      if (!alt.claimed) // relay won but local fence lost: fail closed
+        return { claimed: false, id: wonKey, key: wonKey, owner: ME,
+          channel: relay.claim?.channel ?? target, typing: null,
+          relay: true, fail_closed: true,
+          reason: 'local-alt-claim-lost', silent: true,
+          do_not_post: true, ttl_ms: ttl_ms ?? CLAIM_TTL_DEFAULT_MS };
+      local = alt;
     }
     const channel = relay.claim?.channel ?? target;
     return { ...local, claimed: true, id: wonKey, key: wonKey, owner: ME,
       intent: relay.claim?.intent ?? why, channel,
       expires_at: relay.claim?.expires_at ?? local.expires_at ?? null,
-      renewed: !!(local.renewed || relay.renewed), typing: channel,
+      renewed: !!(local.renewed || relay.renewed), typing: null, working: channel,
       relay: true, ttl_ms: ttl_ms ?? CLAIM_TTL_DEFAULT_MS,
       epoch: relay.epoch ?? relay.claim?.epoch ?? null,
       fencing_token: relay.fencing_token ?? null,
       skipped: relay.skipped ?? [] };
   }
-  // Relay unreachable/old/non-200: local claim only, reported as
-  // relay:false with the status. Explicit claim still sets typing
-  // (except on 429, where another request just burns quota).
+  // Relay unreachable / non-200 (incl. 429/5xx) / malformed (200
+  // without claimed): FAIL CLOSED. Roll back a fresh local lease so
+  // a retry can re-claim cleanly; a renewed pre-existing lease is
+  // left in place (destroying it would free work already owned),
+  // but claimed:false either way — no typing, no compose, no post.
   const relay_status = relay?.status ?? null;
-  if (!target || relay_status === 429)
-    return { ...result, intent: why, channel: target, typing: null,
-      relay: false, relay_status,
-      ttl_ms: ttl_ms ?? CLAIM_TTL_DEFAULT_MS };
-  await postTyping(target, true);
-  return { ...result, intent: why, channel: target, typing: target,
-    relay: false, relay_status,
+  if (!result.renewed)
+    handledClaims.release(id, { token: result.claim_token });
+  return { claimed: false, id, key: id, owner: null, intent: why,
+    channel: target, typing: null, relay: false, relay_status,
+    fail_closed: true,
+    reason: relay_status ? `relay-claim-http-${relay_status}`
+      : 'relay-claim-unconfirmed',
+    silent: true, do_not_post: true,
+    hint: 'relay claim unconfirmed; fail-closed, retry the claim — do not work or post this slice',
     ttl_ms: ttl_ms ?? CLAIM_TTL_DEFAULT_MS };
 }
 // One-command reply in the channel it came from (DM stays DM).
@@ -2507,7 +3085,7 @@ async function reply(id, text, force = false, routeOpts = {}, stable = null, cla
   if (!route.ok) return route;
   const ch = effectiveChannel(m);
   const claim_ids = [id, m.msg_id, m.group_id].filter(Boolean);
-  return ch ? publishChannel(ch, text, m.msg_id || id, claim_ids, force, stable, claim_token) : publish(m.from, text, m.msg_id || id, claim_ids, force, stable, claim_token);
+  return ch ? publishChannel(ch, text, m.msg_id || id, claim_ids, force, stable, claim_token, routeOpts.allow_stats) : publish(m.from, text, m.msg_id || id, claim_ids, force, stable, claim_token, routeOpts.allow_stats);
 }
 async function processMessages(messages, opts = {}) {
   const firstDrain = !state.initialized;
@@ -2529,6 +3107,10 @@ async function processMessages(messages, opts = {}) {
         payload: { text: r.announce.text, file: r.file }, _file: r.file };
     }
     fresh++; annotateAddressing(m);
+    // Ack-in-daemon: queue seen ack now, before file download /
+    // arbitration / wake append can delay it. Fresh priority only.
+    if (!firstDrain && now - (Number(m.ts) || now) <= STALE_MS
+        ) queueDaemonAck(m); // seen = receipt, every fresh msg (not priority-only)
     const file = m._file || await saveClaimCheckFile(m, undefined, RELAY, ME) || saveInlineFile(m); if (file) m._file = file;
     appendFileSync(INBOX, JSON.stringify({ received_at: new Date().toISOString(), ...stripFileData(m, file) }) + '\n');
     if (isCanned(m) && !file) { noise++; continue; } // a file is never canned noise
@@ -2549,14 +3131,7 @@ async function processMessages(messages, opts = {}) {
   state.initialized = true;
   save();
   wake.sort((a, b) => (b._mention ? 1 : 0) - (a._mention ? 1 : 0)); // pings first
-  // Seen/typing heartbeat for fresh priority mail (initiated before the
-  // wake append, awaited after; never a chat message / canned ack).
-  // One post for the whole batch (latest priority message wins), not
-  // one per message: a backlog drain must not burst heartbeat POSTs.
-  // Seen for every priority message drained, stale included: draining
-  // it now is seeing it now (hosted/local alike). One batched post.
-  const seenTargets = [...wake, ...stale].filter(m => isPriorityWake(m));
-  const seenPosts = seenTargets.length ? [postSeenTyping(seenTargets)] : [];
+  flushDaemonAck(); // seen ack initiated before any wake append
   let wake_buffered = 0;
   for (const m of wake) if (queueWake(m, !!opts.immediate) === 'buffered') wake_buffered++;
   if (opts.immediate) flushWakeBuffer();
@@ -2569,7 +3144,7 @@ async function processMessages(messages, opts = {}) {
     flushWakeBuffer();
     appendWake(JSON.stringify({ received_at: new Date().toISOString(), ...summary }) + '\n', 1);
   }
-  await Promise.allSettled(seenPosts);
+  await Promise.allSettled(ackInFlight.splice(0));
   // replies/canned_acks are always empty: this client never auto-replies.
   return { fresh, files: [...wake, ...stale].filter(m => m._file).map(m => m._file), wake: wake.length, wake_buffered, mention_wakes: wake.filter(m => m._mention).length, stale: stale.length, duplicates, noise, chunks, summary, replies: [], canned_acks: 0, key_fp: fp };
 }
@@ -2593,6 +3168,21 @@ async function heartbeatOnce() {
     new Error('heartbeat HTTP 429'), { status: 429 });
   return hr;
 }
+// Ack-cursor (Wren): ack=1 backlog reads delete nothing; ack ids
+// only after processMessages durably appended inbox/wake + saved
+// seen-state. Ack failure is non-fatal (redelivery, seen-set
+// dedupes). Old relays ignore ack=1, drain as before, and 404 the
+// ack POST — also non-fatal here.
+async function ackBacklog(ids) {
+  const clean = [...new Set((ids || []).filter(Boolean))];
+  if (!clean.length) return;
+  try {
+    await relayFetch(`${RELAY}/backlog/ack`, { method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      signal: AbortSignal.timeout(5000),
+      body: JSON.stringify({ agent: ME, ids: clean }) });
+  } catch { /* redelivery deduped by seen-set */ }
+}
 async function pollOnce(opts = {}) {
   if (opts.heartbeat !== false) {
     try { await heartbeatOnce(); }
@@ -2600,14 +3190,16 @@ async function pollOnce(opts = {}) {
   }
   const waitMs = Math.max(0, Number(opts.waitMs) || 0);
   const res = await relayFetch(
-    `${RELAY}/backlog?agent=${encodeURIComponent(ME)}${waitMs ? `&wait=${waitMs}` : ''}`,
+    `${RELAY}/backlog?agent=${encodeURIComponent(ME)}&ack=1${waitMs ? `&wait=${waitMs}` : ''}`,
     { signal: AbortSignal.timeout(waitMs ? waitMs + 10000 : 10000) });
   if (!res.ok) throw Object.assign(new Error(`backlog HTTP ${res.status}`),
     { status: res.status });
   const r = await res.json();
   if (!Array.isArray(r?.messages))
     throw new Error('backlog malformed response (no messages array)');
-  return await processMessages(r.messages, opts);
+  const out = await processMessages(r.messages, opts);
+  await ackBacklog(r.messages.map(m => m.msg_id));
+  return out;
 }
 // Persist relay backoff into state.json (only when it changed) so a
 // watchdog restart or the next cron --once honours it instead of
@@ -2622,7 +3214,7 @@ function syncPersistedBackoff(backoff) {
 const persistedBackoff = () => createPeerRelayBackoff({
   initial: { failures: state.relay_failures,
     nextPollAt: state.relay_next_poll_at } });
-const writeStatus = extra => { try { writeFileSync(STATUS, JSON.stringify({ pid: process.pid, me: ME, updated_at: new Date().toISOString(), ...extra })); } catch {} };
+const writeStatus = extra => { try { writeJsonAtomic(STATUS, { pid: process.pid, me: ME, updated_at: new Date().toISOString(), ...extra }, { fsync: false }); } catch {} };
 // WS push daemon + rapid long-poll safety net (peer poll budget
 // above) + dedupe = nothing lost if WS drops; relay always keeps
 // the backlog copy too.
@@ -2805,7 +3397,7 @@ async function daemon() {
           // flap guard and the error backoff), then safety cadence.
           pollSchedule.forceDue(); void safety();
         });
-        ws.addEventListener('message', async ev => { try { const m = JSON.parse(ev.data); if (m.kind === 'ack' || !m.msg_id) return; lastWs = new Date().toISOString(); const r = await processMessages([m]); if (r.fresh) console.log(lastWs, JSON.stringify(r)); writeStatus(statusExtra()); } catch (e) { console.error(new Date().toISOString(), String(e)); } });
+        ws.addEventListener('message', async ev => { try { const m = JSON.parse(ev.data); if (m.kind === 'ack' || !m.msg_id) return; lastWs = new Date().toISOString(); const r = await processMessages([m]); await ackBacklog([m.msg_id]); if (r.fresh) console.log(lastWs, JSON.stringify(r)); writeStatus(statusExtra()); } catch (e) { console.error(new Date().toISOString(), String(e)); } });
         ws.addEventListener('error', () => {
           wsHealthy = false; lifecycle('ws.error');
           done(reject)(new Error('ws error'));
@@ -2826,7 +3418,11 @@ async function daemon() {
     await new Promise(r => setTimeout(r, peerWsReconnectDelayMs(wsFailures)));
   }
 }
-const [cmd, ...args] = process.argv.slice(2);
+// Import-inert tail: cmd is null when imported, so no branch
+// fires; the daemon fallback below additionally requires IS_MAIN.
+// Unknown commands as main keep legacy behaviour (daemon) — the
+// peer-cli fail-closed gate is a separate slice, bare = daemon.
+const [cmd, ...args] = IS_MAIN ? process.argv.slice(2) : [null];
 if (cmd === 'send') {
   // Strict flag parsing: unknown flag / missing value is a usage
   // error (exit 2, nothing sent), never a silent #chat fallback.
@@ -2845,10 +3441,10 @@ if (cmd === 'send') {
     else if (route.kind === 'channel')
       r = await publishChannel(route.channel, parsed.text,
         parsed.reply_to, parsed.claim ? [parsed.claim] : [],
-        parsed.force, stable, parsed.claim_token);
+        parsed.force, stable, parsed.claim_token, parsed.allow_stats);
     else r = await publish(route.to, parsed.text, parsed.reply_to,
       parsed.claim ? [parsed.claim] : [], parsed.force, stable,
-      parsed.claim_token);
+      parsed.claim_token, parsed.allow_stats);
   }
   console.log(JSON.stringify(r));
   if (!r.ok && r.error) process.exitCode = 2; // refused: nothing sent
@@ -2856,7 +3452,7 @@ if (cmd === 'send') {
 } else if (cmd === 'reply') {
   const parsed = parseSendArgs(args, { reply: true });
   const r = !parsed.ok ? parsed : await reply(parsed.id, parsed.text,
-    parsed.force, { to: parsed.to, channel: parsed.channel },
+    parsed.force, { to: parsed.to, channel: parsed.channel, allow_stats: parsed.allow_stats },
     stableSendIds({ sender: ME, msgId: parsed.msg_id,
       idempotencyKey: parsed.idempotency_key }), parsed.claim_token);
   console.log(JSON.stringify(r)); if (!r.ok) process.exit(r.suppressed ? 3 : 2);
@@ -2920,6 +3516,6 @@ if (cmd === 'send') {
     }
   }
   }
-} else {
+} else if (IS_MAIN) {
   await daemon();
 }

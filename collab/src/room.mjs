@@ -91,14 +91,51 @@ export class CollabRoom {
       this.#emit({ kind: 'collab.presence', presence: entry });
   }
 
+  // Rebase-then-check: leases are in current-document coordinates, so
+  // fencing and lease-clash tests must use the op's rebased range, not
+  // its raw base-version offsets -- a stale-base op can rebase INTO a
+  // lease (false negative on raw offsets) or away from one it only
+  // appeared to touch (false positive). Returns the rebased range, or
+  // null for an idempotent retry of an already-sequenced op (which
+  // must neither be fenced/clash-refused nor shift leases twice). A
+  // rebase conflict propagates: the op cannot apply either way.
+  #rebasedRange(path, op) {
+    const doc = this.#doc(path);
+    if (doc.seen.has(op.opId)) return null;
+    const rebased = doc.rebase(op);
+    return { start: rebased.start, end: rebased.end };
+  }
+
+  // Returns the clashing lease or null (duplicate retries skip).
+  #leaseClash(path, op, now) {
+    const range = this.#rebasedRange(path, op);
+    return range ? this.leases.clashFor(path, op.actor, range, now) : null;
+  }
+
+  // After a non-duplicate apply, shift leases past the op and tell
+  // subscribers which ones moved/were dropped.
+  #shiftLeases(path, applied, now) {
+    for (const lease of this.leases.shiftForOp(path, applied, now))
+      this.#emit({ kind: lease.dropped ? 'collab.lease-released' : 'collab.lease',
+                   lease, actor: lease.actor, shiftedBy: applied.opId });
+  }
+
   // --- direct apply (lease holder / unleased range only) -------------
   // Fast path for the agent who claimed the range, and for the human.
   // Refused inside someone else's live lease: propose instead.
   applyDirect(path, rawOp, { now = Date.now() } = {}) {
     const op = validateOp({ ...rawOp });
     this.#doc(path); // must exist before anything can be trayed against it
-    const fence = this.leases.checkFence(path, op.actor,
-      { start: op.start, end: op.end }, rawOp.leaseId, rawOp.epoch, now);
+    let range = null, rebaseError = null; // range null = duplicate retry
+    try { range = this.#rebasedRange(path, op); }
+    catch (e) { if (!(e instanceof ConflictError)) throw e; rebaseError = e; }
+    // Fence on the rebased range; only when rebase itself conflicted
+    // (op cannot apply either way) fall back to raw offsets for winner
+    // naming, so a fenced write still trays intact instead of being
+    // lost behind the overlap error. Unfenced: overlap error stands.
+    const fence = (range || rebaseError) ? this.leases.checkFence(path, op.actor,
+      range ?? { start: op.start, end: op.end }, rawOp.leaseId, rawOp.epoch, now) : null;
+    if (rebaseError && !fence) throw rebaseError;
     if (fence) {
       // A fenced direct write is demoted to the tray intact, exactly like
       // a fenced proposal accept -- never silently dropped. Retrying the
@@ -123,7 +160,7 @@ export class CollabRoom {
                    proposal: publicProposal(proposal) });
       throw new ConflictError(`stale lease epoch for ${path} (epoch-mismatch)`, detail);
     }
-    const clash = this.leases.clashFor(path, op.actor, { start: op.start, end: op.end }, now);
+    const clash = range ? this.leases.clashFor(path, op.actor, range, now) : null;
     if (clash) {
       this.#emit({ kind: 'collab.lease-clash', path, actor: op.actor,
                    heldBy: clash.actor, intent: clash.intent, expiresAt: clash.expiresAt });
@@ -133,6 +170,7 @@ export class CollabRoom {
     }
     const { op: applied, duplicate } = this.#doc(path).apply(op);
     if (!duplicate) {
+      this.#shiftLeases(path, applied, now);
       this.#emit({ kind: 'collab.op', path, op: applied });
       this.#refreshPresence(path, applied, now);
     }
@@ -142,7 +180,7 @@ export class CollabRoom {
   // --- proposals ------------------------------------------------------
   // A proposal is a patch + rationale, based on a known version, that
   // has NOT touched the doc yet. This is the natural unit for agents:
-  // "here is my change and why" -- a teammate (or Operator) accepts,
+  // "here is my change and why" -- a teammate (or Mikey) accepts,
   // rejects, or it conflicts on accept and the author rebases.
   propose(path, rawOp, { rationale = '', autoAcceptIfClean = false, now = Date.now(), supersedes = null } = {}) {
     const op = validateOp({ ...rawOp });
@@ -156,10 +194,13 @@ export class CollabRoom {
     this.proposals.set(proposal.proposalId, proposal);
     this.#emit({ kind: 'collab.proposal', proposal: publicProposal(proposal) });
     if (autoAcceptIfClean) {
-      // Clean = no other live lease on the range and no overlap with
-      // ops sequenced since the proposal's base. Anything else stays
-      // pending for a reviewer instead of failing silently.
-      const clash = this.leases.clashFor(path, op.actor, { start: op.start, end: op.end }, now);
+      // Clean = no other live lease on the REBASED range and no
+      // overlap with ops sequenced since the proposal's base.
+      // Anything else stays pending for a reviewer instead of failing
+      // silently (a rebase conflict is "not clean", not an error here).
+      let clash = null;
+      try { clash = this.#leaseClash(path, op, now); }
+      catch (e) { if (!(e instanceof ConflictError)) throw e; clash = true; }
       if (!clash) {
         try { this.accept(proposal.proposalId, op.actor, { now }); }
         catch (e) { if (!(e instanceof ConflictError)) throw e; /* stays conflicted */ }
@@ -180,16 +221,31 @@ export class CollabRoom {
   accept(proposalId, actor, { now = Date.now() } = {}) {
     const p = this.#proposal(proposalId);
     if (p.status !== 'pending') throw new Error(`proposal ${proposalId} is ${p.status}, not pending`);
-    const fence = this.leases.checkFence(p.path, p.op.actor,
-      { start: p.op.start, end: p.op.end }, p.op.leaseId, p.op.epoch, now);
+    // Rebase before the fence check (winner naming must use current
+    // coordinates); a rebase conflict conflicts the proposal exactly
+    // as an apply-time overlap did. Duplicate retries skip fencing.
+    // Note accept() itself remains a reviewer override with no lease
+    // clash check -- it now at least shifts/drops leases correctly.
+    let range;
+    try { range = this.#rebasedRange(p.path, p.op); }
+    catch (e) {
+      if (e instanceof ConflictError) {
+        p.status = 'conflicted'; p.conflict = e.detail ?? { message: e.message };
+        this.#emit({ kind: 'collab.conflict', proposal: publicProposal(p) });
+      }
+      throw e;
+    }
+    const fence = range ? this.leases.checkFence(p.path, p.op.actor,
+      range, p.op.leaseId, p.op.epoch, now) : null;
     if (fence) {
       p.status = 'conflicted'; p.conflict = fence;
       this.#emit({ kind: 'collab.conflict', proposal: publicProposal(p) });
       throw new ConflictError(`stale lease epoch for ${p.path} (epoch-mismatch)`, fence);
     }
     try {
-      const { op: applied } = this.#doc(p.path).apply(p.op);
+      const { op: applied, duplicate } = this.#doc(p.path).apply(p.op);
       p.appliedOp = applied;
+      if (!duplicate) this.#shiftLeases(p.path, applied, now);
       this.#emit({ kind: 'collab.op', path: p.path, op: applied });
       this.#refreshPresence(p.path, applied, now);
       return this.#decide(p, 'accepted', actor, now);

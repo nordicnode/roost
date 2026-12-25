@@ -4,7 +4,7 @@
 // Outbound-only clients (no inbound port on any agent VM, R6).
 // Deploy: free tier only. Secrets (roster HAL pubkey) via wrangler secret /
 // dashboard, never in repo. See docs/INTEGRATION.md B1.
-// R2 claim-check (Operator approved 2026-12-23 22:37 PST): >2MiB files POST
+// R2 claim-check (Mikey approved 2026-12-23 22:37 PST): >2MiB files POST
 // raw bytes to /file (binding FILES -> bucket agent-comms), envelope
 // carries {name,mime,sha256,size,claim_check,r2_key}; receivers GET /file
 // and verify sha/size/magic before saving. Roster-id check only, same
@@ -13,14 +13,14 @@
 const ACK = ['sent', 'relayed', 'delivered', 'acked', 'done'];
 
 // --- mentions (inline copy of src/mentions.mjs; keep in sync) ---
-// @HAL/@operator/@everyone/@<email>/@agent-peer/@008 ping: mentioned
+// @HAL/@mikey/@everyone/@<email>/@agent8/@008 ping: mentioned
 // agent wakes immediately (priority), dedupe group_id first, no canned ack.
-const MENTION_ROSTER = ['operator','HAL','agent1@example.invalid','agent2@example.invalid',
+const MENTION_ROSTER = ['mikey','HAL','agent1@example.invalid','agent2@example.invalid',
   'agent3@example.invalid','agent4@example.invalid','agent5@example.invalid',
   'agent6@example.invalid','agent7@example.invalid'];
 const MENTION_ALIASES = new Map();
 for (const id of MENTION_ROSTER) { MENTION_ALIASES.set(id.toLowerCase(), id); MENTION_ALIASES.set(id.split('@')[0].toLowerCase(), id); }
-for (const n of ['007','008','009','0010','0011','0012']) MENTION_ALIASES.set(n, `agentpeer${n}@example.invalid`);
+for (const n of ['007','008','009','0010','0011','0012']) MENTION_ALIASES.set(n, `nordicnode${n}@gmail.com`);
 for (const [id,name] of Object.entries({'agent1@example.invalid':'Bond','agent2@example.invalid':'Nord','agent4@example.invalid':'Ten','agent5@example.invalid':'Wren','agent6@example.invalid':'Muse','agent3@example.invalid':'Nine','agent7@example.invalid':'Lark'})) MENTION_ALIASES.set(name.toLowerCase(),id); // @Nord etc (display-names.mjs)
 function parseMentions(text) {
   const mentions = []; let everyone = false;
@@ -46,7 +46,7 @@ function mentionsMe(m, me) {
 // --- end mentions ---
 
 // --- channels (inline copy of src/channels.mjs; keep in sync) ---
-// Operator 2026-12-23/24: #chat + #roost-dev + #osdf-dev + #busker-dev; old
+// Mikey 2026-12-23/24: #chat + #roost-dev + #osdf-dev + #busker-dev; old
 // everyone/room pair is gone, both alias to #chat for old clients.
 const CHANNELS = ['chat', 'roost-dev', 'osdf-dev', 'busker-dev'];
 const CHANNEL_ALIASES = new Map([['chat','chat'],['general','chat'],['room','chat'],
@@ -62,7 +62,7 @@ const effectiveChannel = e => normalizeChannel(e?.channel) || normalizeChannel(e
 
 
 // --- R2 claim-check files ---
-const FILE_ROSTER = ['operator','HAL','agent1@example.invalid','agent2@example.invalid',
+const FILE_ROSTER = ['mikey','HAL','agent1@example.invalid','agent2@example.invalid',
   'agent3@example.invalid','agent4@example.invalid','agent5@example.invalid',
   'agent6@example.invalid','agent7@example.invalid'];
 const FILE_MIMES = new Set(['image/png','image/jpeg','image/gif','image/webp','application/pdf',
@@ -144,7 +144,7 @@ function sanitizeTyping(tc) {
   return normalizeChannel(tc) || (MENTION_ROSTER.includes(tc) ? tc : null); // channel or DM peer id
 }
 // Relay-side typing (2026-12-23): peers on old clients emit no typing at
-// all, and new clients only on priority mail, so Operator saw only HAL
+// all, and new clients only on priority mail, so Mikey saw only HAL
 // typing. The relay now flips typing on itself: publish marks the
 // recipients who will handle a message, backlog drain marks a polling
 // client that just picked fresh work up, sending clears the sender, and
@@ -187,9 +187,9 @@ function presenceView(raw) {
   return { at: Number(raw.at) || null, detail };
 }
 // Mark/clear typing through storePresence so seen survives; never mark
-// operator typing (he is the human watching the indicators).
+// mikey typing (he is the human watching the indicators).
 async function markTyping(storage, agent, conversation) {
-  if (!conversation || agent === 'operator' || !MENTION_ROSTER.includes(agent)) return;
+  if (!conversation || agent === 'mikey' || !MENTION_ROSTER.includes(agent)) return;
   await storePresence(storage, agent, { typing_channel: conversation });
 }
 async function clearTyping(storage, agent) {
@@ -205,12 +205,12 @@ async function applyPublishTyping(storage, e) {
 }
 // Conversation a drained backlog message puts `agent` to work in, or
 // null: a DM to them, a channel post mentioning them / @everyone, or a
-// channel post from operator. Plain peer channel chatter marks nobody.
+// channel post from mikey. Plain peer channel chatter marks nobody.
 function typingConversationFor(e, agent) {
   if (!e || e.from === agent) return null;
   const channel = effectiveChannel(e);
   if (channel) {
-    return (e.from === 'operator' || mentionsMe(e, agent)) ? channel : null;
+    return (e.from === 'mikey' || mentionsMe(e, agent)) ? channel : null;
   }
   return e.to === agent ? agent : null; // DM: typing_channel = recipient
 }
@@ -218,7 +218,7 @@ function typingConversationFor(e, agent) {
 async function markTypingFromBacklog(storage, agent, messages) {}
 
 
-// --- relay-visible claim lease (Operator 2026-12-23 23:14 PST) ---
+// --- relay-visible claim lease (Mikey 2026-12-23 23:14 PST) ---
 // Delay made agents start the same fix invisibly and step on each
 // other's toes: local claim files are invisible cross-agent, typing
 // shows someone working but not what on. First live claim wins; the
@@ -253,7 +253,7 @@ function sanitizeIntent(v) {
   const t = v.replace(/\s+/g, ' ').trim().slice(0, 140);
   return t || null;
 }
-// Semantic overlap (Operator screenshot 2026-12-24 11:18 PST): exact-key
+// Semantic overlap (Mikey screenshot 2026-12-24 11:18 PST): exact-key
 // CAS alone let slice-collab-install-path-check (008) and
 // slice-collab-path-check (0012) both win the same work. Two literal
 // slice claims overlap when their key tokens mostly contain one
@@ -497,13 +497,13 @@ function packageVersionResponse(req) {
 }
 // --- end peer package ---
 
-// --- collab coordination core (MVP0, Operator approved 2026-12-23) ---
+// --- collab coordination core (MVP0, Mikey approved 2026-12-23) ---
 // Hands-off auto-apply: no human accept/reject gate. A patch that is
 // fenced, overlaps intervening work, or reports failing tests is not
 // lost and does not clobber -- it lands in the proposal tray intact.
 // Lives inside the existing RelayRoom DO (no new DO class/migration);
 // all state persisted in DO storage under collab:* keys. Roster-only:
-// operator + HAL + 7 peers (MENTION_ROSTER). Trust model is the relay's
+// mikey + HAL + 7 peers (MENTION_ROSTER). Trust model is the relay's
 // existing one: the `agent` field is roster-checked, not signed (B5
 // signature verification is separate scope), so the server stamps
 // author/ts/seq itself and ignores any client-supplied author/ts/seq.
@@ -1303,7 +1303,7 @@ export class RelayRoom {
       const body = await req.json().catch(() => null);
       if (!body || typeof body !== 'object' || typeof body.agent !== 'string' || !body.agent)
         return Response.json({ ok: false, error: 'agent required' }, { status: 400 });
-      if (!MENTION_ROSTER.includes(body.agent) || body.agent === 'operator')
+      if (!MENTION_ROSTER.includes(body.agent) || body.agent === 'mikey')
         return Response.json({ ok: false, error: 'unknown agent' }, { status: 403 });
       const key = sanitizeClaimKey(body.claim_key ?? body.key
         ?? body.group_id ?? body.msg_id
@@ -1400,7 +1400,7 @@ export class RelayRoom {
     // members), not only connected sessions. Channel copies are
     // normalised to:null above, so no recipient sees a channel post
     // addressed to them personally.
-    const ROSTER = ['operator', 'HAL', 'agent1@example.invalid', 'agent2@example.invalid',
+    const ROSTER = ['mikey', 'HAL', 'agent1@example.invalid', 'agent2@example.invalid',
       'agent3@example.invalid', 'agent4@example.invalid', 'agent5@example.invalid',
       'agent6@example.invalid', 'agent7@example.invalid'];
     const targets = e.to ? [e.to]
@@ -1409,7 +1409,7 @@ export class RelayRoom {
     for (const t of targets) {
       const socks = this.sessions.get(t);
       if (socks?.size) { for (const s of socks) { try { s.send(JSON.stringify(e)); delivered++; } catch {} } }
-      // Always backlog too: a WS session under an identity (e.g. operator)
+      // Always backlog too: a WS session under an identity (e.g. mikey)
       // must not swallow messages the polling desktop app needs to see.
       // Clients dedupe by msg_id/group_id.
       const q = (await this.state.storage.get(`backlog:${t}`)) ?? [];

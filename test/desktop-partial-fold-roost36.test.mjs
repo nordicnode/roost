@@ -63,14 +63,14 @@ test('per-agent chips: aggregation, unknown counts, tray, filter', () => {
     desktopPerAgentChipsHtml } = helpers();
   const versions = [
     { version: 1, author: 'ten@x', added: 10, removed: 2 },
-    { version: 2, author: 'operator', added: 3, removed: 0 },
+    { version: 2, author: 'mikey', added: 3, removed: 0 },
     { version: 3, author: 'ten@x', added: 4, removed: null },
   ];
   const tray = [
     { author: 'ten@x', status: 'conflict',
       ops: [{ text: 'a\nb\n', deleted: 'old' }] },
-    { author: 'operator', status: 'queued', ops: [{ text: 'x' }] },
-    { author: 'operator', status: 'applied', ops: [{ text: 'in v2' }] },
+    { author: 'mikey', status: 'queued', ops: [{ text: 'x' }] },
+    { author: 'mikey', status: 'applied', ops: [{ text: 'in v2' }] },
     { author: 'muse@x', status: 'superseded', ops: [] },
   ];
   let s = desktopPerAgentDiff({ versions, tray });
@@ -80,7 +80,7 @@ test('per-agent chips: aggregation, unknown counts, tray, filter', () => {
     [16, 3, 2, 1, 3]);
   assert.equal(s.chips[0].delsKnown, false); // unknown, never faked 0
   assert.deepEqual([s.totals.versions, s.totals.tray], [3, 2]);
-  s = desktopPerAgentDiff({ versions, tray, filter: 'operator' });
+  s = desktopPerAgentDiff({ versions, tray, filter: 'mikey' });
   assert.deepEqual(s.visibleVersions.map(v => v.version), [2]);
   assert.equal(s.visibleTray.length, 1);
   assert.equal(s.hiddenTray, 1); // hidden tray counted, not silent
@@ -92,15 +92,15 @@ test('per-agent chips: aggregation, unknown counts, tray, filter', () => {
   assert.deepEqual(perAgentFilterSelection(s, 0),
     { filter: 'ten@x', diffSel: 3 }); // pins author's latest
   assert.deepEqual(perAgentFilterSelection(
-    desktopPerAgentDiff({ versions, tray, filter: 'operator' }), 1),
+    desktopPerAgentDiff({ versions, tray, filter: 'mikey' }), 1),
     { filter: null, diffSel: null }); // re-click clears
   assert.deepEqual(perAgentFilterSelection(s, -1),
     { filter: null, diffSel: null });
   const html = desktopPerAgentChipsHtml(
-    desktopPerAgentDiff({ versions, tray, filter: 'operator' }),
-    { short: a => a === 'operator' ? 'Operator' : 'Ten',
+    desktopPerAgentDiff({ versions, tray, filter: 'mikey' }),
+    { short: a => a === 'mikey' ? 'Mikey' : 'Ten',
       authorColor: () => '#e67e22' });
-  assert.ok(html.includes('>Ten</span>') && html.includes('>Operator</span>'));
+  assert.ok(html.includes('>Ten</span>') && html.includes('>Mikey</span>'));
   assert.ok(!html.includes('@')); // no roster id in the DOM
   assert.ok(html.includes('data-per-agent-index="1" aria-pressed="true"'));
   assert.ok(html.includes('−?'));

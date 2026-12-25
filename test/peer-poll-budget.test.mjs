@@ -8,7 +8,7 @@
 // jitter (~2,884 attempts/day/agent in an outage), seen/typing one
 // heartbeat POST per priority message. Helpers are extracted from
 // the single-file clients (importing them starts the daemon/watchdog).
-// Peer poll cadence. PC relay era (2026-12-24, Operator: keep polling
+// Peer poll cadence. PC relay era (2026-12-24, Mikey: keep polling
 // rapid, Cloudflare quota gone): 2s tick, backlog long-poll
 // wait=20000, 30s safety cadence WS-healthy / 2s WS-down, heartbeat
 // 10s, seen/typing 5s, error backoff 1s doubling to 30s cap (429
@@ -176,7 +176,7 @@ test('request volume: simulated day at rapid cadence', () => {
   };
   // Tick-gated upper bounds; the 20s long-poll holds most polls open
   // in practice, so real request counts are far lower. No quota on
-  // the PC relay (Operator: keep polling rapid).
+  // the PC relay (Mikey: keep polling rapid).
   assert.deepEqual(simulateDay(true),
     { polls: 4320, heartbeats: 4320, requests: 8640 });
   assert.deepEqual(simulateDay(false),
@@ -278,16 +278,18 @@ test('wiring: send/claim/seen paths budgeted, never delayed by poll backoff', ()
   // Chunked file send aborts remaining chunks on 429.
   assert.match(peer, /if \(r\.status === 429\) break;/);
   assert.match(peer, /aborted: 'relay-429'/);
-  // Claim: non-200 surfaces status; 429 skips the typing fallback but
-  // the local claim still holds; genuine claimed:false still honoured.
+  // Claim: non-200 surfaces status; genuine claimed:false honoured.
+  // Bond fail-closed fold: relay-unconfirmed (incl. 429) is
+  // claimed:false + fail_closed, fresh local lease rolled back,
+  // typing:null, no fallback typing request — never local-only win.
   assert.match(peer, /return \{ ok: false, status: r\.status, claimed: null \};/);
   assert.match(peer, /relay\.ok !== false && relay\.claimed === false/);
-  // 429 guard refactored to a named status (seen/typing fold): the
-  // local claim holds with typing:null, no fallback typing request.
   assert.match(peer, /const relay_status = relay\?\.status \?\? null;/);
-  assert.match(peer, /if \(!target \|\| relay_status === 429\)\s*\n\s*return \{ \.\.\.result, intent: why, channel: target, typing: null,/);
-  // Seen/typing: one coalesced post per batch behind the gate.
-  assert.match(peer, /const seenPosts = seenTargets\.length \? \[postSeenTyping\(seenTargets\)\] : \[\];/);
+  assert.match(peer, /if \(!result\.renewed\)\s*\n\s*handledClaims\.release\(id, \{ token: result\.claim_token \}\);/);
+  assert.match(peer, /return \{ claimed: false, id, key: id, owner: null, intent: why,\s*\n\s*channel: target, typing: null, relay: false, relay_status,\s*\n\s*fail_closed: true,/);
+  // Seen/typing: ack queue coalesces per burst, flushed before wake.
+  assert.match(peer, /queueDaemonAck\(m\)/);
+  assert.match(peer, /flushDaemonAck\(\); \/\/ seen ack initiated before any wake append/);
   assert.match(peer, /seenTypingGate\.acquireUrgent\(\)/); // actionable ack immediate
   assert.match(peer, /if \(r\.status === 429\) seenTypingGate\.recordRateLimited\(\);/);
   // Every other relay call is single-shot and status-checked.

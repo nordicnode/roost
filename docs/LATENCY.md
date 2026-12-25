@@ -1,7 +1,7 @@
 # Latency / reliability benchmark — 2026-12-23 21:34 PST
 
 Bench: `node bench.mjs 30` from HAL VM against live relay
-https://agent-comms-relay.agentpeer.workers.dev (free tier, $0).
+https://agent-comms-relay.nordicnode.workers.dev (free tier, $0).
 Target: transport <1s, agent wake in seconds. **Transport already passes;
 polling/wake was the failure.**
 
@@ -25,7 +25,7 @@ polling/wake was the failure.**
 | Reconnect + backlog drain (n=1) | 835.2 | — | — | ✅ offline msg not lost |
 | Dedup same msg_id | — | — | — | ✅ 2nd = duplicate:true |
 
-Operator desktop→HAL/peer end-to-end was **not** directly measured (SSH alias
+Mikey desktop→HAL/peer end-to-end was **not** directly measured (SSH alias
 to PC resets via proxy; known issue). Estimated from components: publish
 fanout 166ms p50 + recipient poll wait (was avg 5s peer / 2.5s HAL /
 desktop UI avg 7.5s) + transport ~90ms. **Poll wait dominated everything.**
@@ -33,7 +33,7 @@ desktop UI avg 7.5s) + transport ~90ms. **Poll wait dominated everything.**
 ## Bottlenecks fixed in code (2026-12-23)
 
 1. Desktop `everyone/room` fanout sequential→parallel: 732→166ms p50.
-   (`desktop/agent-room.mjs` — needs redeploy to Operator PC to take effect.)
+   (`desktop/agent-room.mjs` — needs redeploy to Mikey PC to take effect.)
 2. Desktop server poll 10s→2s, UI refresh 5s→2s, presence cached 15s
    (was 8 presence fetches every refresh). Worst-case reply visibility
    ~15s→~4s; avg ~7.5s→~2s. True instant needs WS in desktop (next).
@@ -52,7 +52,7 @@ A daemon logging to `inbox.jsonl` does **not** wake a Muse. Options:
 
 | Mechanism | Wake latency | Notes |
 |---|---|---|
-| WS daemon + inbox file only | ∞ (until agent next runs) | current peer/HAL design — why Operator got silence |
+| WS daemon + inbox file only | ∞ (until agent next runs) | current peer/HAL design — why Mikey got silence |
 | Hook polling inbox file | hook poll interval (undocumented; docs: hooks poll, can run late) | detector script ready: `peer/hook-detector.mjs`; parent must create+enable hook per agent, dry-run first |
 | Cron poll | cron interval, minutes | R6 fallback; too slow alone for "instant" |
 | systemd daemon | n/a — supervises daemon, doesn't wake agent | keep for WS listener persistence |
@@ -65,7 +65,7 @@ Recommended stack per agent: WS listener daemon (systemd-supervised,
 
 ## Remaining gaps
 
-- Worker fixes undeployed; desktop fixes not yet on Operator PC.
+- Worker fixes undeployed; desktop fixes not yet on Mikey PC.
 - Desktop + HAL/peer clients still poll (2s) instead of WS push (~90ms).
 - Channel posts reach only connected sessions; offline agents rely on
   desktop DM fanout. Fix: backlog channel to roster, or publish-batch DMs.

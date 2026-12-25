@@ -1,5 +1,5 @@
 // DM/context/activity (slice-dm-context-activity, 2026-12-24):
-// Operator screenshot: Activity showed only HAL<->Bond test DMs, no
+// Mikey screenshot: Activity showed only HAL<->Bond test DMs, no
 // thread/context/addressee basis. Root causes pinned here: relay
 // never stamped addressing, desktop composer had no reply UI (so
 // reply_to was never set), Activity/Mentions composer silently
@@ -51,7 +51,7 @@ test('relay stamps addressed_to+basis+confidence+context at publish', async () =
     const arrival = env(LARK, { payload: { text: 'NAME:Lark' } });
     await call('/publish', arrival);
     // Pronoun follow-on: recent-speaker, LOW confidence, context rides.
-    const follow = env('operator',
+    const follow = env('mikey',
       { payload: { text: 'Took you long enough to get here.' } });
     const pub = await call('/publish', follow);
     assert.equal(pub.json.addressed_to, LARK);
@@ -65,14 +65,14 @@ test('relay stamps addressed_to+basis+confidence+context at publish', async () =
     // Explicit reply_to beats mention/recent-speaker.
     const nordPost = env(NORD, { payload: { text: 'slice landed' } });
     await call('/publish', nordPost);
-    const reply = env('operator', { reply_to: nordPost.msg_id,
+    const reply = env('mikey', { reply_to: nordPost.msg_id,
       payload: { text: 'nice, thanks' } });
     const pub2 = await call('/publish', reply);
     assert.equal(pub2.json.addressed_to, NORD);
     assert.equal(pub2.json.address_reason, 'reply-to');
     assert.equal(pub2.json.address_confidence, 'high');
     // @mention stamps the named agent; channel to: is normalised null.
-    const ping = env('operator', { to: 'HAL',
+    const ping = env('mikey', { to: 'HAL',
       payload: { text: '@Nord take this' } });
     const pub3 = await call('/publish', ping);
     assert.deepEqual(pub3.json.addressed_to, [NORD]);
@@ -100,7 +100,7 @@ test('relay activity: DM context is that pair only, parent + chunk card', async 
           file_chunk: { transfer_id: 't1', name: 'a.png',
             mime: 'image/png', sha256: 'a'.repeat(64), size: 10,
             index: i, count: 3, data: 'AAAA' } } }));
-    const act = await call('/activity?agent=operator');
+    const act = await call('/activity?agent=mikey');
     const rec2 = act.json.messages.find(m => m.msg_id === dm2.msg_id);
     assert.equal(rec2.addressed_to, BOND);
     assert.equal(rec2.address_reason, 'dm');
@@ -118,7 +118,7 @@ test('relay activity: DM context is that pair only, parent + chunk card', async 
 });
 
 test('clients prefer relay stamp; recent-speaker is low, claim-first', () => {
-  const stamped = { msg_id: 's1', group_id: 'g1', from: 'operator',
+  const stamped = { msg_id: 's1', group_id: 'g1', from: 'mikey',
     to: null, channel: 'chat', ts: Date.now(),
     payload: { text: 'Took you long enough' },
     addressed_to: LARK, address_reason: 'recent-speaker',

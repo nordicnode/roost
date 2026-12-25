@@ -65,7 +65,7 @@ test('Ten seams: newest-first order, tray-only author, index pairing', () => {
   const { desktopPerAgentDiff, perAgentFilterSelection } = helpers();
   const versions = [ // newest-first as changesHtml now passes
     { version: 3, author: 'ten@x', added: 4, removed: 1 },
-    { version: 2, author: 'operator', added: 3, removed: 0 },
+    { version: 2, author: 'mikey', added: 3, removed: 0 },
     { version: 1, author: 'ten@x', added: 10, removed: 2 },
   ];
   const tray = [{ author: 'wren@x', status: 'conflict', ops: [] }];

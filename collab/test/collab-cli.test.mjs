@@ -398,7 +398,7 @@ test('--help exits 0 with usage; no command exits 1 as JSON', async () => {
   assert.match(none.json.error, /no command/);
 });
 
-test('agentlark cli-fix: auto idempotency key ignores lease/epoch/base; HTTP errors beat tray status', async () => {
+test('gjlg cli-fix: auto idempotency key ignores lease/epoch/base; HTTP errors beat tray status', async () => {
   const { autoIdempotencyKey, exitCodeFor } = await import('../cli.mjs');
   const base = { agent: AGENT, path: 'f.txt', ops: [{ start: 0, end: 1, text: 'x' }], intent: 'i' };
   const k1 = autoIdempotencyKey({ ...base, lease_id: 'lease-1', epoch: 1, base_version: 3, base_hash: 'h3' });
@@ -412,7 +412,7 @@ test('agentlark cli-fix: auto idempotency key ignores lease/epoch/base; HTTP err
   assert.equal(exitCodeFor(200, { status: 'applied' }), 0);
 });
 
-test('agentlark cli-fix: --find retry under a re-claimed lease reuses the idempotency key', async () => {
+test('gjlg cli-fix: --find retry under a re-claimed lease reuses the idempotency key', async () => {
   const stateFile = join(tmp, 'find-retry-state.json');
   const first = await cli(asAgent('patch', 'src/config.mjs',
     '--lease', 'lease-1', '--epoch', '2', '--intent', 'env port',

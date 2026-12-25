@@ -32,6 +32,9 @@ command -v node >/dev/null || { echo "node not found in PATH" >&2; exit 1; }
 run mkdir -p "$LIB_DIR" "$DATA_DIR" "$CONF_DIR" "$UNIT_DIR"
 run chmod 700 "$DATA_DIR" "$CONF_DIR"
 run install -m 644 "$SRC_DIR/relay.mjs" "$LIB_DIR/relay.mjs"
+run install -m 644 "$SRC_DIR/jobs-api.mjs" "$LIB_DIR/jobs-api.mjs"
+run install -m 644 "$SRC_DIR/job-board-seed.json" \
+  "$LIB_DIR/job-board-seed.json"
 # Peer package manifest, if present alongside pc-relay/, so
 # /package-version works from the installed location too.
 if [ -f "$SRC_DIR/../peer-package-manifest.json" ]; then

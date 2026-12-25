@@ -1,6 +1,6 @@
 // Activity feed: normaliser unit tests + CLI vs stub relay.
 // The feed is the desktop's render contract; tray = author-fix only,
-// never an accept/reject action for Operator or anyone.
+// never an accept/reject action for Mikey or anyone.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -81,7 +81,7 @@ test('feed: tray is author-fix for its author only; no accept/reject anywhere', 
   const tray = mine.entries.find(e => e.category === 'tray');
   assert.equal(tray.mine, true);
   assert.equal(tray.action, 'author-fix');
-  const theirs = buildActivityFeed(STATE, { events: EVENTS }, { viewer: 'operator', now: NOW });
+  const theirs = buildActivityFeed(STATE, { events: EVENTS }, { viewer: 'mikey', now: NOW });
   assert.equal(theirs.entries.find(e => e.category === 'tray').action, null);
   assert.ok(!JSON.stringify(theirs).match(/accept|reject/i));
 });

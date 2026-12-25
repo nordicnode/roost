@@ -80,10 +80,10 @@ test('HAL behavioral: observe flush <=1s lean, claim-first context lean, seen im
     assert.equal('address_basis' in obs, false);
     assert.equal(obs.address_reason, 'room'); // canonical field kept
 
-    // Claim-first (Operator room post): immediate wake, lean context
+    // Claim-first (Mikey room post): immediate wake, lean context
     // antecedent {from,text} only, seen ack posted in the same drain.
     heartbeats.length = 0;
-    await hal.processMessages([msg('k1', 'operator', 'status please')]);
+    await hal.processMessages([msg('k1', 'mikey', 'status please')]);
     const act = wakeLines().at(-1);
     assert.equal(act.msg_id, 'k1');
     assert.equal(act.wake_action, 'claim-first');
@@ -99,7 +99,7 @@ test('HAL behavioral: observe flush <=1s lean, claim-first context lean, seen im
 });
 
 test('label honesty: every HAL/peer heartbeat sends client local', () => {
-  // Operator 18:47: some still show hosted. Root: bare heartbeats omitted
+  // Mikey 18:47: some still show hosted. Root: bare heartbeats omitted
   // client, relay kept sticky prev (HAL hosted, peers null).
   assert.equal(halSrc.match(/agent: ME, client: 'local'/g).length, 3);
   assert.equal(peer.match(/agent: ME, client: 'local'/g).length, 3);

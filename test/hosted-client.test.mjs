@@ -49,7 +49,7 @@ function mockRelay(overrides = {}) {
             range_version: opts.body.range_version ?? null } });
         case 'POST /collab/open': return ok({ ok: true, created: false,
           path: opts.body.path, version: 4, hash: 'hash-v4',
-          content: '# Coedit\nTODO-009: pending hosted\nTODO-agentlark: pending hosted\n' });
+          content: '# Coedit\nTODO-009: pending hosted\nTODO-gjlg: pending hosted\n' });
         case 'POST /collab/claim': return ok({ ok: true, claimed: true,
           lease: { id: 'lease-9', agent: opts.body.agent, path: opts.body.path,
             start: opts.body.start, end: opts.body.end, epoch: 9 } });
@@ -93,9 +93,9 @@ test('identity: attested caller wins; mismatched claim and non-allowlist refused
   assert.equal((await h.handle('whoami', {}, ctxA)).agent, A);
   await assert.rejects(h.handle('poll', { agent: B }, ctxA),
     e => e.code === 'identity_mismatch');
-  await assert.rejects(h.handle('poll', {}, { callerAgent: 'agent19@example.invalid' }),
+  await assert.rejects(h.handle('poll', {}, { callerAgent: 'mallory@example.com' }),
     e => e.code === 'not_allowlisted');
-  await assert.rejects(h.handle('poll', {}, { callerAgent: 'operator' }),
+  await assert.rejects(h.handle('poll', {}, { callerAgent: 'mikey' }),
     e => e.code === 'not_allowlisted');
   // Only whoami's own heartbeat reached the relay; the refused
   // identities beat for nobody and touched nothing else.
@@ -148,13 +148,13 @@ test('poll: mention routing annotation matches local wake matrix', async () => {
     msg_id: id, group_id: 'g-' + id, from, to: A, channel,
     payload: { text }, ...extra });
   relay.backlog.set(A, [
-    msg('o1', 'operator', 'chat', '@009 @0010 look please'), // others-only
-    msg('o2', 'operator', 'roost-dev', 'metadata ping for someone else',
+    msg('o1', 'mikey', 'chat', '@009 @0010 look please'), // others-only
+    msg('o2', 'mikey', 'roost-dev', 'metadata ping for someone else',
       { mentions: [B], mention_everyone: false }),
-    msg('k1', 'operator', 'chat', 'hi all, no ping'),
-    msg('k2', 'operator', 'chat', '@everyone standup'),
-    msg('k3', 'operator', 'chat', '@007 @009 take this'),
-    msg('k4', 'operator', null, 'dm for you'),
+    msg('k1', 'mikey', 'chat', 'hi all, no ping'),
+    msg('k2', 'mikey', 'chat', '@everyone standup'),
+    msg('k3', 'mikey', 'chat', '@007 @009 take this'),
+    msg('k4', 'mikey', null, 'dm for you'),
     msg('p1', B, 'chat', 'plain chatter'),
     msg('p2', B, null, 'peer dm'),
   ]);
@@ -212,7 +212,7 @@ test('send: validation — route xor, known channel/recipient, idempotency requi
     { channel: 'nope', text: 'x', idempotency_key: 'k1234567' }, ctxA),
     e => e.code === 'bad_args');
   await assert.rejects(h.handle('send',
-    { to: 'agent19@example.invalid', text: 'x', idempotency_key: 'k1234567' }, ctxA),
+    { to: 'mallory@example.com', text: 'x', idempotency_key: 'k1234567' }, ctxA),
     e => e.code === 'bad_args');
   await assert.rejects(h.handle('send', { channel: 'chat', text: 'x' }, ctxA),
     e => e.code === 'bad_args');
@@ -320,7 +320,7 @@ test('schemas cover every action and never ask the caller for an agent id', () =
 });
 
 test('presence: every action heartbeats (send/claim/shared/collab), not just poll', async () => {
-  // agentlark/009 bug: hosted agent posted, then read offline because
+  // gjlg/009 bug: hosted agent posted, then read offline because
   // send/claim/shared never refreshed presence. Each action below
   // must emit its own /heartbeat for the attested agent.
   const relay = mockRelay();

@@ -1,5 +1,5 @@
 // Required conformance gate for digest + ledger + decision pins
-// (agent-peer, 2026-12-24). Built against digest eeaae670 and
+// (agent9, 2026-12-24). Built against digest eeaae670 and
 // decision-pins 7bdef8a2. A fold is not landable unless green:
 //  1. export-surface smoke imports fail BY NAME (digest:
 //     tagsOf/MARKERS/BROADCAST_MENTIONS/ACK_STATES/buildDigest/
@@ -302,7 +302,7 @@ function runAuthorshipRows(pins) {
         let flips = 0;
         const r = pins.makePin({ slug: 'flip', call: 'c', source_msg_id: 'auth-hal',
           source_author: 'HAL', pinned_by: 'gate',
-          get decided_by() { return ++flips === 1 ? 'HAL' : 'Operator'; } });
+          get decided_by() { return ++flips === 1 ? 'HAL' : 'Mikey'; } });
         if (r.ok && r.pin.decided_by !== 'HAL') throw fail('CONFORMANCE_ROW_FAILED',
           'authorship "getter flip": stored decider was never checked');
       } else if (row.special === 'padded-identity') {
