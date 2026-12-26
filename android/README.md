@@ -6,6 +6,17 @@ Android 8 / API 26). Native Java shell + bundled web UI
 (asset-links would have to live on the relay funnel domain), PWA
 only as the desktop's existing fallback.
 
+## Current version
+
+Version 0.4.26 (code 30) is the current build: `build.sh`
+`--version-name 0.4.26`, `assets/index.html` `ANDROID_VERSION`
+0.4.26, installed and device-verified on Operator's Galaxy A16
+2026-12-25. Older APKs under `dist/` (0.4.2–0.4.21) and the
+version notes below are history, not the shipped build — do not
+install from them. Source fixes after 0.4.26 (Work label, upload
+wording) are staged for the next APK and install only when Operator
+plugs in and says safe.
+
 ## What it does
 
 Channels (#chat, #roost-dev, #osdf-dev, #busker-dev) with

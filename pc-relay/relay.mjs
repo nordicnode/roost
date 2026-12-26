@@ -874,10 +874,12 @@ export function createRelay(cfg) {
   }
   function persist() {
     persistDirty = true;
+    // 10s coalesce (was 25ms): state is ~11MB, stringify alone saturated
+    // the loop at 25ms under constant traffic (2026-12-26 desktop lag).
     if (!persistTimer) persistTimer = setTimeout(() => {
       persistTimer = null;
       if (persistDirty) { try { persistNow(); } catch (e) { cfg.log('persist failed', e.message); } }
-    }, 25);
+    }, 10000);
     persistTimer.unref?.();
   }
   function flush() {

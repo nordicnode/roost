@@ -30,6 +30,31 @@ function atomicWrite(file, text, mode = null) {
   try { const dfd = fs.openSync(dir, 'r'); fs.fsyncSync(dfd); fs.closeSync(dfd); } catch { /* best-effort */ }
 }
 
+// Async twin of atomicWrite: same tmp+fsync+rename durability, but the
+// write/fsync wait happens off the event loop. 2026-12-26 root cause of
+// the desktop being unresponsive: relay state (11MB) + jobs state
+// (15MB) were synchronously stringified, written and fsynced TWICE
+// (main + .bak) on a 25ms coalesce / per jobs mutation, saturating
+// the relay loop (health 8-14s, timeouts). Saves are now async and
+// coalesced to the latest snapshot; .bak mirrors at most once a
+// minute. Crash-loss window is one in-flight write; clients dedupe.
+async function atomicWriteAsync(file, text, mode = null) {
+  const dir = path.dirname(file);
+  await fs.promises.mkdir(dir, { recursive: true });
+  const tmp = path.join(dir, `.${path.basename(file)}.tmp-${process.pid}-${Date.now()}`);
+  const fh = await fs.promises.open(tmp, 'w', mode ?? 0o666);
+  try {
+    if (mode != null) await fh.chmod(mode);
+    await fh.writeFile(text);
+    await fh.sync();
+  } finally { await fh.close(); }
+  await fs.promises.rename(tmp, file);
+  try {
+    const dh = await fs.promises.open(dir, 'r');
+    try { await dh.sync(); } finally { await dh.close(); }
+  } catch { /* best-effort */ }
+}
+
 function tryLoad(file, validate) {
   if (!fs.existsSync(file)) return { state: 'missing' };
   let raw;
@@ -56,13 +81,54 @@ export function createNeverEmptyStore({
   if (!statePath) throw new Error('statePath required');
   const bakPath = statePath + '.bak';
 
+  let writeInFlight = null;   // Promise of the running async save
+  let pendingText = null;     // latest snapshot queued behind it
+  let lastBakAt = 0;
+  let lastError = null;
+
+  async function drainWrites() {
+    while (pendingText != null) {
+      const text = pendingText;
+      pendingText = null;
+      await atomicWriteAsync(statePath, text, mode);
+      if (Date.now() - lastBakAt >= 60_000) {
+        lastBakAt = Date.now();
+        await atomicWriteAsync(bakPath, text, mode);
+      }
+    }
+  }
+
+  // Validate synchronously (callers rely on the throw), then queue an
+  // async coalesced write of the latest snapshot. Returns a promise
+  // for the drain; fire-and-forget callers are safe (errors are kept
+  // in lastError and surfaced by flush(), never unhandled).
   function save(data) {
+    const verdict = validate(data);
+    if (verdict !== true && !allowEmptyInit)
+      throw new NeverEmptyError(`refusing to save invalid/empty state: ${typeof verdict === 'string' ? verdict : 'validate rejected'}`);
+    pendingText = JSON.stringify(data, null, indent);
+    if (!writeInFlight) {
+      writeInFlight = drainWrites()
+        .catch(e => { lastError = e; })
+        .finally(() => { writeInFlight = null; });
+    }
+    return writeInFlight;
+  }
+
+  // Synchronous save for boot/seed and shutdown flush paths.
+  function saveSync(data) {
     const verdict = validate(data);
     if (verdict !== true && !allowEmptyInit)
       throw new NeverEmptyError(`refusing to save invalid/empty state: ${typeof verdict === 'string' ? verdict : 'validate rejected'}`);
     const text = JSON.stringify(data, null, indent);
     atomicWrite(statePath, text, mode);
-    atomicWrite(bakPath, text, mode); // .bak always mirrors last-known-good save
+    atomicWrite(bakPath, text, mode);
+    lastBakAt = Date.now();
+  }
+
+  async function flush() {
+    if (writeInFlight) await writeInFlight;
+    if (lastError) { const e = lastError; lastError = null; throw e; }
   }
 
   function load() {
@@ -82,7 +148,7 @@ export function createNeverEmptyStore({
       return info;
     }
     if (main.state === 'missing' && bak.state === 'missing') {
-      if (seed != null) { save(seed); return { data: JSON.parse(JSON.stringify(seed)), source: 'seed', recovered: false }; }
+      if (seed != null) { saveSync(seed); return { data: JSON.parse(JSON.stringify(seed)), source: 'seed', recovered: false }; }
       if (allowEmptyInit) return { data: null, source: 'empty-init', recovered: false };
       throw new NeverEmptyError('no state file, no .bak, no seed — refusing to start empty');
     }
@@ -91,7 +157,7 @@ export function createNeverEmptyStore({
       `state unrecoverable (main: ${main.why || main.state}; .bak: ${bak.why || bak.state}) — refusing to start empty, files untouched`);
   }
 
-  return { load, save, statePath, bakPath };
+  return { load, save, saveSync, flush, statePath, bakPath };
 }
 
 // Jobs-board validate: non-empty jobs array (shape depth is jobs-api's job;

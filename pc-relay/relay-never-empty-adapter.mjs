@@ -51,7 +51,21 @@ export function createJobsNeverEmptyAdapter({
   const api = createJobsApi({ roster, statePath, seedJobs: null,
     ...jobsOptions, ...(now ? { now } : {}) });
 
+  let lastMirrorAt = 0, mirrorTimer = null;
   function mirrorNow() {
+    // Throttled (2026-12-26): re-read+parse+stringify of the ~15MB jobs
+    // file on EVERY mutation saturated the relay loop. Mirror at most
+    // every 30s, trailing edge so the last mutation still mirrors.
+    const wait = 30_000 - (Date.now() - lastMirrorAt);
+    if (wait > 0) {
+      if (!mirrorTimer) mirrorTimer = setTimeout(() => {
+        mirrorTimer = null;
+        try { mirrorNow(); } catch (e) { log('JOBS NEVER-EMPTY MIRROR FAILED (trailing):', e.message); }
+      }, wait);
+      mirrorTimer.unref?.();
+      return null;
+    }
+    lastMirrorAt = Date.now();
     // Throws NeverEmptyError on empty/invalid on-disk state; .bak untouched.
     const data = JSON.parse(fs.readFileSync(statePath, 'utf8'));
     store.save(data);

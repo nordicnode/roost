@@ -536,19 +536,41 @@ export function createJobsApi({
   // same synchronous section (capCheck -> claimJob).
   let boardVersion = typeof loadedBoardVersion === 'number'
     ? loadedBoardVersion : 0;
+  // Async coalesced persist (2026-12-26 desktop-lag root cause): the
+  // board file is ~15MB; synchronous stringify+write+fsync on every
+  // mutation saturated the relay event loop (health 8-14s). Mutations
+  // now schedule one trailing write per 10s; stringify happens once
+  // per write, compact, and IO is async. Crash window <=10s of board
+  // mutations (in-memory board is the live truth; .bak mirrors).
+  let persistTimer = null, persistInFlight = false, persistAgain = false;
   function persist() {
     boardVersion++;
     if (!statePath) return;
-    const dir = path.dirname(statePath);
-    fs.mkdirSync(dir, { recursive: true });
-    const tmp = path.join(dir, `.${path.basename(statePath)}.tmp-${process.pid}-${Date.now()}`);
-    const fd = fs.openSync(tmp, 'w');
+    if (persistInFlight) { persistAgain = true; return; }
+    if (!persistTimer) {
+      persistTimer = setTimeout(writePersist, 10000);
+      persistTimer.unref?.();
+    }
+  }
+  async function writePersist() {
+    persistTimer = null;
+    if (persistInFlight) { persistAgain = true; return; }
+    persistInFlight = true;
     try {
-      fs.writeFileSync(fd, JSON.stringify({ version: 1, board_version: boardVersion, saved_at: now(), jobs }, null, 1));
-      fs.fsyncSync(fd);
-    } finally { fs.closeSync(fd); }
-    fs.renameSync(tmp, statePath); // atomic on same filesystem
-    try { const dfd = fs.openSync(dir, 'r'); fs.fsyncSync(dfd); fs.closeSync(dfd); } catch { /* dir fsync best-effort */ }
+      const dir = path.dirname(statePath);
+      await fs.promises.mkdir(dir, { recursive: true });
+      const tmp = path.join(dir, `.${path.basename(statePath)}.tmp-${process.pid}-${Date.now()}`);
+      const text = JSON.stringify({ version: 1, board_version: boardVersion, saved_at: now(), jobs });
+      const fh = await fs.promises.open(tmp, 'w');
+      try { await fh.writeFile(text); await fh.sync(); } finally { await fh.close(); }
+      await fs.promises.rename(tmp, statePath);
+      try {
+        const dh = await fs.promises.open(dir, 'r');
+        try { await dh.sync(); } finally { await dh.close(); }
+      } catch { /* dir fsync best-effort */ }
+    } catch { /* next mutation reschedules; never-empty mirror alarms */ }
+    persistInFlight = false;
+    if (persistAgain) { persistAgain = false; persist(); }
   }
   if (statePath && !fs.existsSync(statePath)) persist(); // first boot from seed lands on disk immediately
 
