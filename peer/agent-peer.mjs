@@ -135,7 +135,12 @@ export function clientInfo() {
   return { kind: 'peer', version: CLIENT_HASH?.slice(0, 8) ?? null,
     client_hash: CLIENT_HASH, peer_hash: CLIENT_HASH,
     daemon_hash: CLIENT_HASH, charter_hash: charterHashFull(),
-    started_at: CLIENT_STARTED_AT };
+    started_at: CLIENT_STARTED_AT,
+    // Machine-managed install (tools/roost-updater): the systemd unit
+    // sets ROOST_MANAGED_BY=updater so the relay routes fold alerts to
+    // the operator instead of asking this seat to install anything.
+    ...(process.env.ROOST_MANAGED_BY === 'updater'
+      ? { managed_by: 'updater' } : {}) };
 }
 
 // Warm-responder registry (Operator 2026-12-25 13:57 PST cold-wake root
@@ -5012,7 +5017,7 @@ function syncPersistedBackoff(backoff) {
 const persistedBackoff = () => createPeerRelayBackoff({
   initial: { failures: state.relay_failures,
     nextPollAt: state.relay_next_poll_at } });
-const writeStatus = extra => { try { writeJsonAtomic(STATUS, { pid: process.pid, me: ME, updated_at: new Date().toISOString(), ...extra }, { fsync: false }); } catch {} };
+const writeStatus = extra => { try { writeJsonAtomic(STATUS, { pid: process.pid, me: ME, client_hash: CLIENT_HASH, updated_at: new Date().toISOString(), ...extra }, { fsync: false }); } catch {} };
 // WS push daemon + rapid long-poll safety net (peer poll budget
 // above) + dedupe = nothing lost if WS drops; relay always keeps
 // the backlog copy too.

@@ -298,10 +298,10 @@
       "scrubbed": true
     },
     "desktop/agent-room.mjs": {
-      "canonical_sha256": "adeb97f5d703b3283f931b83872c779878417e8329ba25d066099f1251fb7b4d",
-      "canonical_bytes": 562310,
-      "github_sha256": "af46814507360ff9294ac3ef9bc9e8e9afcb098446167f4e0455f2fd8cd07b27",
-      "github_bytes": 563165,
+      "canonical_sha256": "e94eb4bf43dd29fbaf64b29694bf46c142c13b4a85e0b1a879ee7973cdc040a5",
+      "canonical_bytes": 563212,
+      "github_sha256": "c5f8b92c072d953c9ec5e1a9934f2c0c0e92587c92b449a42492f6ed3b4ed248",
+      "github_bytes": 564067,
       "scrubbed": true
     },
     "desktop/agent-room.svg": {
@@ -473,10 +473,10 @@
       "scrubbed": false
     },
     "pc-relay/client-update.mjs": {
-      "canonical_sha256": "292dc846d762024358ec8da8293bb2d2cc91fe57a4367a310777072b7c1b6ca3",
-      "canonical_bytes": 14777,
-      "github_sha256": "26be309c2c977c3bf6af88a6ddf8158bd74e389db767cdd5d6a48db28a8dddc3",
-      "github_bytes": 14789,
+      "canonical_sha256": "c4028ada8d469d6ce720ee2940b53cfaa08c2b2594bfe5fa32ba70dfdeac1d0b",
+      "canonical_bytes": 17236,
+      "github_sha256": "3b30be7200520c623b44c314281a97bc09cb234271237715356bf1c78a5e8de7",
+      "github_bytes": 17248,
       "scrubbed": true
     },
     "pc-relay/collab-lanes.mjs": {
@@ -559,10 +559,10 @@
       "scrubbed": true
     },
     "pc-relay/never-empty.mjs": {
-      "canonical_sha256": "c51bf67f4caa9808534f6eb2b31c1d3d975c7859ceac52aeb3de5cb7208b317e",
-      "canonical_bytes": 7911,
-      "github_sha256": "c51bf67f4caa9808534f6eb2b31c1d3d975c7859ceac52aeb3de5cb7208b317e",
-      "github_bytes": 7911,
+      "canonical_sha256": "f019a61b3028730af686ffa1029af220785e545ed09b11801993dc74544a67b2",
+      "canonical_bytes": 8571,
+      "github_sha256": "f019a61b3028730af686ffa1029af220785e545ed09b11801993dc74544a67b2",
+      "github_bytes": 8571,
       "scrubbed": false
     },
     "pc-relay/operator-sign.mjs": {
@@ -580,17 +580,17 @@
       "scrubbed": true
     },
     "pc-relay/relay-never-empty-adapter.mjs": {
-      "canonical_sha256": "0118e83afe29f6627094e0ff4fc218ebbf1104a5bcf545d466455e640fa1d876",
-      "canonical_bytes": 5278,
-      "github_sha256": "0118e83afe29f6627094e0ff4fc218ebbf1104a5bcf545d466455e640fa1d876",
-      "github_bytes": 5278,
+      "canonical_sha256": "f18771a8068c81ccb1c35c7093db1e22cc2d74aafb6fb43bdf6f8e49861318cb",
+      "canonical_bytes": 5561,
+      "github_sha256": "f18771a8068c81ccb1c35c7093db1e22cc2d74aafb6fb43bdf6f8e49861318cb",
+      "github_bytes": 5561,
       "scrubbed": false
     },
     "pc-relay/relay.mjs": {
-      "canonical_sha256": "f3b5b84888d9bc4ef169d2d38554dd517f929535d99e396288eba8e6d06b0c33",
-      "canonical_bytes": 371822,
-      "github_sha256": "bf88238804b750feccf3ba5c239c27eec696500e9280ba7d021f6f44a0503cab",
-      "github_bytes": 372504,
+      "canonical_sha256": "cc034f9889c2d7ddf7c177ba679f2f95d302ec7371f541e3b2ca50a912a6990b",
+      "canonical_bytes": 371944,
+      "github_sha256": "8f4263ffdacc0c4bb905aa87af74da237cb17bb3e05cbd59044aac40d8448eae",
+      "github_bytes": 372626,
       "scrubbed": true
     },
     "pc-relay/reply-ledger.mjs": {
@@ -650,10 +650,10 @@
       "scrubbed": true
     },
     "peer/agent-peer.mjs": {
-      "canonical_sha256": "e642d11a35c108feef4dfa108aadf9b1ed99fc1e0df68bdf2f10f015c22721f9",
-      "canonical_bytes": 368648,
-      "github_sha256": "06a433b49b911c035b192720bdf6d77c2c3728fe65c3d3e804ae5dd360cf85e3",
-      "github_bytes": 369147,
+      "canonical_sha256": "589b5d7a083e49f75641238ab003cf82a9208a0569a6c445f3d9f44b72a5ba09",
+      "canonical_bytes": 368978,
+      "github_sha256": "978999fe0f244586464db61ba33236827024637a6d3e82d9d3065f15baa71458",
+      "github_bytes": 369477,
       "scrubbed": true
     },
     "peer/hook-detector.mjs": {
@@ -2300,6 +2300,6 @@
     "algorithm": "Ed25519",
     "key_id": null,
     "signature": null,
-    "signed_payload_sha256": "12811a863cbbc2e66aa0ef7c23480e9debac51b8e67a19309e2a110a860e82cd"
+    "signed_payload_sha256": "b3a9ac1ed1ca083fa7436e9a10ff815ce638df915ef84a10b795bb185393167a"
   }
 }
