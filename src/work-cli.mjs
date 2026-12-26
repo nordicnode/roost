@@ -467,13 +467,28 @@ export async function runWorkVerb(verb, args = [], deps = {}) {
     return { status: r.status, ...(r.json || {}) };
   };
   // Short ids (w-xxxxxx) printed by lean output resolve to the job
-  // slug here, before any route is built, so every core verb takes
-  // either form. Full slugs pass through with no extra request.
-  if (p.id && isShortWorkId(p.id)) {
-    const res = await resolveJobIdVia(call, p.id);
-    if (!res.ok) return { ok: false, verb, id: p.id,
-      status: res.status || 0, error: res.error };
-    p.id = res.id;
+  // slug here, before any route is built: the job id, plan_id,
+  // --parent and every --dep. One light id-only list per call, and
+  // only when something is short; full slugs make no extra request.
+  const shortRefs = [...new Set([p.id, p.plan_id, p.flags?.parent,
+    ...(p.flags?.dep || []).flatMap(workCsv)].filter(isShortWorkId))];
+  if (shortRefs.length) {
+    const listed = await listJobIdsVia(call);
+    const resolved = {};
+    for (const s of shortRefs) {
+      const res = listed.ok ? await resolveJobIdVia(call, s, listed.ids)
+        : { ok: false, status: listed.status,
+            error: `short id ${s}: ${listed.error}` };
+      if (!res.ok) return { ok: false, verb, id: p.id ?? p.plan_id ?? s,
+        status: res.status || 0, error: res.error };
+      resolved[s] = res.id;
+    }
+    const sub = v => resolved[v] ?? v;
+    if (p.id) p.id = sub(p.id);
+    if (p.plan_id) p.plan_id = sub(p.plan_id);
+    if (p.flags?.parent) p.flags.parent = sub(p.flags.parent);
+    if (p.flags?.dep)
+      p.flags.dep = p.flags.dep.map(d => workCsv(d).map(sub).join(','));
   }
   const plan = planWorkRequest(p);
   try {
@@ -811,24 +826,37 @@ export function shortWorkId(id) {
   return `w-${out}`;
 }
 export const isShortWorkId = id => /^w-[a-z2-7]{4,6}$/.test(String(id || ''));
-// Resolve a possibly-short id against the relay's job list. `call`
-// is the runner's own (method, path) -> {status, ...json} helper, so
-// proxy-awareness and the agent query stay the caller's. One GET
-// only when the id is short; a full slug never touches the relay.
-export async function resolveJobIdVia(call, id) {
-  const s = String(id || '');
-  if (!isShortWorkId(s)) return { ok: true, id: s, alias: false };
+// Light id-only job list (GET /jobs?ids=1): slugs only, never full
+// job views, and not capped at the 500-row heavy list. `call` is the
+// runner's own (method, path) -> {status, ...json} helper, so
+// proxy-awareness and the agent query stay the caller's.
+export async function listJobIdsVia(call) {
   let listed;
-  try { listed = await call('GET', '/jobs?limit=500'); }
+  try { listed = await call('GET', '/jobs?ids=1&limit=5000'); }
   catch (e) {
-    return { ok: false, id: null, alias: true, status: 503,
+    return { ok: false, status: 503,
       error: `relay unreachable: ${String(e?.message || e).slice(0, 200)}` };
   }
-  if (!listed || listed.ok === false || !Array.isArray(listed.jobs))
-    return { ok: false, id: null, alias: true,
+  if (!listed || listed.ok === false || !Array.isArray(listed.ids))
+    return { ok: false,
       status: Number(listed?.status) >= 400 ? Number(listed.status) : 503,
-      error: `short id ${s}: cannot list jobs (${listed?.error || 'no job list'})` };
-  const r = resolveShortId(s, listed.jobs.map(j => j?.id).filter(Boolean));
+      error: `cannot list job ids (${listed?.error || 'no id list'})` };
+  return { ok: true, ids: listed.ids.map(String) };
+}
+// Resolve a possibly-short id. Full slugs pass through untouched with
+// no request; a short id costs one light id list unless the caller
+// already holds one (`ids`). No match -> 404; ambiguous refuses.
+export async function resolveJobIdVia(call, id, ids) {
+  const s = String(id || '');
+  if (!isShortWorkId(s)) return { ok: true, id: s, alias: false };
+  let list = ids;
+  if (!Array.isArray(list)) {
+    const l = await listJobIdsVia(call);
+    if (!l.ok) return { ok: false, id: null, alias: true,
+      status: l.status, error: `short id ${s}: ${l.error}` };
+    list = l.ids;
+  }
+  const r = resolveShortId(s, list);
   return r.ok ? r : { ...r, status: r.error.includes('matches no') ? 404 : 0 };
 }
 export function resolveShortId(short, ids = []) {

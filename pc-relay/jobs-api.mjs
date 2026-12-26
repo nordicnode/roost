@@ -22,6 +22,7 @@
 // (or explicit allowEmptyInit) so a lost state file cannot boot as 0 jobs.
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash as shortIdHash } from 'node:crypto';
 import { ENFORCEMENT_POLICY, deadlinesFor, expiryDecision,
   planAssignments, landingQueue, movementWatchdog, JOB_KINDS,
   presenceEligibility,
@@ -591,7 +592,48 @@ export function createJobsApi({
   if (projectBackfill.changed && statePath) persist();
 
   const depsDone = j => j.deps.every(d => jobs.find(x => x.id === d)?.state === 'done');
-  const find = id => jobs.find(x => x.id === id);
+  // Short ids (w-xxxxxx = 6 base32 chars of sha256(slug), same as
+  // the clients' shortWorkId): exact slug match always wins; a short
+  // id or prefix resolves only when it matches exactly one job on the
+  // full board, otherwise nothing (404), never a guess.
+  const SHORT_ID_RE = /^w-[a-z2-7]{4,6}$/;
+  const SHORT_B32 = 'abcdefghijklmnopqrstuvwxyz234567';
+  const shortIdCache = new Map();
+  const shortIdOf = id => {
+    if (SHORT_ID_RE.test(id)) return id;
+    let s = shortIdCache.get(id);
+    if (!s) {
+      const h = shortIdHash('sha256').update(String(id)).digest();
+      s = 'w-';
+      for (let i = 0; i < 6; i++) s += SHORT_B32[h[i] % 32];
+      shortIdCache.set(id, s);
+    }
+    return s;
+  };
+  const resolveShortJob = id => {
+    if (typeof id !== 'string' || !SHORT_ID_RE.test(id)) return undefined;
+    let hit;
+    for (const x of jobs) {
+      if (!shortIdOf(x.id).startsWith(id)) continue;
+      if (hit) return undefined; // ambiguous
+      hit = x;
+    }
+    return hit;
+  };
+  const find = id => jobs.find(x => x.id === id) || resolveShortJob(id);
+  // Route ids are canonicalised to the slug before dispatch, so
+  // history, fences and notifications never key off a short alias.
+  const canonId = id => find(id)?.id ?? id;
+  // deps / parent_id given as short ids are stored as slugs, so
+  // readiness and parent walks (exact id compares) stay correct.
+  const canonRefs = body => {
+    if (!body || typeof body !== 'object') return body;
+    const b = { ...body };
+    if (Array.isArray(b.deps))
+      b.deps = b.deps.map(d => typeof d === 'string' ? canonId(d) : d);
+    if (typeof b.parent_id === 'string') b.parent_id = canonId(b.parent_id);
+    return b;
+  };
   // Deps validation (R6 lane D): type-check BEFORE iterating (an
   // object/number deps used to throw out of update() instead of a
   // clean 400), and reject self-deps and cycles (a self-dep was
@@ -1308,6 +1350,13 @@ export function createJobsApi({
     if (query.binding_agent)
       out = out.filter(j => j.binding?.agent === query.binding_agent);
     out.sort(queueSort);
+    // Light id-only list (?ids=1): slugs in queue order, nothing heavy
+    // per job, so short-id resolution never pulls full job views.
+    if (query.ids === '1' || query.ids === 'true') {
+      const idLimit = Math.min(5000, Math.max(1, Number(query.limit) || 5000));
+      return ok(200, { ids: out.slice(0, idLimit).map(j => j.id),
+        total: out.length, board_version: boardVersion });
+    }
     const limit = Math.min(500, Math.max(1, Number(query.limit) || 500));
     return ok(200, { jobs: out.slice(0, limit).map(j => view(j)), total: out.length,
       board_version: boardVersion,
@@ -1339,6 +1388,7 @@ export function createJobsApi({
   const serverOwnedIn = body => SERVER_OWNED
     .filter(k => body && body[k] !== undefined);
   function create(identity, body = {}) {
+    body = canonRefs(body);
     const owned = serverOwnedIn(body);
     if (owned.length) return err(403,
       `field ${owned[0]} is server-owned (set by forge sync, not by clients)`);
@@ -1366,6 +1416,7 @@ export function createJobsApi({
     'kind', 'parent_id', 'binding', 'crew', 'thread', 'plan_path',
     'artifacts', 'goal_id'];
   function update(identity, id, body = {}) {
+    body = canonRefs(body);
     const j = find(id); if (!j) return err(404, 'no job');
     // Server-owned refusal first, whoever asks (HAL included):
     // forge state changes go through internal forgeSync, never PATCH.
@@ -2720,9 +2771,9 @@ export function createJobsApi({
       const j = find(decodeURIComponent(seg[1]));
       return j ? ok(200, { job: view(j) }) : err(404, 'no job');
     }
-    if (seg.length === 2 && method === 'PATCH') return update(identity, decodeURIComponent(seg[1]), body);
+    if (seg.length === 2 && method === 'PATCH') return update(identity, canonId(decodeURIComponent(seg[1])), body);
     if (seg.length === 3 && method === 'POST') {
-      const id = decodeURIComponent(seg[1]);
+      const id = canonId(decodeURIComponent(seg[1]));
       if (seg[2] === 'claim') return claim(identity, id, body);
       if (seg[2] === 'triage') return triage(identity, id, body);
       if (seg[2] === 'done') return done(identity, id, body);
