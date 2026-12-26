@@ -253,8 +253,16 @@ than being built quietly.
    gating unknowns 1–4 before porting the rest.
 3. Port `src/hosted-client.mjs` into the Space backend (embed the
    handlers; do not assume the backend can import from this repo).
-   Wire `store` to the Space's KV/db, `makeRelayClient` to the relay
-   base URL + credential from server-side config only. Keep
+   Wire `store` to the Space's KV/db and the relay client from
+   server-side config only. With per-agent relay tokens
+   (`AGENT_COMMS_REQUIRE_AGENT_TOKENS=1`), use
+   `makeAgentRelayClient({ baseUrl, tokens: { <agent>: <token>, ... } })`
+   (or `tokenFor(agent)` for rotation). Each call then carries the
+   caller's own token. A seat with no configured token is refused
+   locally with `no_relay_credential` (503), and is never sent with
+   another seat's token. A single shared token gets 401 in require
+   mode. Before cutting a seat over, check that its `whoami` returns
+   `relay_credential: true`. Keep
    `allowSelfAsserted: false`. Register actions from
    `ACTION_SCHEMAS`.
 4. Share the Space at **Use** level to all 7 peers (or create the 7

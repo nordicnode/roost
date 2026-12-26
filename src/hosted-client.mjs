@@ -506,6 +506,57 @@ export function makeRelayClient({ baseUrl, token, fetchImpl = fetch }) {
   };
 }
 
+// Per-agent relay credentials (2026-12-26, Nine hosted cutover 401):
+// with AGENT_COMMS_REQUIRE_AGENT_TOKENS the relay binds every bearer
+// to ONE roster identity, so a single backend token cannot speak for
+// several hosted seats (unknown token -> 401; another seat's token ->
+// 403). This client holds a server-side map {agent: token} and picks
+// the caller's own token per request. The agent is read from the
+// request itself (opts.as, then query.agent, body.agent, body.from);
+// a request naming no agent, or an agent with no configured token,
+// is refused locally (503 no_relay_credential) — never sent with
+// some other seat's token. Tokens never leave this module: not in
+// URLs, results, errors or logs.
+export function makeAgentRelayClient({ baseUrl, tokens = null,
+    tokenFor = null, fetchImpl = fetch } = {}) {
+  if (!baseUrl) throw bad('config', 'relay baseUrl required');
+  const lookup = typeof tokenFor === 'function' ? tokenFor
+    : agent => (tokens && Object.prototype.hasOwnProperty.call(tokens, agent)
+      ? tokens[agent] : null);
+  const clients = new Map();
+  const clientFor = agent => {
+    const token = agent ? lookup(agent) : null;
+    if (typeof token !== 'string' || !token.trim()) return null;
+    let c = clients.get(agent);
+    if (!c || c.token !== token) {
+      c = { token, client: makeRelayClient({ baseUrl, token, fetchImpl }) };
+      clients.set(agent, c);
+    }
+    return c.client;
+  };
+  const agentOf = opts => {
+    const pick = v => (typeof v === 'string' && v) ? v : null;
+    return pick(opts?.as) ?? pick(opts?.query?.agent)
+      ?? pick(opts?.body?.agent) ?? pick(opts?.body?.from) ?? null;
+  };
+  return {
+    perAgent: true,
+    hasCredential: agent => !!clientFor(agent),
+    async request(method, path, opts = {}) {
+      const agent = agentOf(opts);
+      const { as, ...rest } = opts;
+      const client = clientFor(agent);
+      if (!client)
+        throw new HostedError('no_relay_credential',
+          agent ? `no server-side relay credential configured for ${agent}; `
+            + 'add it to the hosted backend config before cutover'
+            : `relay ${method} ${path} names no agent; refusing to pick a credential`,
+          503);
+      return client.request(method, path, rest);
+    },
+  };
+}
+
 const str = (v, name, { min = 1, max = 8000 } = {}) => {
   if (typeof v !== 'string' || v.trim().length < min || v.length > max)
     throw bad('bad_args', `${name} must be a string of ${min}-${max} chars`);
@@ -1997,6 +2048,10 @@ export function createHostedClient({
       await beat(agent, args);
       return { ok: true, agent, client: 'hosted',
         display_name: await rememberDisplayName(agent, args).catch(() => null),
+        // Cutover preflight: false means the backend holds no relay
+        // credential for this seat yet; poll would fail, so stay local.
+        relay_credential: typeof relay.hasCredential === 'function'
+          ? relay.hasCredential(agent) : null,
         server_time: now() };
     },
 
@@ -2149,7 +2204,7 @@ export function createHostedClient({
         ...(display_name ? { display_name } : {}),
         ...(args.seen ? { seen: args.seen } : {}) } });
       const r = await relayJson('GET', '/presence-all',
-        { query: { agents: ROSTER.join(',') } });
+        { query: { agents: ROSTER.join(',') }, as: agent });
       // Lean by default (F13): presence_detail is the big object;
       // full:true restores it.
       return { ok: true, agent, presence: r.presence, live: r.live,
@@ -2349,7 +2404,7 @@ export function createHostedClient({
       if (args.channel != null && !channel)
         throw bad('bad_args', `unknown channel ${args.channel}`);
       const r = await relayJson('GET', '/claims',
-        { query: channel ? { channel } : {} });
+        { query: channel ? { channel } : {}, as: agent });
       return { ok: true, claims: stripFencing(r.claims ?? []),
         server_time: r.server_time };
     },
