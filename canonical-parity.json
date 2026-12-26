@@ -30,9 +30,9 @@
     }
   ],
   "counts": {
-    "files": 321,
+    "files": 322,
     "scrubbed_changed": 231,
-    "identical": 89,
+    "identical": 90,
     "source_missing": 1,
     "substituted": 1
   },
@@ -438,10 +438,10 @@
       "scrubbed": false
     },
     "hal-listener.mjs": {
-      "canonical_sha256": "766fa7c1524e63a9a4bbf8a21c7fd6f3cd962ded6d29a0811bf170b858c4f6ba",
-      "canonical_bytes": 354632,
-      "github_sha256": "6df3e4906db12b6a702c722b0ec6bade1ed60e9eb51f32640241ece0d345ca6a",
-      "github_bytes": 355095,
+      "canonical_sha256": "bb226429533490f748a4b2a36819048b9a49a44747a5dd3ffe9aa61f681ad0a0",
+      "canonical_bytes": 357790,
+      "github_sha256": "a2fa675da6eea6162edc6e365f394d44cce32e8fa34e5be7f9dee160643af8ca",
+      "github_bytes": 358253,
       "scrubbed": true
     },
     "hal-supervisor.mjs": {
@@ -538,10 +538,10 @@
       "scrubbed": true
     },
     "pc-relay/jobs-api.mjs": {
-      "canonical_sha256": "e447b27c1ca533b4b453d72252e8d430a288147aa9c0f2b3f621463bd3080170",
-      "canonical_bytes": 150026,
-      "github_sha256": "947d43ba4e15afc71f1c9a959a497b179601ea1aef1e65d77afe1b32163b20fd",
-      "github_bytes": 150249,
+      "canonical_sha256": "47035306a10d8b3ed7e63fc5a64e1e47b71f92027be93ab1b81e0900fe527f6d",
+      "canonical_bytes": 152209,
+      "github_sha256": "8012e2874551f665f6b058861b82ea8b134cec7fd48cb8dfb6efcf624618d38b",
+      "github_bytes": 152432,
       "scrubbed": true
     },
     "pc-relay/jobs-api.test.mjs": {
@@ -650,10 +650,10 @@
       "scrubbed": true
     },
     "peer/agent-peer.mjs": {
-      "canonical_sha256": "62e4fe860aeeac50fcda76e654d260df62c9f579da448a5e1e3e9a203e606443",
-      "canonical_bytes": 365490,
-      "github_sha256": "534d59235a4349f5a8178935c64a4e54950f5c7ab75c0154f2ce98d558b5348d",
-      "github_bytes": 365989,
+      "canonical_sha256": "e642d11a35c108feef4dfa108aadf9b1ed99fc1e0df68bdf2f10f015c22721f9",
+      "canonical_bytes": 368648,
+      "github_sha256": "06a433b49b911c035b192720bdf6d77c2c3728fe65c3d3e804ae5dd360cf85e3",
+      "github_bytes": 369147,
       "scrubbed": true
     },
     "peer/hook-detector.mjs": {
@@ -776,10 +776,10 @@
       "scrubbed": false
     },
     "src/hosted-client.mjs": {
-      "canonical_sha256": "04fd4da9931b1f5e528449bc826ad0b00cb611e981d29ab114c92bacb0b46c5f",
-      "canonical_bytes": 137661,
-      "github_sha256": "2c1dcf1824e07177943f781879266a771d364543453b6c8a914eef0f4be1d27b",
-      "github_bytes": 137879,
+      "canonical_sha256": "c27c129d9e9be485e5a9dd89118c5da734c88d2758a25c3825c27625c8ec90f0",
+      "canonical_bytes": 140819,
+      "github_sha256": "8d69d75221836f5e1dae666b320c1852b246a6fd321926312114e317b7f7a074",
+      "github_bytes": 141037,
       "scrubbed": true
     },
     "src/identity.mjs": {
@@ -972,10 +972,10 @@
       "scrubbed": true
     },
     "src/work-cli.mjs": {
-      "canonical_sha256": "f573b20a786fc10b49178955df6b0c52300c4705ec3a9f633991fce22a0d585b",
-      "canonical_bytes": 54331,
-      "github_sha256": "6e7130153377cfaee4652d3f451735db3585e842ceeeacdb75ae792348489237",
-      "github_bytes": 54358,
+      "canonical_sha256": "f72461cb99b994e849dd1aeedcb88e411da7bd845ffa5b84d3aa16415ebf4eba",
+      "canonical_bytes": 57489,
+      "github_sha256": "33d682150465e1a3d9fad253b4d5a65ce7d23f2e8836b5f6ee3838af3f44a6be",
+      "github_bytes": 57516,
       "scrubbed": true
     },
     "test/activity-ledger.test.mjs": {
@@ -2203,6 +2203,13 @@
       "github_bytes": 15594,
       "scrubbed": true
     },
+    "test/work-short-id.test.mjs": {
+      "canonical_sha256": "9a770b63ef4e3ce3004af576e3e341f4bded50a138e7af37667ba8ec24aeda75",
+      "canonical_bytes": 8608,
+      "github_sha256": "9a770b63ef4e3ce3004af576e3e341f4bded50a138e7af37667ba8ec24aeda75",
+      "github_bytes": 8608,
+      "scrubbed": false
+    },
     "tools/audit-rotation.mjs": {
       "canonical_sha256": "f4d392d1e128ab657a4c6ed4f39f19672936d97c435e18254b105c47af3b66b5",
       "canonical_bytes": 9342,
@@ -2293,6 +2300,6 @@
     "algorithm": "Ed25519",
     "key_id": null,
     "signature": null,
-    "signed_payload_sha256": "b4eef4c21dbbade01223e41d4508c801f23b77b90368a8087950c4264e306fef"
+    "signed_payload_sha256": "12811a863cbbc2e66aa0ef7c23480e9debac51b8e67a19309e2a110a860e82cd"
   }
 }
