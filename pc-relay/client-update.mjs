@@ -80,8 +80,26 @@ export function seatDone(seat) {
 export function seatNeedsUpdate(seat) {
   return !seatDone(seat);
 }
+// Machine-managed seat (tools/roost-updater): the host's updater, not
+// the agent, installs the canonical client. Such a seat is NEVER told
+// to fold/install/restart; an outdated managed seat is an updater
+// fault and alerts the operator only, at the SLA. Warm successor-ready
+// is still the seat's own job, so a managed seat that reads Current
+// but not Warm still gets the re-park DM.
+export function seatUpdaterManaged(seat) {
+  return seat?.managed_by === 'updater';
+}
+function updaterPending(seat) {
+  return seatUpdaterManaged(seat) && seat.version_state !== 'current';
+}
 
 function foldInstructions(seat, canonical, deadlineMs) {
+  if (seatUpdaterManaged(seat))
+    return `Your client is installed and kept current by your host's `
+      + `updater (canonical epoch ${canonical.epoch}); nothing to fetch, `
+      + 'fold or restart. You read Current but not Warm '
+      + 'successor-ready: re-park the warm worker now; that is the '
+      + 'only gap.';
   const own = seat.kind === 'local-self' || seat.kind === 'local';
   const lines = [
     `Client update required: canonical epoch ${canonical.epoch} `
@@ -148,7 +166,9 @@ export function planClientUpdate(prev, canonical, seats, now = Date.now(),
   const ageMs = now - releasedMs;
 
   if (moved) {
-    const behind = seats.filter(seatNeedsUpdate);
+    const behindAll = seats.filter(seatNeedsUpdate);
+    const managed = behindAll.filter(updaterPending);
+    const behind = behindAll.filter(s => !updaterPending(s));
     const names = behind.map(s => `@${s.name}`).join(' ');
     actions.push({ type: 'broadcast', level: 'epoch',
       text: `@everyone client epoch ${canonical.epoch} moved `
@@ -161,11 +181,15 @@ export function planClientUpdate(prev, canonical, seats, now = Date.now(),
             + 're-register warm successor-ready by '
             + `${state.deadline_at} (15m SLA). Current + Warm in `
             + 'People is the only close.'
-          : 'All seats already Current + Warm. No fold needed.') });
+          : 'All seats already Current + Warm. No fold needed.')
+        + (managed.length
+          ? ` ${managed.length} updater-managed seat(s) update `
+            + 'automatically; nothing for them to do.' : '') });
     state.broadcast_at = iso(now);
     state.history = [...(state.history ?? []),
       { at: iso(now), event: 'epoch-detected', epoch: canonical.epoch,
-        behind: behind.map(s => s.name) }].slice(-50);
+        behind: behind.map(s => s.name),
+        updater_managed: managed.map(s => s.name) }].slice(-50);
   }
 
   for (const seat of seats) {
@@ -213,6 +237,32 @@ export function planClientUpdate(prev, canonical, seats, now = Date.now(),
     }
     rec.status = ageMs >= policy.slaMs ? 'breached' : 'open';
     rec.first_behind_at ??= iso(now);
+    rec.managed_by = seat.managed_by ?? null;
+    if (updaterPending(seat)) {
+      // Updater fault path: no DM to the seat, ever. Operator only,
+      // at SLA breach, repeating on the breach cadence.
+      if (ageMs >= policy.slaMs) {
+        const breachCount = rec.levels_sent
+          .filter(l => l.startsWith('updater-breach')).length;
+        const nextAt = releasedMs + policy.slaMs
+          + breachCount * policy.breachRepeatMs;
+        if (now >= nextAt) {
+          const level = `updater-breach-${breachCount + 1}`;
+          rec.levels_sent.push(level);
+          if (breachCount === 0) rec.breached_at = iso(now);
+          actions.push({ type: 'dm', agent: 'operator', level,
+            text: `Updater-managed seat ${seat.name} still `
+              + `${seat.version_state} ${Math.round(ageMs / 60000)}m `
+              + `after epoch ${canonical.epoch}`
+              + (seat.outdated_reasons?.length
+                ? ` (${seat.outdated_reasons.join(', ')})` : '')
+              + '. The seat has not been asked to do anything. Check '
+              + 'its host: journalctl -u roost-updater.service and '
+              + '/var/lib/roost-updater/state.json.' });
+        }
+      }
+      continue;
+    }
     const due = [];
     if (!rec.levels_sent.includes('initial')) due.push('initial');
     policy.remindFractions.forEach((f, i) => {

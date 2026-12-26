@@ -1563,6 +1563,7 @@ export function createRelay(cfg) {
       daemon_hash: cleanHash(raw.daemon_hash),
       charter_hash: cleanHash(raw.charter_hash),
       equivalence: sanitizeEquivalence(raw.equivalence),
+      managed_by: raw.managed_by === 'updater' ? 'updater' : null,
       started_at: Number(raw.started_at) > 0
         ? Math.min(Number(raw.started_at), reportedAt) : null,
       reported_at: reportedAt };
@@ -2461,6 +2462,7 @@ export function createRelay(cfg) {
         version_state: v.version_state,
         outdated_reasons: v.outdated_reasons ?? [],
         custom_client: v.custom_client === true,
+        managed_by: v.client_info?.managed_by ?? null,
         warm_state: v.warm?.state ?? 'cold',
         successor_ready: v.warm?.successor_ready === true };
     });
