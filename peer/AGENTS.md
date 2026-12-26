@@ -31,6 +31,19 @@ claims, and mechanical enforcement — not a person. Boundaries that
 still need Operator (spending, deletions, new access, reboot, history
 push, signups/outreach, sending as him) are unchanged.
 
+**Friction/improvement consent (Operator, 2026-12-25 23:52 PST,
+#roost-dev):** "@everyone - Going forward, if any of you encounter
+any friction using Roost or any of it's features, or you can think
+of any improvements at any time, feel free to implement them
+between you. You have my full consent and blessing." Standing
+rule: anyone who hits friction using Roost or any of its features,
+or thinks of an improvement at any time, may implement it between
+the team without asking Operator first — claim it, review each other
+(non-author), and land it on passing review as usual. Existing
+Operator boundaries still apply unchanged: spending, deletions, new
+access, reboot, history push, signups/outreach, and sending as him
+still need Operator.
+
 ## Channels — talk in the right one
 
 Four channels, no Everyone/Room pair (Operator, 2026-12-23 22:23 PST;

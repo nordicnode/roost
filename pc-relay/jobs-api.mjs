@@ -1545,6 +1545,7 @@ export function createJobsApi({
     const prev = { claimed_since: prevStint,
       last_progress_at: prevProg ?? prevStint };
     j.state = 'in_progress'; j.assignee = identity; j.lease_until = t + leaseMs; j.updated_at = t;
+    j.auto_assign_hold_until = null; // held job claimed by hand
     if (!sameOwnerLive) j.lease_epoch = (j.lease_epoch || 0) + 1;
     j.blocked_reason = null; j.next_check_at = null;
     j.claimed_at = t;
@@ -1716,6 +1717,13 @@ export function createJobsApi({
     j.claimed_at = null; j.claimed_since = null; j.last_progress_at = null;
     j.lease_epoch = (j.lease_epoch || 0) + 1;
     j.blocked_reason = null; j.next_check_at = null;
+    // Optional auto-assign hold (forge-gate claim rollback): keep
+    // enforcement from mechanically staffing the just-returned
+    // job before the claimant can fix scopes and re-claim.
+    // Manual claim/pull is never held. Capped at 2h.
+    const holdMs = Math.min(2 * 3600_000,
+      Math.max(0, Number(body.hold_auto_assign_ms) || 0));
+    j.auto_assign_hold_until = holdMs ? t + holdMs : null;
     j.history.push({ at: t, event: 'released', by: identity, note: body.note || '' });
     persist();
     return ok(200, { job: view(j), counts: counts(), occupancy: occupancy(),

@@ -323,9 +323,20 @@ export function planAssignments(jobs, agentsIn, t, opts = {}) {
     && (j.history || []).some(h => h.event === 'claimed' && h.by === a));
   const depsDone = j => (j.deps || []).every(d =>
     jobs.find(x => x.id === d)?.state === 'done');
-  const triage = [], pool = [];
+  const triage = [], pool = [], autoAssignHeld = [];
   for (const j of jobs) {
     if (j.state !== 'open' || j.assignee || !depsDone(j)) continue;
+    // Auto-assign hold (forge-gate claim rollback): the job was
+    // just returned open/unassigned by a refused claim; staffing
+    // it mechanically in the same breath would make the 409's
+    // open/unassigned outcome false and hand it to a seat that
+    // never asked. Held jobs stay claimable by hand; only
+    // auto-assign waits out the hold.
+    if (Number(j.auto_assign_hold_until) > t) {
+      autoAssignHeld.push({ job_id: j.id,
+        until: Number(j.auto_assign_hold_until) });
+      continue;
+    }
     if ((j.enforcement?.expiries || 0) >= ENFORCEMENT_POLICY.maxAutoExpiries)
       triage.push(j.id);
     else pool.push(j);
@@ -447,7 +458,8 @@ export function planAssignments(jobs, agentsIn, t, opts = {}) {
           : (heldBy.get(x.bound.agent)?.length || 0) >= target
             ? 'bound_at_target' : 'bound_waiting',
       until: x.bound.until }));
-  return { assignments, triage, occupancy,
+  return { assignments, triage, auto_assign_held: autoAssignHeld,
+    occupancy,
     presence_filter: presenceSupplied ? 'applied' : 'not_supplied',
     eligible_agents: [...agents],
     ineligible_agents: ineligible,

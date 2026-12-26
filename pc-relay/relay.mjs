@@ -5813,8 +5813,48 @@ export function createRelay(cfg) {
               instructions: fr.json.instructions };
             r.json.job = { ...job, forge: ledger, kind: 'code' };
           } else {
-            r.json.forge_error = fr.json?.error || 'forge claim failed';
+            // Atomic claim (R6 U3): one write outcome. A forge
+            // refusal must not leave the ledger claimed with no
+            // branch/fence burning the holder's slot and clocks.
+            const forgeError = fr.json?.error || 'forge claim failed';
+            const forgeName = FORGE_NAMES[auth.agent] || auth.agent;
+            const held = (forge.status().json.entries || [])
+              .find(e => e.job_id === job.id && e.agent === forgeName
+                && !['released', 'landed', 'expired'].includes(e.state));
+            if (held) {
+              // Failed re-claim (e.g. scope immutable): the prior
+              // forge hold is the real state; refuse without
+              // releasing a legitimately held job.
+              return sendJson(res, 409, { ok: false,
+                error: `forge claim refused: ${forgeError}; `
+                  + 'existing forge hold unchanged',
+                forge_error: forgeError,
+                job: { ...job, forge: forgeLedgerView(held) } });
+            }
+            jobsApi.handle('POST', `/jobs/${job.id}/release`,
+              auth.agent,
+              { note: 'forge gate: claim rolled back ('
+                + `${forgeError}), returned to open`,
+                hold_auto_assign_ms: 30 * 60_000 }, {});
+            return sendJson(res, 409, { ok: false,
+              error: `forge claim failed: ${forgeError}; job claim `
+                + 'rolled back to open/unassigned — fix the scopes '
+                + 'and re-claim',
+              forge_error: forgeError, rolled_back: true,
+              job: { id: job.id, state: 'open', assignee: null } });
           }
+        } else if (plan.forge && !forge) {
+          // Same atomicity when forge itself is unavailable: never
+          // hand out a code claim with no branch/fence behind it.
+          jobsApi.handle('POST', `/jobs/${job.id}/release`,
+            auth.agent,
+            { note: 'forge gate: forge unavailable, claim rolled '
+              + 'back to open', hold_auto_assign_ms: 30 * 60_000 }, {});
+          return sendJson(res, 409, { ok: false,
+            error: 'forge unavailable; job claim rolled back to '
+              + 'open/unassigned — retry once forge is back',
+            forge_error: 'forge unavailable', rolled_back: true,
+            job: { id: job.id, state: 'open', assignee: null } });
         } else if (plan.forge_missing && route === '/jobs/pull' && auth.agent !== 'HAL') {
           // Pull gate: never hand out a code job without a branch.
           jobsApi.handle('POST', `/jobs/${job.id}/release`, auth.agent,
@@ -6880,6 +6920,12 @@ export function createRelay(cfg) {
         const censusAuth = authIdentity(req, url, { count: false });
         return sendJson(res, 200, { ok: true, service: 'agent-comms-relay',
           v: 1, relay_version: RELAY_VERSION,
+          // Single-version surface (VERSION file is source of truth;
+          // epoch from canonical manifest, test reds from CI once
+          // PR2 lands — null/ci-pending is honest, never a fake 0).
+          version: { relay: RELAY_VERSION,
+            epoch: canonicalVersions()?.epoch ?? null,
+            tests: { red: null, source: 'ci-pending' } },
           ui_version: desk.ui_version, desktop_ok: desk.desktop_ok,
           files: true,
           r2_files: false, storage: 'local',
