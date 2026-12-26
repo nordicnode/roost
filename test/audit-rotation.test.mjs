@@ -1,7 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { AGENTS, SURFACES, assignmentsForRound, checkState, currentRound, EPOCH, ROUND_MS }
-  from '../tools/audit-rotation.mjs';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { AGENTS, SURFACES, assignmentsForRound, checkState, completeAssignment,
+  currentRound, EPOCH, ROUND_MS } from '../tools/audit-rotation.mjs';
 
 test('every round: 7 agents, 7 distinct surfaces, never own authored surface', () => {
   for (let r = 0; r < 64; r++) {
@@ -43,4 +48,89 @@ test('check: unfinished previous round is overdue, current round open, completio
   const done = checkState(now, { completions });
   assert.equal(done.overdue.length, 0);
   assert.equal(done.open.length, 7);
+});
+
+test('late completion: prior-round assignment recorded after rollover clears its overdue entry', () => {
+  // Regression: --complete used to stamp the current round, so a round-2
+  // audit recorded during round 3 landed as round:3 on_assignment:false
+  // and round 2 stayed overdue (exit 3) forever.
+  const now = EPOCH + 3 * ROUND_MS + 1000; // round 3
+  const state = { completions: [] };
+  for (const a of assignmentsForRound(2)) {
+    const { entry, duplicate } = completeAssignment(state,
+      { agent: a.agent, surface: a.surface, evidence: 'late evidence', now });
+    assert.equal(duplicate, false);
+    assert.equal(entry.round, 2, `${a.agent} late completion must stamp round 2, not 3`);
+    assert.equal(entry.on_assignment, true);
+  }
+  const r = checkState(now, state);
+  assert.equal(r.overdue.length, 0, 'late completions clear prior-round overdue');
+  assert.equal(r.open.length, 7, 'current round still open, not falsely completed');
+});
+
+test('late completion several rounds on still matches its assignment round', () => {
+  const now = EPOCH + 5 * ROUND_MS + 1000; // round 5, completing round 3 work
+  const a = assignmentsForRound(3).find(x => x.agent === 'Bond');
+  const state = { completions: [] };
+  const { entry } = completeAssignment(state,
+    { agent: 'Bond', surface: a.surface, evidence: 'r3 done in r5', now });
+  assert.equal(entry.round, 3);
+  assert.equal(entry.on_assignment, true);
+});
+
+test('current-round completion stamps current round; ad-hoc stamps current off-assignment', () => {
+  const now = EPOCH + 3 * ROUND_MS + 1000;
+  const state = { completions: [] };
+  const a = assignmentsForRound(3).find(x => x.agent === 'Bond');
+  const onTime = completeAssignment(state,
+    { agent: 'Bond', surface: a.surface, evidence: 'x', now }).entry;
+  assert.equal(onTime.round, 3);
+  assert.equal(onTime.on_assignment, true);
+  // Bond authored forge-lite, so it is never Bond's assignment in any round.
+  const adhoc = completeAssignment(state,
+    { agent: 'Bond', surface: 'forge-lite', evidence: 'x', now }).entry;
+  assert.equal(adhoc.round, 3);
+  assert.equal(adhoc.on_assignment, false);
+});
+
+test('explicit round records that round; future/invalid rounds rejected; duplicates not re-recorded', () => {
+  const now = EPOCH + 3 * ROUND_MS + 1000; // round 3
+  const state = { completions: [] };
+  const a = assignmentsForRound(1).find(x => x.agent === 'Ten');
+  const first = completeAssignment(state,
+    { agent: 'Ten', surface: a.surface, evidence: 'x', now, round: 1 });
+  assert.equal(first.entry.round, 1);
+  assert.equal(first.entry.on_assignment, true);
+  const again = completeAssignment(state,
+    { agent: 'Ten', surface: a.surface, evidence: 'x again', now, round: 1 });
+  assert.equal(again.duplicate, true);
+  assert.equal(state.completions.length, 1);
+  assert.throws(() => completeAssignment(state,
+    { agent: 'Ten', surface: a.surface, evidence: 'x', now, round: 4 }), /--round/);
+  assert.throws(() => completeAssignment(state,
+    { agent: 'Ten', surface: a.surface, evidence: 'x', now, round: 1.5 }), /--round/);
+  assert.throws(() => completeAssignment(state,
+    { agent: 'Ten', surface: a.surface, evidence: 'x', now, round: -1 }), /--round/);
+});
+
+test('CLI: --complete --round records the named round in the state file', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'audit-rotation-'));
+  const statePath = join(dir, 'state.json');
+  const tool = fileURLToPath(new URL('../tools/audit-rotation.mjs', import.meta.url));
+  const a = assignmentsForRound(0).find(x => x.agent === 'Bond');
+  const run = spawnSync(process.execPath,
+    [tool, '--complete', 'Bond', a.surface, '--round', '0', 'cli evidence'],
+    { env: { ...process.env, AUDIT_ROTATION_STATE: statePath }, encoding: 'utf8' });
+  assert.equal(run.status, 0, run.stderr);
+  const out = JSON.parse(run.stdout);
+  assert.equal(out.round, 0);
+  assert.equal(out.on_assignment, true);
+  const saved = JSON.parse(readFileSync(statePath, 'utf8'));
+  assert.equal(saved.completions.length, 1);
+  assert.equal(saved.completions[0].round, 0);
+  assert.equal(saved.completions[0].evidence, 'cli evidence');
+  const future = spawnSync(process.execPath,
+    [tool, '--complete', 'Bond', a.surface, '--round=9999', 'nope'],
+    { env: { ...process.env, AUDIT_ROTATION_STATE: statePath }, encoding: 'utf8' });
+  assert.equal(future.status, 2);
 });

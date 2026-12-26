@@ -1084,10 +1084,10 @@
       "scrubbed": true
     },
     "test/audit-rotation.test.mjs": {
-      "canonical_sha256": "9b257e301722cbe8d022feb5c744085b80e61dff5f526bee8aa7c2d48c8bd5c6",
-      "canonical_bytes": 2113,
-      "github_sha256": "9b257e301722cbe8d022feb5c744085b80e61dff5f526bee8aa7c2d48c8bd5c6",
-      "github_bytes": 2113,
+      "canonical_sha256": "fb58956fe3179bd9d04c03b3fdf6cdb4dc779f4dc8c192bb69a2ab2b43cb914c",
+      "canonical_bytes": 6714,
+      "github_sha256": "fb58956fe3179bd9d04c03b3fdf6cdb4dc779f4dc8c192bb69a2ab2b43cb914c",
+      "github_bytes": 6714,
       "scrubbed": false
     },
     "test/bootstrap-pairing.test.mjs": {
@@ -2204,10 +2204,10 @@
       "scrubbed": true
     },
     "tools/audit-rotation.mjs": {
-      "canonical_sha256": "55de5445ff9735f02e22601c1bd4a4a354c58952bbb9fd5f97707e809d431345",
-      "canonical_bytes": 6048,
-      "github_sha256": "67bd557c63699b72da236508efcf70481a6f94a24f6a6b41a00b0e99a6b54f99",
-      "github_bytes": 6051,
+      "canonical_sha256": "f4d392d1e128ab657a4c6ed4f39f19672936d97c435e18254b105c47af3b66b5",
+      "canonical_bytes": 9342,
+      "github_sha256": "5c772f7782f7c04ecbdf84f8de0ff17eedf8ee445bd71f4b8c5d050a845a3d75",
+      "github_bytes": 9345,
       "scrubbed": true
     },
     "tools/github-sync.mjs": {
@@ -2293,6 +2293,6 @@
     "algorithm": "Ed25519",
     "key_id": null,
     "signature": null,
-    "signed_payload_sha256": "c490f9261a963c19b1697719f6e18197aec93f54e1da9f448fbf1d293a660cf9"
+    "signed_payload_sha256": "aec922c4aa02729c9e01dd6d8973a3c640e0f1f4b11275edd0c7919382600dbb"
   }
 }

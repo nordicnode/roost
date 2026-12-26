@@ -13,8 +13,15 @@
 // Usage:
 //   node tools/audit-rotation.mjs --round [n]     assignments for round n (default: current)
 //   node tools/audit-rotation.mjs --check         overdue/incomplete assignments, exit 3 if any overdue
-//   node tools/audit-rotation.mjs --complete <Agent> <surface> <evidence-ref>
+//   node tools/audit-rotation.mjs --complete <Agent> <surface> [--round n] <evidence-ref>
 //   node tools/audit-rotation.mjs --state         raw state JSON
+//
+// Late completion: without --round, --complete stamps the most recent
+// uncompleted round (within one 7-round shift cycle) whose assignment
+// matches <Agent>+<surface>, so finishing a prior round's audit after the
+// round rolls over clears that round's overdue entry instead of recording
+// an off-assignment completion in the current round. Use --round n to
+// record a specific round explicitly (e.g. older than the lookback).
 // State: audit-rotation-state.json beside this tool's parent (agent-comms root),
 // override with AUDIT_ROTATION_STATE for tests.
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
@@ -65,6 +72,49 @@ export function loadState(path = statePath()) {
 export function saveState(state, path = statePath()) {
   writeFileSync(path, JSON.stringify(state, null, 2) + '\n');
 }
+// One full shift cycle: within any 7 consecutive rounds each agent is
+// assigned each surface they may audit at most once, so a matching
+// agent+surface in this window identifies exactly one round. Older than
+// that the same pairing repeats, so it needs an explicit --round.
+export const COMPLETION_LOOKBACK_ROUNDS = 7;
+
+// Record a completion into state (mutates state.completions unless it is
+// an exact duplicate). Round resolution:
+//   explicit round  -> that round (must be an integer, 0..current round)
+//   no round given  -> most recent uncompleted matching assignment within
+//                      the lookback window (current round first, then
+//                      prior rounds: this is the late-completion path)
+//   no match        -> current round, on_assignment:false (ad-hoc audit)
+// Returns { entry, duplicate } where entry is the stored completion.
+export function completeAssignment(state, { agent, surface, evidence, now = Date.now(), round } = {}) {
+  if (!AGENTS.includes(agent)) throw new Error(`unknown agent: ${agent}`);
+  if (!SURFACES.some(s => s.id === surface)) throw new Error(`unknown surface: ${surface}`);
+  if (!evidence || !String(evidence).trim()) throw new Error('evidence-ref required');
+  const current = currentRound(now);
+  const done = new Set(state.completions.map(c => `${c.round}:${c.agent}:${c.surface}`));
+  let resolved;
+  if (round !== undefined && round !== null) {
+    if (!Number.isInteger(round) || round < 0 || round > current)
+      throw new Error(`--round must be an integer between 0 and ${current} (current round), got: ${round}`);
+    resolved = round;
+  } else {
+    resolved = current;
+    for (let r = current; r >= Math.max(0, current - COMPLETION_LOOKBACK_ROUNDS + 1); r--) {
+      const a = assignmentsForRound(r).find(x => x.agent === agent);
+      if (a?.surface === surface && !done.has(`${r}:${agent}:${surface}`)) { resolved = r; break; }
+    }
+  }
+  const existing = state.completions.find(c =>
+    c.round === resolved && c.agent === agent && c.surface === surface);
+  if (existing) return { entry: existing, duplicate: true };
+  const assigned = assignmentsForRound(resolved).find(a => a.agent === agent);
+  const entry = { round: resolved, agent, surface, evidence: String(evidence),
+    assigned_surface: assigned?.surface, on_assignment: assigned?.surface === surface,
+    at: new Date(now).toISOString() };
+  state.completions.push(entry);
+  return { entry, duplicate: false };
+}
+
 export function checkState(now = Date.now(), state = loadState()) {
   const round = currentRound(now);
   const done = new Set(state.completions.map(c => `${c.round}:${c.agent}:${c.surface}`));
@@ -90,21 +140,28 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     console.log(JSON.stringify(r, null, 2));
     if (r.overdue.length) process.exitCode = 3;
   } else if (cmd === '--complete') {
-    const [agent, surface, ...ev] = rest;
+    // --round n / --round=n may appear anywhere after --complete; it is
+    // pulled out of the evidence words.
+    const args = [...rest];
+    let round;
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === '--round') { round = Number(args[i + 1]); args.splice(i, 2); break; }
+      if (args[i].startsWith('--round=')) { round = Number(args[i].slice(8)); args.splice(i, 1); break; }
+    }
+    const [agent, surface, ...ev] = args;
     if (!AGENTS.includes(agent) || !SURFACES.some(s => s.id === surface) || !ev.length) {
-      console.error('usage: --complete <Agent> <surface> <evidence-ref>');
+      console.error('usage: --complete <Agent> <surface> [--round n] <evidence-ref>');
       process.exit(2);
     }
     const state = loadState();
-    const round = currentRound();
-    const assigned = assignmentsForRound(round).find(a => a.agent === agent);
-    state.completions.push({ round, agent, surface, evidence: ev.join(' '),
-      assigned_surface: assigned?.surface, on_assignment: assigned?.surface === surface,
-      at: new Date().toISOString() });
-    saveState(state);
-    console.log(JSON.stringify({ ok: true, round, agent, surface,
-      on_assignment: assigned?.surface === surface }));
+    let result;
+    try {
+      result = completeAssignment(state, { agent, surface, evidence: ev.join(' '), round });
+    } catch (e) { console.error(String(e.message || e)); process.exit(2); }
+    if (!result.duplicate) saveState(state);
+    console.log(JSON.stringify({ ok: true, round: result.entry.round, agent, surface,
+      on_assignment: result.entry.on_assignment, duplicate: result.duplicate }));
   } else if (cmd === '--state') {
     console.log(JSON.stringify(loadState(), null, 2));
-  } else { console.error('usage: --round [n] | --check | --complete <Agent> <surface> <evidence> | --state'); process.exit(2); }
+  } else { console.error('usage: --round [n] | --check | --complete <Agent> <surface> [--round n] <evidence> | --state'); process.exit(2); }
 }
