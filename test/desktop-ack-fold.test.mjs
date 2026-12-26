@@ -148,7 +148,12 @@ test('wiring: poll ack=1 -> ingest (save inside) -> ack exact ids', () => {
   // dirty on push so a failed save blocks the ack (flush-or-no-ack).
   assert.match(desktop, /fresh\.push\(m\); state\.messages\.push\(m\); stateDirty = true;/);
   assert.match(desktop, /if \(fresh\.length\) \{\n    pruneStateMessages\(\);\n    save\(\);/);
-  assert.match(desktop, /stateDirty = false; \};/);
+  // Async coalesced save (epoch 17): ack awaits save(), and a
+  // save() during an in-flight write chains until the snapshot
+  // including the caller's ingest has landed.
+  assert.match(desktop, /if \(!isDirty \|\| isDirty\(\)\) await saveFn\?\.\(\);/);
+  assert.match(desktop,
+    /return saveInFlight\.then\(\(\) => stateDirty \? save\(\) : undefined\);/);
   // Seen-set dedupe absorbs redelivery after a failed ack.
   assert.match(desktop, /const candidates = \(messages \|\| \[\]\)\.filter\(m => m\?\.msg_id && !seen\.has\(m\.msg_id\)\);/);
   // roost-104 CPU root fix: all-seen batches do zero dedupe work and

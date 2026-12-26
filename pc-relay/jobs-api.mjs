@@ -29,6 +29,8 @@ import { ENFORCEMENT_POLICY, deadlinesFor, expiryDecision,
   explicitKind, isCodeJob, bindingState,
   reviewSlaMs as enforcementReviewSlaMs } from './job-enforcement.mjs';
 export { JOB_KINDS };
+import { busyworkCheck, busyworkStats } from './busywork-guard.mjs';
+export { busyworkStats };
 
 // pending_review: upload candidates awaiting HAL review (Operator
 // 2026-12-25 10:49 PST: uploads must go through HAL). Not open,
@@ -543,20 +545,30 @@ export function createJobsApi({
   // now schedule one trailing write per 10s; stringify happens once
   // per write, compact, and IO is async. Crash window <=10s of board
   // mutations (in-memory board is the live truth; .bak mirrors).
-  let persistTimer = null, persistInFlight = false, persistAgain = false;
+  let persistTimer = null, persistPromise = null, persistAgain = false;
   function persist() {
     boardVersion++;
     if (!statePath) return;
-    if (persistInFlight) { persistAgain = true; return; }
+    if (persistPromise) { persistAgain = true; return; }
     if (!persistTimer) {
       persistTimer = setTimeout(writePersist, 10000);
       persistTimer.unref?.();
     }
   }
-  async function writePersist() {
+  function writePersist() {
     persistTimer = null;
-    if (persistInFlight) { persistAgain = true; return; }
-    persistInFlight = true;
+    if (persistPromise) { persistAgain = true; return persistPromise; }
+    persistPromise = doWritePersist()
+      .finally(() => {
+        persistPromise = null;
+        if (persistAgain && !persistTimer) {
+          persistTimer = setTimeout(writePersist, 10000);
+          persistTimer.unref?.();
+        }
+      });
+    return persistPromise;
+  }
+  async function doWritePersist() {
     try {
       const dir = path.dirname(statePath);
       await fs.promises.mkdir(dir, { recursive: true });
@@ -570,10 +582,24 @@ export function createJobsApi({
         try { await dh.sync(); } finally { await dh.close(); }
       } catch { /* dir fsync best-effort */ }
     } catch { /* next mutation reschedules; never-empty mirror alarms */ }
-    persistInFlight = false;
     if (persistAgain) { persistAgain = false; persist(); }
   }
-  if (statePath && !fs.existsSync(statePath)) persist(); // first boot from seed lands on disk immediately
+  // Flush now (epoch-17 review): cancels the coalesce timer and
+  // resolves after the write lands, so tests/shutdown can prove
+  // durability instead of trusting the 10s trailing write.
+  async function flushPersist() {
+    if (!statePath) return;
+    for (;;) {
+      if (persistTimer) { clearTimeout(persistTimer); persistTimer = null; }
+      await writePersist();
+      if (!persistAgain && !persistTimer) return;
+      persistAgain = false;
+    }
+  }
+  if (statePath && !fs.existsSync(statePath)) {
+    persist(); // board_version bump + schedule
+    void flushPersist(); // first boot from seed lands immediately
+  }
 
   // Automated backfill: no job stays projectless. Existing jobs
   // (pre-project board) are classified by inferProject on boot and
@@ -1157,7 +1183,7 @@ export function createJobsApi({
   const OCCUPANCY_TARGET = 3;
   const occupancySummary = (t = now()) => {
     const occ = occupancy(t);
-    const peers = [...rosterSet].filter(a => a !== 'operator' && a !== 'HAL');
+    const peers = [...rosterSet].filter(a => a !== 'operator'); // HAL counts exactly-3
     const under = peers.filter(a => (occ[a] || 0) < OCCUPANCY_TARGET)
       .map(a => ({ agent: a, held: occ[a] || 0,
         need: OCCUPANCY_TARGET - (occ[a] || 0) }));
@@ -1374,6 +1400,7 @@ export function createJobsApi({
           waiting_deps: open.filter(j => !readiness(j).ready).length,
           unassigned: open.filter(j => !j.assignee).length,
           p5_ready: open.filter(j => j.priority === 5 && readiness(j).ready).length }; })(),
+      busywork: busyworkStats(jobs),
       projects: Object.keys(projectCounts()) });
   }
 
@@ -1404,6 +1431,16 @@ export function createJobsApi({
       { id: extDupe.id, external_id: job.external.external_id });
     if (find(job.id) || jobs.some(j => fps(j).includes(fingerprint(job))))
       return err(409, 'duplicate job (id/fingerprint/alias exists)', { id: job.id });
+    const guard = busyworkCheck(jobs, job, identity, now());
+    if (!guard.ok) return err(guard.status, guard.error,
+      { code: guard.code, existing_id: guard.existing_id,
+        parent_id: guard.parent_id, meta_active: guard.meta_active,
+        active: guard.active });
+    if (guard.adjustments.length) {
+      job.priority = guard.priority;
+      job.history.push({ at: now(), event: 'busywork_guard',
+        by: 'busywork-guard', note: guard.adjustments.join('; ') });
+    }
     const badDeps = validateDeps(job.id, job.deps);
     if (badDeps) return badDeps;
     const badSpine = validateSpine(identity, job.id, job);
@@ -2312,7 +2349,7 @@ export function createJobsApi({
 
   // --- mechanical clearing enforcement ---------------------------
   const enforcementAgentList = () => (enforcementAgents
-    || [...rosterSet].filter(a => a !== 'operator' && a !== 'HAL'));
+    || [...rosterSet].filter(a => a !== 'operator')); // HAL enforced like peers
   // Resolve caller presence once per pass. A supplied callback that
   // throws fails closed (empty presence = nobody eligible, named
   // presence_error) rather than assigning to possibly-offline seats;
@@ -2811,5 +2848,5 @@ export function createJobsApi({
     res.end(JSON.stringify(json));
   }
 
-  return { handle, handleHttp, forgeSync, triage, boardVersion: () => boardVersion, counts, projectCounts, projectBackfill, sweep, sweepReview, reviewQueueSummary, deriveTimes, thresholds, validateProgress, enforce, enforcementSummary, _jobs: () => clone(jobs) };
+  return { handle, handleHttp, forgeSync, triage, flushPersist, boardVersion: () => boardVersion, counts, projectCounts, projectBackfill, sweep, sweepReview, reviewQueueSummary, deriveTimes, thresholds, validateProgress, enforce, enforcementSummary, _jobs: () => clone(jobs) };
 }

@@ -45,6 +45,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 export const MANIFEST_PATH = 'canonical/manifest.json';
 export const DEFAULT_CONFIG = Object.freeze({
   config_path: '/etc/roost/updater.json',
+  // Relay identity the updater token is bound to. The relay rejects
+  // /shared/file without ?agent= ("unknown agent", live epoch 16
+  // proof 2026-12-26) and rejects an agent that does not match the
+  // token binding, so this must be the seat agent_id whose relay
+  // token install.sh was given.
+  agent_id: null,
   install_root: '/opt/roost',
   state_path: '/var/lib/roost-updater/state.json',
   pin_file: '/etc/roost/pin',
@@ -145,6 +151,7 @@ export function createUpdater(opts = {}) {
 
   async function get(rel) {
     const url = new URL('/shared/file', cfg.relay_url);
+    if (cfg.agent_id) url.searchParams.set('agent', cfg.agent_id);
     url.searchParams.set('path', rel);
     const r = await fetchImpl(url.href, { method: 'GET',
       headers: token ? { Authorization: `Bearer ${token}` } : {} });
@@ -258,6 +265,10 @@ export function createUpdater(opts = {}) {
       if (previous) {
         await flipSymlink(currentLink, path.join(releasesDir, previous));
         restartSeats();
+      } else {
+        // First install unhealthy: no previous to flip to, so remove
+        // `current` rather than leave it pointing at the bad tree.
+        await fsp.rm(currentLink, { force: true });
       }
       await writeJsonAtomic(cfg.state_path, { ...state, bad,
         last_run_at: new Date(now()).toISOString(),

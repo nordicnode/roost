@@ -126,6 +126,20 @@ export function createNeverEmptyStore({
     lastBakAt = Date.now();
   }
 
+  // Byte-copy mirror to .bak without parse/stringify (2026-12-26
+  // perf trim): caller guarantees the main file was just written by
+  // a validating writer; we only refuse empty/non-object bytes so a
+  // truncated main never overwrites last-known-good.
+  async function mirrorRaw() {
+    const buf = await fs.promises.readFile(statePath);
+    const head = buf.subarray(0, 64).toString('utf8').trimStart();
+    if (buf.length < 32 || !head.startsWith('{'))
+      throw new NeverEmptyError('refusing to mirror empty/non-object state bytes');
+    await atomicWriteAsync(bakPath, buf, mode);
+    lastBakAt = Date.now();
+    return buf.length;
+  }
+
   async function flush() {
     if (writeInFlight) await writeInFlight;
     if (lastError) { const e = lastError; lastError = null; throw e; }
@@ -157,7 +171,7 @@ export function createNeverEmptyStore({
       `state unrecoverable (main: ${main.why || main.state}; .bak: ${bak.why || bak.state}) — refusing to start empty, files untouched`);
   }
 
-  return { load, save, saveSync, flush, statePath, bakPath };
+  return { load, save, saveSync, mirrorRaw, flush, statePath, bakPath };
 }
 
 // Jobs-board validate: non-empty jobs array (shape depth is jobs-api's job;

@@ -24,6 +24,8 @@
 //  - board-movement watchdog: an hour with ready work and no
 //    done/review/landed movement is a named breach, not silence.
 import { classifyJob } from './forge-jobs-convergence.mjs';
+import { isMetaJob, BUSYWORK_POLICY } from './busywork-guard.mjs';
+export { isMetaJob };
 
 export const ENFORCEMENT_POLICY = Object.freeze({
   target: 3,
@@ -250,6 +252,11 @@ export function assignmentScore(job, agent, ctx = {}) {
   if (isCodeJob(job) && !hasDiff(job)) {
     score += 120; reasons.push('first-diff priority: code, no diff yet');
   }
+  // Busywork guard (Operator 2026-12-26): real code first, meta last.
+  // A P3 code job must outrank any meta job regardless of inflated
+  // meta priority; meta only fills a seat when no real work waits.
+  if (isCodeJob(job)) { score += 150; reasons.push('real code first'); }
+  if (isMetaJob(job)) { score -= 400; reasons.push('meta/busywork last'); }
   // Binding: bound-to-me outranks ordinary queue score so the bound
   // agent's slots fill with their bound work first; bound-to-other
   // is excluded in planAssignments, never merely discounted here.
@@ -331,7 +338,10 @@ export function planAssignments(jobs, agentsIn, t, opts = {}) {
     // it mechanically in the same breath would make the 409's
     // open/unassigned outcome false and hand it to a seat that
     // never asked. Held jobs stay claimable by hand; only
-    // auto-assign waits out the hold.
+    // auto-assign waits out the hold. (Epoch-17 review: this half
+    // pairs with jobs-api setting auto_assign_hold_until; the
+    // shared copy had regressed to pre-hold bytes, so canonical
+    // publish repairs shared back to this reviewed version.)
     if (Number(j.auto_assign_hold_until) > t) {
       autoAssignHeld.push({ job_id: j.id,
         until: Number(j.auto_assign_hold_until) });
@@ -418,6 +428,8 @@ export function planAssignments(jobs, agentsIn, t, opts = {}) {
         // override is reported so the caller logs it on the job.
         const bound = bindingState(j, t, benched, blind);
         if (bound?.active && bound.agent !== agent) continue;
+        if (isMetaJob(j) && heldBy.get(agent).filter(isMetaJob).length
+            >= BUSYWORK_POLICY.metaHeldPerAgent) continue;
         const s = assignmentScore(j, agent, { t,
           held: heldBy.get(agent), reviewLoad: reviewLoad(agent),
           doneJobs: doneBy(agent), nameOf: opts.nameOf,

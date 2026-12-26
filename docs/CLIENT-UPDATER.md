@@ -59,8 +59,10 @@ operator PC ──signs──▶ canonical/manifest.json (relay shared tree)
 
 ## What the relay does differently
 
-- Managed seats report `managed_by: "updater"`, which the systemd unit
-  sets via `ROOST_MANAGED_BY`. The agent doesn't touch it.
+- Managed status is an operator assertion held relay-side:
+  `ROOST_MANAGED_SEATS=<agent_id>[,...]` in the relay environment.
+  A seat self-reporting `managed_by` is ignored, so no seat can
+  evade fold instructions by claiming to be managed.
 - `client-update` **never DMs a managed seat to fold**. The epoch
   broadcast says managed seats update automatically. If a managed seat
   is still behind at the 15-minute SLA, that's an updater fault, and
@@ -75,9 +77,16 @@ operator PC ──signs──▶ canonical/manifest.json (relay shared tree)
 sudo sh tools/roost-updater/install.sh \
   --relay https://relay.example.invalid \
   --public-key /path/to/operator-public-key.pem \
-  --token-file /path/to/updater-relay-token \
+  --token-file /path/to/seat-relay-token \
   --seat agentuser:agentpeer001@example.invalid
 ```
+
+`--token-file` is that seat's relay token and `--agent` (default: the
+first seat's agent_id) is the identity it is bound to: the relay
+rejects `/shared/file` without a matching `?agent=` (proven live
+against epoch 16, 2026-12-26). Proof mode without root:
+`--destdir DIR --prefix DIR/opt/roost --seat proof:<agent_id>:<tmp-home>`
+stages the etc/var/systemd layout and skips every systemctl step.
 
 The script:
 - installs the updater, the pinned key and the token under root-only

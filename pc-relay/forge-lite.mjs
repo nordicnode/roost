@@ -812,6 +812,61 @@ exit 0
       files: changedFiles(e.base_sha, head), stat, patch: patch.slice(0, 200_000),
       patch_truncated: patch.length > 200_000 });
   }
+  // Forge-head file fetch: exact file contents at a job branch head,
+  // forge main, or a named commit sha, so an author whose head has
+  // diverged from canonical can re-diff against the real base
+  // instead of guessing (push 422 loop). Path-scoped, secret-named
+  // paths refused, size-capped, sha256 returned for verification.
+  function fileAt({ jobId = null, ref = null, path: filePath = '' } = {}) {
+    ensureRepo();
+    const rel = String(filePath || '').replace(/^\.\//, '');
+    if (!rel || rel.startsWith('/') || rel.includes('\\')
+        || rel.split('/').includes('..') || rel.includes('\0'))
+      return err(400, 'file path must be a repo-relative path');
+    if (SECRET_NAME.test(rel))
+      return err(403, 'secret-shaped path refused');
+    let sha = null, branch = null;
+    if (ref === 'main' || jobId === 'main') {
+      sha = mainSha(); branch = 'main';
+    } else if (ref && /^[0-9a-f]{7,40}$/i.test(String(ref))) {
+      sha = tryGit(['--git-dir', bare, 'rev-parse', '--verify',
+        `${ref}^{commit}`]);
+      if (!sha) return err(404, `no such forge commit: ${ref}`);
+    } else {
+      const e = entry(jobId);
+      if (!e) return err(404, 'no forge entry (or use main / a sha)');
+      branch = e.branch;
+      sha = tryGit(['--git-dir', bare, 'rev-parse', '--verify',
+        `refs/heads/${e.branch}^{commit}`]) || e.head_sha;
+    }
+    if (!sha) return err(404, 'forge head not found');
+    const tree = tryGit(['--git-dir', bare, 'ls-tree', sha, '--', rel]);
+    const m = /^(\d+) (\w+) ([0-9a-f]+)\t(.+)$/.exec(tree || '');
+    if (!m || m[4] !== rel)
+      return err(404, `no such file at ${sha.slice(0, 10)}: ${rel}`);
+    if (m[2] !== 'blob' || !['100644', '100755'].includes(m[1]))
+      return err(400, `not a file at head: ${rel} (${m[2]})`);
+    const size = Number(tryGit(['--git-dir', bare, 'cat-file', '-s', m[3]]));
+    if (!Number.isFinite(size)) return err(500, 'cat-file size failed');
+    if (size > 1_000_000)
+      return err(413, `file too large to fetch (${size} bytes, cap 1000000)`);
+    const got = spawnSync('git',
+      ['--git-dir', bare, 'cat-file', 'blob', m[3]],
+      { maxBuffer: 2 * 1024 * 1024 });
+    if (got.status !== 0 || !Buffer.isBuffer(got.stdout)
+        || got.stdout.length !== size)
+      return err(500, 'cat-file blob failed');
+    const buf = got.stdout;
+    const binary = buf.includes(0);
+    return ok(200, { job_id: jobId, branch, head_sha: sha, path: rel,
+      mode: m[1], blob_sha: m[3], size,
+      sha256: crypto.createHash('sha256').update(buf).digest('hex'),
+      ...(binary
+        ? { encoding: 'base64', content_base64: buf.toString('base64') }
+        : { encoding: 'utf8', content: buf.toString('utf8') }) });
+  }
+  // Exported via diff.fileAt as well as the return object below.
+  diff.fileAt = fileAt;
   function review({ jobId, reviewer, verdict, note = '' } = {}) {
     const e = entry(jobId);
     if (!e) return err(404, 'no forge entry');
@@ -1784,5 +1839,5 @@ exit 0
       ttl_ms: statusCacheMs, compute_ms: computeMs };
     return out;
   }
-  return { ensureRepo, claim, validatePush, pushPatch, reset, submit, diff, review, land, landAsync, syncCanonical, formatPatch, cleanup, reapStale, status, sweepDeadlines, summary: deadlineSummary, deadlines: DL, bare, root };
+  return { ensureRepo, claim, validatePush, pushPatch, reset, submit, diff, fileAt, review, land, landAsync, syncCanonical, formatPatch, cleanup, reapStale, status, sweepDeadlines, summary: deadlineSummary, deadlines: DL, bare, root };
 }

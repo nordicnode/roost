@@ -4,7 +4,7 @@
 // (loopback by default; this app runs on the same PC). Identity key
 // generated locally, 0600, never leaves PC.
 import http from 'node:http';
-import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync, chmodSync, readdirSync, openSync, closeSync, fsyncSync, renameSync, unlinkSync } from 'node:fs';
+import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync, chmodSync, readdirSync, openSync, closeSync, fsyncSync, renameSync, unlinkSync, promises as fsPromises } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, basename, dirname } from 'node:path';
 import { randomUUID, generateKeyPairSync, createPrivateKey, createPublicKey, sign, createHash, timingSafeEqual } from 'node:crypto';
@@ -152,8 +152,32 @@ function clearConv(target) {
 // flush first and never ack ahead of durability (a failed ingest
 // save leaves it set; redelivery then re-saves before acking).
 let stateDirty = false;
-const save = () => { writeFileSync(STATE, JSON.stringify(state), { mode: 0o600 });
-  stateDirty = false; };
+// Async coalesced save (2026-12-26 desktop-lag root cause): sync
+// stringify+write of the whole state on every ingest batch blocked
+// the desktop loop. Latest snapshot wins. Epoch-17 review fix: a
+// save() issued while a write is in flight must resolve only after
+// the snapshot that includes the caller's ingest lands — returning
+// the in-flight promise let ackIngestedBacklog ack ahead of the
+// queued write. stateDirty clears for the snapshot taken; an
+// ingest during the write re-dirties and chains one more save.
+let saveInFlight = null;
+const save = () => {
+  if (saveInFlight)
+    return saveInFlight.then(() => stateDirty ? save() : undefined);
+  const text = JSON.stringify(state);
+  stateDirty = false;
+  saveInFlight = (async () => {
+    const tmp = `${STATE}.tmp-${process.pid}`;
+    const fh = await fsPromises.open(tmp, 'w', 0o600);
+    try { await fh.writeFile(text); await fh.sync(); } finally { await fh.close(); }
+    await fsPromises.rename(tmp, STATE);
+  })().catch(e => {
+      console.error('state save failed', e.message);
+      stateDirty = true;
+    })
+    .finally(() => { saveInFlight = null; });
+  return saveInFlight;
+};
 const seen = new Set(state.messages.map(m => m.msg_id));
 
 // --- desktop sse (pure helpers; test extracts this block) ---
@@ -1034,7 +1058,7 @@ async function ackIngestedBacklog(messages,
   if (!ids.length) return true;
   try {
     // Durable before delete: skip only when caller proves clean.
-    if (!isDirty || isDirty()) saveFn?.();
+    if (!isDirty || isDirty()) await saveFn?.();
     const r = await fetchFn('/backlog/ack', { method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ agent, ids }) });

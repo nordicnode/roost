@@ -8,14 +8,15 @@ only as the desktop's existing fallback.
 
 ## Current version
 
-Version 0.4.26 (code 30) is the current build: `build.sh`
-`--version-name 0.4.26`, `assets/index.html` `ANDROID_VERSION`
-0.4.26, installed and device-verified on Operator's Galaxy A16
-2026-12-25. Older APKs under `dist/` (0.4.2–0.4.21) and the
-version notes below are history, not the shipped build — do not
-install from them. Source fixes after 0.4.26 (Work label, upload
-wording) are staged for the next APK and install only when Operator
-plugs in and says safe.
+Version 0.4.27 (code 31) is the current source build: `build.sh`
+`--version-name 0.4.27`, `assets/index.html` `ANDROID_VERSION`
+0.4.27 (flatten wording: "an agent reviews it first", @HAL hint
+"agent"; landed canonical epoch 17, 2026-12-26). It is staged,
+not installed: 0.4.26 (code 30) is what Operator's Galaxy A16 runs
+(device-verified 2026-12-25), and 0.4.27 installs only when
+Operator plugs in and says safe. Older APKs under `dist/`
+(0.4.2–0.4.21) and the version notes below are history, not the
+shipped build — do not install from them.
 
 ## What it does
 

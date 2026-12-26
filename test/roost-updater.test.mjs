@@ -37,12 +37,13 @@ function harness({ seatsHealthy = true } = {}) {
   fs.mkdirSync(path.join(home, '.config', 'agent-comms'), { recursive: true });
   const seat = { user: 'agent1', agent_id: 'agentpeer001@example.invalid',
     home, unit: 'roost-peer@agent1.service' };
-  const relay = { manifest: null, contents: {}, tamper: null, requests: [] };
+  const relay = { manifest: null, contents: {}, tamper: null, requests: [], agents: [] };
   let clock = 1_800_000_000_000;
   const execs = [];
   const fetchImpl = async url => {
     const rel = new URL(url).searchParams.get('path');
     relay.requests.push(rel);
+    relay.agents.push(new URL(url).searchParams.get('agent'));
     let buf = rel === 'canonical/manifest.json'
       ? Buffer.from(JSON.stringify(relay.manifest)) : relay.contents[rel];
     if (!buf) return { ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0) };
@@ -65,6 +66,7 @@ function harness({ seatsHealthy = true } = {}) {
   };
   const updater = createUpdater({
     config: { relay_url: 'https://relay.example.invalid',
+      agent_id: 'agentpeer001@example.invalid',
       install_root: path.join(root, 'opt'),
       state_path: path.join(root, 'state', 'state.json'),
       pin_file: path.join(root, 'pin'), keep_releases: 2,
@@ -119,6 +121,10 @@ test('installs a signed release atomically and restarts the seat', async () => {
   h.relay.requests.length = 0; h.execs.length = 0;
   assert.equal((await h.updater.runOnce()).action, 'noop');
   assert.deepEqual(h.relay.requests, ['canonical/manifest.json']);
+  // Live relay 403s /shared/file without ?agent= matching the token
+  // binding (epoch 16 proof); every fetch must carry it.
+  assert.ok(h.relay.agents.length > 0
+    && h.relay.agents.every(a => a === 'agentpeer001@example.invalid'));
   assert.equal(h.execs.length, 0);
 });
 
@@ -223,4 +229,44 @@ test('planner: managed seat that is Current but cold still gets the re-park DM',
   assert.ok(dm);
   assert.match(dm.text, /re-park the warm worker/);
   assert.doesNotMatch(dm.text, /Fetch canonical|fold peer|restart your daemon/i);
+});
+
+test('first install unhealthy leaves no current pointing at bad tree', async () => {
+  const h = harness({ seatsHealthy: false });
+  const r1 = release(1, 'export const v = 1;\n');
+  h.publish(r1);
+  const r = await h.updater.runOnce();
+  assert.equal(r.action, 'rolled-back');
+  assert.equal(r.previous, null);
+  assert.equal(fs.existsSync(path.join(h.root, 'opt', 'current')), false);
+});
+
+test('install.sh never chmods the host systemd unit dir', () => {
+  const sh = fs.readFileSync(new URL(
+    '../tools/roost-updater/install.sh', import.meta.url), 'utf8');
+  // /etc/systemd/system is the host's, not ours: creating it under
+  // DESTDIR is fine, install -d -m on it would chmod the real dir.
+  assert.doesNotMatch(sh, /install -d[^\n]*"\$UNITDIR"/);
+  assert.match(sh, /mkdir -p "\$UNITDIR"/);
+});
+
+test('install.sh DESTDIR proof mode cannot write outside the destdir', () => {
+  const sh = fs.readFileSync(new URL(
+    '../tools/roost-updater/install.sh', import.meta.url), 'utf8');
+  assert.match(sh, /PREFIX="\$DESTDIR\/opt\/roost"/);
+  assert.match(sh, /is outside --destdir/);
+});
+
+test('install.sh mutates the seat only after first install succeeds', () => {
+  const sh = fs.readFileSync(new URL(
+    '../tools/roost-updater/install.sh', import.meta.url), 'utf8');
+  const firstInstall = sh.indexOf('systemctl start roost-updater.service');
+  const dieOnFailure = sh.indexOf('first install did not complete');
+  const flip = sh.indexOf('flip_seat_links "$user"');
+  const kill = sh.indexOf('pkill -u "$user"');
+  assert.ok(firstInstall > 0 && dieOnFailure > firstInstall);
+  // Links and the old daemon are touched only past the failure exit,
+  // so a failed first install leaves the seat exactly as it was.
+  assert.ok(flip > dieOnFailure, 'link flip before first install');
+  assert.ok(kill > dieOnFailure, 'daemon kill before first install');
 });

@@ -80,7 +80,10 @@ export function seatDone(seat) {
 export function seatNeedsUpdate(seat) {
   return !seatDone(seat);
 }
-// Machine-managed seat (tools/roost-updater): the host's updater, not
+// Machine-managed seat (tools/roost-updater): seat.managed_by here is
+// relay-derived from the operator allowlist ROOST_MANAGED_SEATS only;
+// heartbeat self-reports are dropped in relay sanitizeClientInfo and
+// never reach this planner. The host's updater, not
 // the agent, installs the canonical client. Such a seat is NEVER told
 // to fold/install/restart; an outdated managed seat is an updater
 // fault and alerts the operator only, at the SLA. Warm successor-ready
@@ -330,6 +333,7 @@ export function clientUpdateView(state, canonical) {
         status: r.status, version_state: r.version_state,
         outdated_reasons: r.outdated_reasons,
         equivalence: false, custom_client: r.custom_client === true,
+        managed_by: r.managed_by ?? null,
         warm_state: r.warm_state,
         successor_ready: r.successor_ready,
         levels_sent: r.levels_sent, closed_at: r.closed_at,

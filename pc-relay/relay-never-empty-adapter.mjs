@@ -44,6 +44,7 @@ export function createJobsNeverEmptyAdapter({
     seed: seedJobs?.length ? { version: 1, jobs: seedJobs } : null,
     onRecover,
     mode: 0o600,
+    indent: 0, // compact: pretty-print inflated the ~15MB board + stringify cost
   });
   const boot = store.load(); // throws NeverEmptyError => caller 503s, never empty
   if (boot.source === 'state' && !fs.existsSync(store.bakPath))
@@ -66,10 +67,13 @@ export function createJobsNeverEmptyAdapter({
       return null;
     }
     lastMirrorAt = Date.now();
-    // Throws NeverEmptyError on empty/invalid on-disk state; .bak untouched.
-    const data = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-    store.save(data);
-    return data;
+    // Byte-copy mirror (2026-12-26 perf trim): jobs-api's own persist
+    // already validated+wrote main; re-parsing/re-stringifying ~15MB
+    // here was the remaining sync saturation. Async, fire-and-forget
+    // with log; .bak keeps last-known-good on failure.
+    store.mirrorRaw().catch(e =>
+      log('JOBS NEVER-EMPTY MIRROR FAILED (async):', e.message));
+    return null;
   }
 
   function handle(method, pathname, identity, body = {}, query = {}) {

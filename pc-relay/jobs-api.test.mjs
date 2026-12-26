@@ -101,10 +101,13 @@ test('done/release/transition: owner only, non-owner 403, unclaimed 409', () => 
   assert.equal(a.handle('POST', '/jobs/job-high-job/claim', A).status, 409); // done not claimable
 });
 
-test('persistence: atomic state file round-trips claim across restart', () => {
+test('persistence: atomic state file round-trips claim across restart', async () => {
   const dir = tmp(); const statePath = path.join(dir, 'jobs-state.json');
   const a = createJobsApi({ roster: [A, B], statePath, seedJobs: seed(), now: () => 10_000 });
   a.handle('POST', '/jobs/job-high-job/claim', A);
+  // Persist is async-coalesced (10s trailing write, epoch 17);
+  // flushPersist is the durability proof point.
+  await a.flushPersist();
   assert.ok(fs.existsSync(statePath));
   assert.equal(fs.readdirSync(dir).filter(f => f.includes('.tmp-')).length, 0); // no tmp litter
   const b = createJobsApi({ roster: [A, B], statePath, now: () => 10_000 }); // no seed needed

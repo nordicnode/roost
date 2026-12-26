@@ -282,3 +282,53 @@ test('relay scan broadcasts+DMs; custom+equivalence refused, blind', async () =>
     assert.equal(health2.canonical_signature.signed, true);
   } finally { await relay.close(); }
 });
+
+test('managed_by self-report cannot suppress fold DM; ROOST_MANAGED_SEATS can', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'client-update-trust-'));
+  tmpDirs.push(dataDir);
+  mkdirSync(join(dataDir, 'shared', 'canonical'), { recursive: true });
+  writeFileSync(join(dataDir, 'shared', 'canonical', 'manifest.json'),
+    JSON.stringify(signedManifest({})));
+  const cfg = { ...parseConfig([], { AGENT_COMMS_TOKEN: TOKEN,
+      ROOST_MANAGED_SEATS: NINE }),
+    bind: '127.0.0.1', port: 0, dataDir, log: () => {},
+    operatorPublicKeyPem: OP_PUB };
+  assert.deepEqual(cfg.managedSeats, [NINE]);
+  const relay = createRelay(cfg);
+  const addr = await relay.listen();
+  const base = `http://127.0.0.1:${addr.port}`;
+  const call = async (path, body) => {
+    const res = await fetch(base + path, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: { authorization: `Bearer ${TOKEN}`,
+        ...(body === undefined ? {}
+          : { 'content-type': 'application/json' }) },
+      body: body === undefined ? undefined : JSON.stringify(body) });
+    return { status: res.status, json: await res.json() };
+  };
+  try {
+    const now = Date.now();
+    for (const agent of [BOND, NINE])
+      await call('/heartbeat', { agent, client: 'peer',
+        client_info: { kind: 'peer', client_hash: H('7'),
+          charter_hash: H('b'), started_at: now - 60000,
+          managed_by: 'updater' } });
+    for (const agent of [BOND, NINE]) {
+      const p = (await call(
+        `/presence?agent=${encodeURIComponent(agent)}`)).json;
+      assert.equal(p.client_info.managed_by, undefined,
+        'self-report dropped in sanitize');
+    }
+    await call('/client-update/scan', {});
+    const view = (await call('/client-update')).json;
+    assert.equal(view.seats.Bond.managed_by, null);
+    assert.equal(view.seats.Nine.managed_by, 'updater');
+    const backlogOf = async agent => ((await call(
+      `/backlog?agent=${encodeURIComponent(agent)}`)).json.messages ?? [])
+      .filter(m => m.payload?.client_update && m.kind === 'dm');
+    assert.ok((await backlogOf(BOND)).length >= 1,
+      'forged managed_by still gets fold DM');
+    assert.equal((await backlogOf(NINE)).length, 0,
+      'operator-allowlisted managed seat gets no fold DM');
+  } finally { await relay.close(); }
+});

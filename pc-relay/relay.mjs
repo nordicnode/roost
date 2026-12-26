@@ -52,7 +52,7 @@
 //   GET|PUT|POST /shared/file?path=  shared files under <dataDir>/shared
 //                                (canonical/**, src/**, pc-relay/**,
 //                                peer/**, tools/**, AGENTS.md writes:
-//                                bound HAL/operator/publisher only, R6 C1)
+//                                bound roster/publisher only, flatten parity)
 //   POST /shared/open            open a shared text file as collab doc
 //                                `shared:<path>` (seed/refresh from disk;
 //                                applied patches write through to disk)
@@ -148,15 +148,15 @@ export const DEFAULT_ROSTER = ['operator', 'HAL', 'agentpeer007@example.invalid'
   'agentpeer0010@example.invalid', 'agentpeer0011@example.invalid',
   'agentpeer0012@example.invalid', 'gjlg@example.invalid'];
 const ACK = ['sent', 'relayed', 'delivered', 'acked', 'done'];
-const RELAY_VERSION = '2026-12-25-roost-91';
+const RELAY_VERSION = '2026-12-26-roost-92';
 // R6 C1 (2026-12-25): canonical surfaces in the shared tree are
 // read-only mirrors for roster seats. Writing them (shared PUT or
 // collab write-through) requires a per-agent BOUND identity of
-// HAL/operator/publisher — an asserted ?agent=HAL on the legacy shared
+// a bound roster seat/publisher — an asserted ?agent= on the legacy shared
 // token is not identity and is refused. Reads stay roster-wide.
 export const PROTECTED_SHARED_PREFIXES = ['canonical', 'src',
   'pc-relay', 'peer', 'tools'];
-export const PROTECTED_SHARED_WRITERS = ['HAL', 'operator', 'publisher'];
+export const PROTECTED_SHARED_WRITERS = [...DEFAULT_ROSTER, 'publisher']; // flatten parity: any bound roster agent
 export function isProtectedSharedPath(rel) {
   if (typeof rel !== 'string' || !rel) return false;
   const p = rel.startsWith('shared:') ? rel.slice('shared:'.length) : rel;
@@ -167,7 +167,7 @@ export function isProtectedSharedPath(rel) {
 export const canWriteProtectedShared = boundAgent =>
   PROTECTED_SHARED_WRITERS.includes(boundAgent);
 export const protectedSharedError = rel =>
-  `protected canonical path ${rel}: writable only by HAL/operator/publisher `
+  `protected canonical path ${rel}: writable only by a bound roster identity `
   + 'bound identity; edit canonical source (forge/splice) and publish';
 const CHANNEL_ALIASES = new Map([['chat', 'chat'], ['general', 'chat'],
   ['room', 'chat'], ['everyone', 'chat'], ['all', 'chat'],
@@ -420,6 +420,11 @@ export function parseConfig(argv = [], env = process.env) {
     canonicalBootstrapUnsigned:
       env.ROOST_CANONICAL_BOOTSTRAP_UNSIGNED === '1',
     operatorPublicKeyPem: null, // tests inject an ephemeral roster
+    // Updater-managed seats are an OPERATOR assertion held relay-side
+    // (comma list of agent ids), never a seat self-report: a seat
+    // claiming managed_by must not evade fold instructions.
+    managedSeats: (env.ROOST_MANAGED_SEATS || '').split(',')
+      .map(x => x.trim()).filter(Boolean),
     allowNoAuth: env.AGENT_COMMS_ALLOW_NO_AUTH === '1',
     roster: rosterRaw ? rosterRaw.split(',').map(s => s.trim()).filter(Boolean)
       : [...DEFAULT_ROSTER],
@@ -1563,7 +1568,6 @@ export function createRelay(cfg) {
       daemon_hash: cleanHash(raw.daemon_hash),
       charter_hash: cleanHash(raw.charter_hash),
       equivalence: sanitizeEquivalence(raw.equivalence),
-      managed_by: raw.managed_by === 'updater' ? 'updater' : null,
       started_at: Number(raw.started_at) > 0
         ? Math.min(Number(raw.started_at), reportedAt) : null,
       reported_at: reportedAt };
@@ -2018,7 +2022,7 @@ export function createRelay(cfg) {
   // peer seats are NOT blinded: an epoch move makes everyone
   // briefly outdated and the 15m fold SLA governs those.
   function customClientBlind(agent) {
-    if (!agent || agent === 'operator' || agent === 'HAL') return false;
+    if (!agent || agent === 'operator') return false; // HAL blinds like peers
     const raw = state.presence[agent];
     const clients = raw?.clients && typeof raw.clients === 'object'
       ? Object.values(raw.clients) : [];
@@ -2334,7 +2338,7 @@ export function createRelay(cfg) {
         bench: { action, agent, ...rec } } });
   }
   function updateBench(agent, usageInfo, now = Date.now()) {
-    if (!agent || agent === 'operator' || agent === 'HAL') return null;
+    if (!agent || agent === 'operator') return null; // HAL benches like peers
     const usage = usageView(usageInfo, now);
     if (!state.bench || typeof state.bench !== 'object') state.bench = {};
     const prev = state.bench[agent] ?? null;
@@ -2462,7 +2466,8 @@ export function createRelay(cfg) {
         version_state: v.version_state,
         outdated_reasons: v.outdated_reasons ?? [],
         custom_client: v.custom_client === true,
-        managed_by: v.client_info?.managed_by ?? null,
+        managed_by: (cfg.managedSeats ?? []).includes(agent)
+          ? 'updater' : null,
         warm_state: v.warm?.state ?? 'cold',
         successor_ready: v.warm?.successor_ready === true };
     });
@@ -3383,7 +3388,7 @@ export function createRelay(cfg) {
     const path = validCollabPath(body.path);
     if (!path) return collabErr('bad path');
     // R6 C1: protected canonical paths (virtual or shared-bound)
-    // patch only under a bound HAL/operator/publisher identity.
+    // patch only under a bound roster/publisher identity.
     const protectedTarget = c.docs[path]?.shared_path ?? path;
     if (isProtectedSharedPath(protectedTarget)
         && !canWriteProtectedShared(boundAgent))
@@ -3648,7 +3653,7 @@ export function createRelay(cfg) {
     if (typeof body.supersedes === 'string' && body.supersedes) {
       const old = c.proposals.find(p => p.id === body.supersedes.slice(0, 64));
       if (old && !old.decided_at
-          && (old.agent === agent || agent === 'HAL' || agent === 'operator')) {
+          && (old.agent === agent || agent === 'operator')) {
         old.status = 'superseded'; old.decided_by = agent;
         old.decided_at = now;
         old.decision_reason = `superseded by applied patch v${doc.version}`;
@@ -4176,7 +4181,7 @@ export function createRelay(cfg) {
       return collabOk({ run, seq: ev.seq, server_time: now });
     }
     if (route === '/collab/withdraw') {
-      // Author (or HAL/operator clearing a stale test entry) withdraws an
+      // Author (or Operator clearing a stale test entry) withdraws an
       // open tray proposal. Decided entries stay in state for audit
       // but leave the open tray / board attention count. Idempotent.
       const id = typeof (body.proposal_id ?? body.id) === 'string'
@@ -4184,8 +4189,8 @@ export function createRelay(cfg) {
       if (!id) return collabErr('proposal_id required');
       const proposal = c.proposals.find(p => p.id === id);
       if (!proposal) return collabErr('proposal not found', 404);
-      if (proposal.agent !== agent && agent !== 'HAL' && agent !== 'operator')
-        return collabErr('only the author (or HAL/operator) can withdraw', 403);
+      if (proposal.agent !== agent && agent !== 'operator')
+        return collabErr('only the author (or Operator) can withdraw', 403);
       if (proposal.decided_at)
         return collabOk({ withdrawn: false, already_decided: true,
           proposal, seq: c.meta.seq, server_time: now });
@@ -4242,8 +4247,8 @@ export function createRelay(cfg) {
         ? body.comment_id.slice(0, 64) : null;
       const comment = c.comments.find(x => x.id === id);
       if (!comment) return collabErr('comment not found', 404);
-      if (comment.agent !== agent && agent !== 'HAL' && agent !== 'operator')
-        return collabErr('only the author (or HAL/operator) can resolve', 403);
+      if (comment.agent !== agent && agent !== 'operator')
+        return collabErr('only the author (or Operator) can resolve', 403);
       comment.resolved = body.resolved !== false;
       comment.resolved_by = comment.resolved ? agent : null;
       const ev = collabEvent(c, 'collab.comment_resolved', agent,
@@ -4463,7 +4468,7 @@ export function createRelay(cfg) {
   }
   function idlePeers() {
     const claims = listClaims();
-    return roster.filter(a => a !== 'operator' && a !== 'HAL'
+    return roster.filter(a => a !== 'operator'
       && !claims.some(c => c.owner === a
         && /^slice-/.test(c.key)
         && !/parked|repark/.test(c.key)));
@@ -4570,9 +4575,9 @@ export function createRelay(cfg) {
       // occupancy counts blocked, detail splits active/blocked so
       // awareness nudges trim/review, never claim past the cap.
       const occDetail = activeR.json?.occupancy_detail ?? {};
-      const overPeers = roster.filter(a => a !== 'operator' && a !== 'HAL'
+      const overPeers = roster.filter(a => a !== 'operator'
         && (occupancy[a] || 0) > 3);
-      const blockedFullPeers = roster.filter(a => a !== 'operator' && a !== 'HAL'
+      const blockedFullPeers = roster.filter(a => a !== 'operator'
         && (occupancy[a] || 0) >= 3 && !(occDetail[a]?.active > 0));
       // F10: presence-ineligible (offline/blind/benched) seats are
       // not under-target and are not pestered; jobs stay open for
@@ -4580,12 +4585,12 @@ export function createRelay(cfg) {
       const ineligiblePeers = new Set([
         ...(enforcement?.ineligible_agents || []).map(x => x.agent),
         ...benchedAgents()]);
-      const zeroPeers = roster.filter(a => a !== 'operator' && a !== 'HAL'
+      const zeroPeers = roster.filter(a => a !== 'operator'
         && !ineligiblePeers.has(a)
         && !(occupancy[a] > 0));
       // Target 3, not 1-3 (Operator 12:15 PST still idle at 13/211):
       // anyone under 3 is under-occupied, slice claim or not.
-      const underPeers = roster.filter(a => a !== 'operator' && a !== 'HAL'
+      const underPeers = roster.filter(a => a !== 'operator'
         && !ineligiblePeers.has(a)
         && (occupancy[a] || 0) < 3);
       // Stale-progress audit (Operator 2026-12-25 11:34 PST): owner
@@ -4826,17 +4831,17 @@ export function createRelay(cfg) {
         return errJson(res, 400, 'body must be a JSON object');
     }
     // Canonical seed/sync (root fix: forge main was seed-only, so
-    // claimed branches had no canonical files to patch). HAL/Operator
-    // only — it is a landing-bot write to main. Bytes come from the
+    // claimed branches had no canonical files to patch). Bound
+    // roster identity — landing-bot write to main. Bytes come from the
     // shared tree and must hash-match canonical/manifest.json
     // exactly (set equality included): drift refuses 409 and names
     // the paths, publish-canonical first, never sync stale bytes.
     // Body {dry_run?:bool, note?:string}. Migrated empty branches
     // mirror onto their job rows (new base/epoch/scopes).
     if (req.method === 'POST' && url.pathname === '/forge/sync-canonical') {
-      if (!['HAL', 'operator'].includes(auth.agent))
+      if (!roster.includes(auth.agent))
         return errJson(res, 403,
-          'canonical sync is HAL/Operator only (landing-bot main write)');
+          'canonical sync requires a bound roster identity');
       let manifest = null;
       try {
         manifest = JSON.parse(readFileSync(
@@ -4896,20 +4901,28 @@ export function createRelay(cfg) {
           signature: { ok: true, signed: sigCheck.signed === true,
             bootstrap: sigCheck.bootstrap === true } } });
     }
-    // Deadline sweep: HAL/Operator only (expires branches, rotates
+    // Deadline sweep: bound roster identity (expires branches, rotates
     // reviewers, auto-lands). Relay minute scan runs it too; this
     // route is the manual verb (forge-sweep [--dry-run]).
     if (req.method === 'POST'
         && url.pathname === '/forge/sweep-deadlines') {
-      if (!['HAL', 'operator'].includes(auth.agent))
+      if (!roster.includes(auth.agent))
         return errJson(res, 403,
-          'forge deadline sweep is HAL/Operator only');
+          'forge deadline sweep requires a bound roster identity');
       const out = runForgeDeadlineSweep('route',
         { dryRun: body.dry_run === true,
           autoLand: body.auto_land !== false, by: me });
       return sendJson(res, out.ok === false ? 503 : 200, out);
     }
     const m = /^\/forge(?:\/([^/]+))?(?:\/(claim|submit|review|land|cleanup|reset|diff|patch|validate-push|push-patch))?$/.exec(url.pathname);
+    const fileMatch = /^\/forge\/([^/]+)\/file$/.exec(url.pathname);
+    if (req.method === 'GET' && fileMatch) {
+      const r = (forge.fileAt || forge.diff.fileAt)({
+        jobId: decodeURIComponent(fileMatch[1]),
+        ref: url.searchParams.get('ref') || url.searchParams.get('sha'),
+        path: url.searchParams.get('path') || '' });
+      return sendJson(res, r.status, r.json);
+    }
     if (!m) return errJson(res, 404, 'unknown forge route');
     const jobId = m[1] ? decodeURIComponent(m[1]) : body.job_id || body.jobId;
     const action = m[2] || body.action;
@@ -4917,6 +4930,10 @@ export function createRelay(cfg) {
       let r;
       if (req.method === 'GET' && !jobId) r = forge.status();
       else if (req.method === 'GET' && action === 'diff') r = forge.diff(jobId);
+      else if (req.method === 'GET' && action === 'file')
+        r = (forge.fileAt || forge.diff.fileAt)({ jobId,
+          ref: url.searchParams.get('ref') || url.searchParams.get('sha'),
+          path: url.searchParams.get('path') || '' });
       else if (req.method === 'GET' && action === 'patch') r = forge.formatPatch(jobId);
       else if (req.method === 'POST' && action === 'claim') {
         // Forge claim is not a cap bypass: the job must already be
@@ -5063,8 +5080,9 @@ export function createRelay(cfg) {
           // Seat reassign (bench queue): missing seats owned by
           // benched agents move to non-benched agents, persisted
           // on the plan; seat jobs rebind to the new owner.
-          if (!['HAL', 'operator'].includes(auth.agent))
-            return errJson(res, 403, 'seat reassign is HAL/operator');
+          if (!roster.includes(auth.agent))
+            return errJson(res, 403,
+              'seat reassign requires a bound roster identity');
           const reassigned = reassignMissingBenchedSeats(
             sharedDir, swarm, m[1], benchedAgents());
           if (jobsApi) for (const x of reassigned) {
@@ -5278,8 +5296,8 @@ export function createRelay(cfg) {
         return errJson(res, 400, 'JSON body required');
       const me = auth.agent || 'operator';
       // /inbox + /inbox/decide: approval cards (decision plurality,
-      // genuine decisions only). Approver decides; HAL/operator may
-      // decide a card addressed to them or unaddressed to a peer.
+      // genuine decisions only). Approver decides; Operator may
+      // decide any card. HAL decides only cards approver=HAL.
       if (route === '/inbox' && req.method === 'GET')
         return sendJson(res, 200, { ok: true,
           inbox: approvalInbox(t.approvals),
@@ -5291,9 +5309,8 @@ export function createRelay(cfg) {
         const decision = body.decision === 'approve' ? 'approved'
           : body.decision === 'reject' || body.decision === 'deny'
             ? 'denied' : body.decision;
-        const by = card.approver === me ? me
-          : ['HAL', 'operator'].includes(me) ? card.approver : me;
-        if (!['HAL', 'operator'].includes(me) && card.approver !== me)
+        const by = me === 'operator' ? card.approver : me;
+        if (me !== 'operator' && card.approver !== me)
           return errJson(res, 403, 'not the approver');
         const r = decideApproval(card, { by, decision });
         if (!r.ok) return errJson(res, 409, r.error);
@@ -5503,8 +5520,9 @@ export function createRelay(cfg) {
             validation: validateGoals(t.goals),
             standup: buildGoalsStandup({ store: t.goals,
               jobs: teamJobs() }) });
-        if (!['HAL', 'operator'].includes(me))
-          return errJson(res, 403, 'goals create/activate is HAL/operator');
+        if (!roster.includes(me))
+          return errJson(res, 403,
+            'goals create/activate requires a bound roster identity');
         if (body.state && body.id) {
           const r = setGoalState(t.goals, body.id, body.state);
           if (!r.ok) return errJson(res, 409, r.error);
@@ -5530,8 +5548,8 @@ export function createRelay(cfg) {
       return errJson(res, 403, 'jobs requires a per-agent bound '
         + 'identity; shared token refused');
     // Benched seats are blind to jobs: empty board, no claim/
-    // pull assignment, no refusal in their face. HAL/Operator and
-    // other agents see the reassigned work normally.
+    // pull assignment, no refusal in their face. Operator and
+    // non-benched agents see the reassigned work normally.
     if (state.bench?.[auth.agent]?.benched
         || customClientBlind(auth.agent))
       return sendJson(res, 200, { ok: true, jobs: [], blind: true,
@@ -6370,8 +6388,8 @@ export function createRelay(cfg) {
       if (sharedDenied(rel)) {
         req.resume(); return errJson(res, 403, 'shared path denied');
       }
-      // R6 C1: canonical mirrors writable only by bound
-      // HAL/operator/publisher; asserted agent= on a legacy/shared
+      // Flatten parity: canonical mirrors writable only by bound
+      // roster/publisher; asserted agent= on a legacy/shared
       // token (boundAgent null) does not count.
       if (isProtectedSharedPath(rel)
           && !canWriteProtectedShared(boundAgent)) {

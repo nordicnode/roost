@@ -162,6 +162,11 @@ export const SURFACES = [
   ['src/research-swarm.mjs', 'src/research-swarm.mjs'],
   ['tools/research-swarm.mjs', 'tools/research-swarm.mjs'],
   ['android/assets/index.html', 'android/assets/index.html'],
+  ['src/relay-fetch.mjs', 'src/relay-fetch.mjs'],
+  ['tools/roost-updater/roost-updater.mjs', 'tools/roost-updater/roost-updater.mjs'],
+  ['tools/roost-updater/install.sh', 'tools/roost-updater/install.sh'],
+  ['docs/CLIENT-UPDATER.md', 'docs/CLIENT-UPDATER.md'],
+  ['test/roost-updater.test.mjs', 'test/roost-updater.test.mjs'],
 ];
 
 const sha256 = buf => createHash('sha256').update(buf).digest('hex');
@@ -500,7 +505,46 @@ export function signManifestViaPc(manifest, {
   return attachSignature(manifest, result, publicKeyPem);
 }
 
+// Strict flag parsing (epoch-17 gate): `--help` once fell through
+// to a real publish (epoch 16, 2026-12-26). Help, unknown flags
+// and positionals refuse with exit 2 before any relay call.
+export const PUBLISH_USAGE = 'usage: publish-canonical [--check] '
+  + '[--release|--urgent] [--force] [--sign-current] '
+  + '[--bootstrap-unsigned] [--coalesce-minutes N] '
+  + '[--freeze [--freeze-minutes N] [--reason T]|--unfreeze] '
+  + '[--ledger [--sla-minutes N] [--no-record]]';
+const BOOL_FLAGS = new Set(['--check', '--release', '--urgent',
+  '--force', '--sign-current', '--bootstrap-unsigned', '--freeze',
+  '--unfreeze', '--ledger', '--no-record']);
+const NUM_FLAGS = new Set(['--coalesce-minutes', '--freeze-minutes',
+  '--sla-minutes']);
+export function parseArgs(argv = []) {
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (BOOL_FLAGS.has(a)) continue;
+    if (NUM_FLAGS.has(a)) {
+      const v = argv[++i];
+      if (v == null || !Number.isFinite(Number(v)) || Number(v) < 0)
+        return { ok: false, error: `${a} needs a non-negative number` };
+      continue;
+    }
+    if (a === '--reason') {
+      const v = argv[++i];
+      if (v == null || v.startsWith('--'))
+        return { ok: false, error: '--reason needs a value' };
+      continue;
+    }
+    return { ok: false, error: `unknown argument: ${a}` };
+  }
+  return { ok: true };
+}
+
 export async function main(argv = process.argv.slice(2)) {
+  const parsed = parseArgs(argv);
+  if (!parsed.ok) {
+    console.error(`${parsed.error}\n${PUBLISH_USAGE}`);
+    return 2;
+  }
   const check = argv.includes('--check');
   const bootstrapUnsigned = argv.includes('--bootstrap-unsigned');
   const signCurrent = argv.includes('--sign-current');

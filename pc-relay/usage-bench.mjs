@@ -156,7 +156,7 @@ export function isBenchNotice(e) {
     || e?.payload?.bench_notice === 'true';
 }
 export function blindTo(agent, bench, e) {
-  if (!agent || agent === 'operator' || agent === 'HAL') return false;
+  if (!agent || agent === 'operator') return false; // HAL blinds like peers
   if (!bench?.[agent]?.benched) return false;
   return !isBenchNotice(e);
 }

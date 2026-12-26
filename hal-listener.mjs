@@ -5086,6 +5086,8 @@ const FORGE_USAGE = 'usage: jobs-list [--state X] [--assignee X] [--project X] [
   + 'forge-status [id] | forge-diff <id> [--max N] | '
   + 'forge-review <id> approve|changes "note" | forge-land <id> | forge-cleanup <id> | forge-reset <id> (owner+fence dirty-worktree rollback) | '
   + 'forge-sweep [--dry-run] (HAL/Operator: expire empty past-deadline, rotate reviews, auto-land)';
+if (!FORGE_CMDS.includes('forge-file'))
+  FORGE_CMDS.push('forge-file');
 export function parseForgeArgs(cmd, args = []) {
   const bad = error => ({ ok: false, error: `${error}; ${FORGE_USAGE}` });
   if (!FORGE_CMDS.includes(cmd)) return bad(`unknown forge verb ${cmd}`);
@@ -5127,6 +5129,10 @@ export function parseForgeArgs(cmd, args = []) {
     out.note = pos.slice(2).join(' ').trim();
     if (pos[1] === 'changes' && !out.note)
       return bad('changes verdict needs a note');
+  } else if (cmd === 'forge-file') {
+    if (pos.length !== 2)
+      return bad('forge-file needs <id|main|sha> <repo-relative path>');
+    out.id = pos[0]; out.path = pos[1];
   } else if (cmd === 'forge-status') {
     if (pos.length > 1) return bad('forge-status takes at most one job id');
     out.id = pos[0] || null;
@@ -5316,6 +5322,21 @@ export async function runForgeVerb(cmd, args = [], deps = {}) {
         patch: String(r.patch || '').slice(0, parsed.max),
         patch_truncated: (r.patch || '').length > parsed.max
           || r.patch_truncated === true };
+    }
+    if (cmd === 'forge-file') {
+      const target = /^[0-9a-f]{7,40}$/i.test(parsed.id)
+        ? `main/file?ref=${encodeURIComponent(parsed.id)}`
+        : `${id}/file`;
+      const r = await call('GET',
+        `/forge/${target}${target.includes('?') ? '&' : '?'}path=${encodeURIComponent(parsed.path)}`);
+      if (r.ok === false) return redactForge(r);
+      return { ok: true, status: r.status, job_id: r.job_id,
+        branch: r.branch, head_sha: r.head_sha, path: r.path,
+        mode: r.mode, blob_sha: r.blob_sha, size: r.size,
+        sha256: r.sha256, encoding: r.encoding,
+        ...(r.encoding === 'base64'
+          ? { content_base64: r.content_base64 }
+          : { content: r.content }) };
     }
     if (cmd === 'forge-review') {
       const r = await call('POST', `/forge/${id}/review`,
@@ -6747,6 +6768,7 @@ export const CLI_VERBS = [
   ['forge-cleanup', 'forge-cleanup <id>'],
   ['forge-reset', 'forge-reset <id> (owner+fence dirty-worktree rollback)'],
   ['forge-sweep', 'forge-sweep [--dry-run]'],
+  ['forge-file', 'forge-file <id|main|sha> <repo-relative path>'],
   ['warm-register', 'warm-register [--generation N] [--bound-at <epoch-ms>|--bound-in-ms N] [--successor-ready|--successor-not-ready]'],
   ['warm-state', 'warm-state'],
   ['warm-wait', 'warm-wait [--timeout-ms N] [--after-line N] [--ack <cursor_abs>] [--generation N] [--bound-at <epoch-ms>] [--successor-ready|--successor-not-ready]'],

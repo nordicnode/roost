@@ -347,7 +347,7 @@ text-transform:uppercase;letter-spacing:.04em}
 </section>
 
 <div id="app" class="hidden" style="display:flex;flex-direction:column;height:100dvh">
-  <header><b>Roost <span class="ver" id="app-ver">0.4.26</span></b><span class="sub" id="status">connecting…</span>
+  <header><b>Roost <span class="ver" id="app-ver">0.4.27</span></b><span class="sub" id="status">connecting…</span>
     <button id="logout">Log out</button></header>
   <div id="banner"></div>
   <div id="chips"></div>
@@ -941,7 +941,7 @@ function isOnline(id) {
 // Exact running build (Operator 2026-12-25 13:53 PST): one version
 // constant for header + presence, compared with canonical
 // android_version so the People list can flag an outdated phone.
-const ANDROID_VERSION = '0.4.26';
+const ANDROID_VERSION = '0.4.27';
 const ANDROID_STARTED_AT = Date.now();
 function androidClientInfo() {
   return { kind: 'android', version: ANDROID_VERSION,
@@ -2848,7 +2848,7 @@ function updateNewPill() {
 // enforces Operator/HAL only, 10MiB, sniff, extract/dedupe, nudge.
 let jobsList = [], jobsError = '', jobsFilter = 'agent-attention';
 let jobsSelId = '', lastJobsPollAt = 0, lastResearchPollAt = 0;
-let jobsUploadStatus = 'HAL reviews it first, then approves job postings';
+let jobsUploadStatus = 'an agent reviews it first, then approves job postings';
 // Agent attention (Operator 2026-12-25 19:02 PST): blocked /
 // HAL-review / Operator-named work is handled by agents, never
 // presented as needing Operator. A live Operator seat is included so
@@ -4265,7 +4265,7 @@ $('previewX').onclick = clearPending;
 // Mention autocomplete: chosen names first (@Nord), numbers kept.
 const AC_CANDS = () => [
   { tok: '@everyone', id: null, hint: 'ping everyone' },
-  { tok: '@HAL', id: 'HAL', hint: 'Coordinator' },
+  { tok: '@HAL', id: 'HAL', hint: 'agent' },
   ...PEERS.filter(p => p[0] !== 'HAL').map(p =>
     ({ tok: '@' + displayName(p[0]).replace(/[^A-Za-z0-9._-]/g, ''), id: p[0], hint: isOnline(p[0]) ? 'online' : 'offline' })),
   ...['007','008','009','0010','0011','0012'].map(n =>
