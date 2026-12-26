@@ -28,7 +28,7 @@ const envFor = home => ({ ...process.env, HOME: home,
   AGENT_ID: 'agentpeer008@example.invalid',
   AGENT_COMMS_RELAY: 'http://127.0.0.1:9' }); // dead relay: daemon still starts/stops
 const lifecycleFile = home =>
-  join(home, '.config', 'agent-comms', 'agentpeer008_example_invalid-lifecycle.jsonl');
+  join(home, '.config', 'agent-comms', 'agentpeer008_gmail_com-lifecycle.jsonl');
 
 test('peer daemon logs daemon.start and daemon.stop with reason', async () => {
   const home = mkdtempSync(join(tmpdir(), 'lifecycle-peer-'));

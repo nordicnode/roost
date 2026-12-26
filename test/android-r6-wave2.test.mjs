@@ -118,17 +118,19 @@ test('research tab: cache reset, scroll restore, names, link colour', () => {
   assert.match(html, /class="research-source"/);
 });
 
-test('jobs tab: Needs-me default, scrollable selected chips, detail', () => {
-  const f = extract('function jobNeedsMe', 'async function pollJobsOnce',
-    ['jobNeedsMe']);
-  assert.equal(f.jobNeedsMe({ state: 'pending_review' }), true);
-  assert.equal(f.jobNeedsMe({ state: 'blocked' }), true);
-  assert.equal(f.jobNeedsMe({ state: 'open', assignee: 'operator' }), true);
-  assert.equal(f.jobNeedsMe({ state: 'open', suggested_assignee: 'operator' }), true);
-  assert.equal(f.jobNeedsMe({ state: 'open', tags: ['suggested:operator'] }), true);
-  assert.equal(f.jobNeedsMe({ state: 'open', assignee: 'HAL' }), false);
-  assert.equal(f.jobNeedsMe({ state: 'in_progress', assignee: 'HAL' }), false);
-  assert.match(html, /jobsFilter = 'needs-me'/);
+test('jobs tab: Agent-attention default, scrollable selected chips, detail', () => {
+  const f = extract('function jobNeedsAgents', 'async function pollJobsOnce',
+    ['jobNeedsAgents']);
+  assert.equal(f.jobNeedsAgents({ state: 'pending_review' }), true);
+  assert.equal(f.jobNeedsAgents({ state: 'blocked' }), true);
+  assert.equal(f.jobNeedsAgents({ state: 'open', assignee: 'operator' }), true);
+  assert.equal(f.jobNeedsAgents({ state: 'open', suggested_assignee: 'operator' }), true);
+  assert.equal(f.jobNeedsAgents({ state: 'open', tags: ['suggested:operator'] }), true);
+  assert.equal(f.jobNeedsAgents({ state: 'open', assignee: 'HAL' }), false);
+  assert.equal(f.jobNeedsAgents({ state: 'in_progress', assignee: 'HAL' }), false);
+  assert.match(html, /jobsFilter = 'agent-attention'/);
+  assert.match(html, /'Agent attention'/);
+  assert.doesNotMatch(html, /jobNeedsMe/);
   assert.match(html, /\.jobs-chips\{display:flex;gap:6px;overflow-x:auto/);
   assert.match(html, /\.jobs-chips button\.on\{background:var\(--accent\)/);
   assert.match(html, /chipBar\.scrollLeft/);

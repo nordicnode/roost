@@ -38,9 +38,11 @@ test('Work pane: one row per item, seats child, state enum, tabs', () => {
     + renderBlock('// --- work pane (UX/CLI PR-7',
       '// --- end work pane helpers ---');
   const esc = s => String(s ?? '');
-  const { buildWorkItems, workMatchesTab, workNeedsMe } =
+  const { buildWorkItems, workMatchesTab, workNeedsAgents,
+    workForOperator } =
     new Function('esc', 'hiMentions',
-      code + ';return {buildWorkItems,workMatchesTab,workNeedsMe}')(
+      code + ';return {buildWorkItems,workMatchesTab,'
+        + 'workNeedsAgents,workForOperator}')(
       esc, h => h);
   const now = Date.now();
   const items = buildWorkItems(
@@ -75,7 +77,35 @@ test('Work pane: one row per item, seats child, state enum, tabs', () => {
   assert.ok(items.some(i => i.kind === 'doc' && i.title === 'notes/a.md'));
   assert.equal(workMatchesTab(gate, 'active'), true);
   assert.equal(workMatchesTab(gate, 'review'), true);
-  assert.equal(workNeedsMe(items.find(i => i.key === 'job:job-b')), true);
+  // Operator 2026-12-25 19:02 PST: "Needs me 65 — is that for me?"
+  // Blocked/pending/decision/overdue work is agent attention,
+  // never Operator's queue; authorship alone is not for-Operator either.
+  assert.equal(
+    workNeedsAgents(items.find(i => i.key === 'job:job-b')), true);
+  assert.equal(
+    workForOperator(items.find(i => i.key === 'job:job-b')), false);
+  assert.equal(workForOperator({ state: 'open', owner: '', reviewer: '',
+    author: 'operator' }), false, 'author-only is not for Operator');
+  assert.equal(workForOperator({ state: 'done', owner: 'operator',
+    reviewer: '', author: '' }), false, 'done is not for Operator');
+  assert.equal(workForOperator({ state: 'review', owner: 'Bond',
+    reviewer: 'operator', author: '' }), true,
+    'a live Operator reviewer seat is visible so agents reassign it');
+  assert.match(desk, /\['needs','Agent attention'\]/);
+  assert.match(desk, /\['mine','For Operator'\]/);
+  assert.match(desk, /' agent attention · '/);
+  assert.match(desk, /' for Operator'/);
+  assert.doesNotMatch(desk, /'Needs me'/);
+  assert.doesNotMatch(desk, /workNeedsMe\(/);
+  assert.equal(workNeedsAgents({ state: 'done',
+    job: { review_decision_needed: 'approve?' }, forge: null }),
+    false, 'stale decision flag on done job is not attention');
+  assert.equal(workNeedsAgents({ state: 'open',
+    job: { review_decision_needed: 'approve?' }, forge: null }),
+    false, 'stale decision flag on open job is not attention');
+  assert.equal(workNeedsAgents({ state: 'review',
+    job: { review_decision_needed: 'approve?' }, forge: null }),
+    true);
   // Nav: Work replaces the four; legacy routes stay.
   assert.match(desk, /item\('work'\)/);
   assert.doesNotMatch(desk, /item\('jobs'\)\+item\('forge'\)/);

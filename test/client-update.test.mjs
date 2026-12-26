@@ -100,6 +100,53 @@ test('close requires Current + Warm successor; cold-current stays open', () => {
   assert.equal(again.actions.length, 0);
 });
 
+test('complete notice once per epoch: flap + re-close never re-notifies', () => {
+  // Operator screenshot 2026-12-25 19:10 PST: epoch 10 HAL closed
+  // posted twice in one minute. Seat closed, flapped not-done
+  // (warm handoff / stale presence), re-closed — planner must
+  // emit exactly one complete action for the epoch.
+  let r = planClientUpdate(null, CANON, [seat('HAL')], T0);
+  r = planClientUpdate(r.state, CANON, [current('HAL')], T0 + 60000);
+  assert.equal(r.actions.filter(a => a.type === 'complete').length, 1);
+  assert.ok(r.state.seats.hal.complete_notified_at);
+  const cold = current('HAL');
+  cold.warm_state = 'cold'; cold.successor_ready = false;
+  r = planClientUpdate(r.state, CANON, [cold], T0 + 120000);
+  assert.equal(r.state.seats.hal.status, 'open'); // SLA reopens
+  assert.equal(r.actions.filter(a => a.type === 'complete').length, 0);
+  r = planClientUpdate(r.state, CANON, [current('HAL')], T0 + 180000);
+  assert.equal(r.state.seats.hal.status, 'done');
+  assert.equal(r.actions.filter(a => a.type === 'complete').length, 0);
+  // New epoch is a new notice, not suppressed by the old epoch.
+  const next = { ...CANON, epoch: 5, tree_sha256: H('2'),
+    last_release_at: new Date(T0 + 3600000).toISOString() };
+  r = planClientUpdate(r.state, next, [current('HAL')], T0 + 3600000);
+  assert.equal(r.actions.filter(a => a.type === 'complete').length, 1);
+});
+
+test('pre-fix persisted state: closed_at backfills notified, suppresses', () => {
+  // Live epoch-10 state written by pre-fix code: seat closed once
+  // (notified), flapped open, no complete_notified_at field.
+  let r = planClientUpdate(null, CANON, [seat('HAL')], T0);
+  r.state.seats.hal.closed_at = new Date(T0 + 60000).toISOString();
+  delete r.state.seats.hal.complete_notified_at;
+  r = planClientUpdate(r.state, CANON, [current('HAL')], T0 + 120000);
+  assert.equal(r.actions.filter(a => a.type === 'complete').length, 0);
+  assert.equal(r.state.seats.hal.complete_notified_at,
+    new Date(T0 + 60000).toISOString());
+});
+
+test('relay client-update msg_id is deterministic (publish dedupe)', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('../pc-relay/relay.mjs',
+    import.meta.url), 'utf8');
+  const block = src.slice(src.indexOf('runClientUpdateScan'),
+    src.indexOf('clientUpdateTimer'));
+  assert.match(block, /msg_id: `client-update-\$\{canonical\.epoch\}-`/);
+  assert.doesNotMatch(block, /msg_id:[^,]*\$\{now\}/);
+  assert.doesNotMatch(block, /msg_id:[^,]*clientUpdateSeq/);
+});
+
 test('unreported seat is told; new epoch re-tells everyone behind', () => {
   const un = seat('Lark', { version_state: 'unreported',
     outdated_reasons: [], kind: 'local-self' });

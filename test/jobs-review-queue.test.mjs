@@ -63,6 +63,22 @@ test('submit auto-assigns balanced non-author reviewer + SLA due', () => {
   assert.equal(bad.status, 403, 'author cannot be reviewer');
 });
 
+test('decision flag clears on verdict, never counts done/open', () => {
+  const { a, jobs } = api();
+  const r = submit(a, jobs[0].id);
+  const reviewer = r.json.job.reviewer;
+  const changed = a.handle('POST', `/jobs/${jobs[0].id}/review`,
+    reviewer, { verdict: 'changes', note: 'needs another pass' });
+  assert.equal(changed.json.job.state, 'open');
+  assert.equal(changed.json.job.review_decision_needed, null);
+  const r2 = submit(a, jobs[1].id);
+  const approved = a.handle('POST', `/jobs/${jobs[1].id}/review`,
+    r2.json.job.reviewer,
+    { verdict: 'approve', note: 'proof holds, land it' });
+  assert.equal(approved.json.job.state, 'done');
+  assert.equal(approved.json.job.review_decision_needed, null);
+});
+
 test('keep expires <=2h, sweep escalates + reassigns, 3rd expiry opens', () => {
   const { a, jobs, tick } = api();
   const id = jobs[0].id;

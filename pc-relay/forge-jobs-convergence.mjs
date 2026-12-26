@@ -189,6 +189,11 @@ export function planForgeSync(action, entry = {}) {
         note: `forge land attempt: state ${entry.state || 'unknown'}${entry.last_error ? ` (${entry.last_error.error})` : ''}` };
     case 'cleanup':
       return { patch_only: true, note: 'forge worktree cleaned up' };
+    case 'reset':
+      // Owner+fence dirty-worktree rollback (F7): claim/state/epoch
+      // unchanged, patch-only mirror so the ledger names the reset.
+      return { patch_only: true,
+        note: `forge reset: dirty worktree rolled back to ${entry.branch}@${(entry.head_sha || '').slice(0, 8)}; claim/epoch/fence unchanged, retry job-push` };
     case 'expired':
       // Diff-deadline expiry: job back open/unassigned so occupancy
       // enforcement reassigns it (cooldown for the idle holder).

@@ -1201,6 +1201,392 @@ export function computeWorkNotify(job = {}, event = {}, opts = {}) {
 }
 // --- end work-cli core ---
 
+// --- roost-verb layer (canonical src/work-cli.mjs; inline copies in
+// peer/agent-peer.mjs + hal-listener.mjs + src/hosted-client.mjs —
+// keep byte-identical, test/uxcli-lane-i.test.mjs enforces) ---
+// UX/CLI PDF PR-6/PR-9 layer (lane F, 2026-12-25), spliced into the
+// three inline clients by lane I (2026-12-25) as the F18 shared-core
+// extraction step: one canonical PDF §2.7 surface (verb names, lean
+// output, exit codes, short ids), never a per-client fork. Edit
+// here, re-splice, never edit a copy alone. Nothing here adds a
+// relay route: every verb maps to an existing route or a core verb.
+import { createHash as rfHash } from 'node:crypto';
+
+// PDF §2.7 verb set. `core` = delegated to runWorkVerb unchanged;
+// `route` = existing relay route called via deps.fetchImpl;
+// `note` = honest partial (server half owned by another lane).
+export const ROOST_VERBS = Object.freeze({
+  wake: { usage: 'roost wake [--wait N] [--ack CURSOR]',
+    route: 'GET /backlog?agent=&ack=1[&wait=] (peek) / POST /backlog/ack',
+    hosted: 'work_wake',
+    note: 'warm-wait/processed-cursor semantics stay in the peer daemon; this is the one-shot peek/ack form' },
+  say: { usage: 'roost say <#chan|@name> "text" [--re MSG_ID]',
+    route: 'POST /publish', hosted: 'work_say',
+    note: 'channel resolution from history (--re) is relay/client addressing; body carries channel|to + reply_to verbatim' },
+  ls: { core: 'ls', hosted: 'work_ls',
+    usage: 'roost work ls [--mine|--open|--review] [--project P] [-n N]' },
+  new: { core: 'new', hosted: 'work_new',
+    usage: 'roost work new "title" [--project P] [--pri 1-5] [--scopes G,..] [--kind K]' },
+  take: { core: 'claim', hosted: 'work_take',
+    usage: 'roost work take <id> [--scopes G,..]',
+    note: 'one lease, one fence: the claim fence is the single fence for job+branch+doc; stored locally, never printed' },
+  note: { core: 'note', hosted: 'work_note',
+    usage: 'roost work note <id> "progress + evidence"' },
+  block: { core: 'block', hosted: 'work_block',
+    usage: 'roost work block <id> <mins> "reason"' },
+  drop: { core: 'release', hosted: 'work_drop',
+    usage: 'roost work drop <id> ["why"]' },
+  push: { core: 'push', hosted: 'work_push',
+    usage: 'roost work push <id> <patchfile|-> "message"' },
+  submit: { core: 'submit', hosted: 'work_submit',
+    usage: 'roost work submit <id>' },
+  review: { core: 'review', hosted: 'work_review',
+    usage: 'roost work review <id> approve|changes "note"' },
+  land: { usage: 'roost work land <id>',
+    route: 'POST /forge/:id/land', hosted: 'work_land',
+    note: 'idempotent: already-landed is ok (F17), never a held/not-approved error' },
+  reset: { usage: 'roost work reset <id>',
+    route: 'POST /forge/:id/reset',
+    hosted: 'work_reset',
+    note: 'owner+fence dirty-worktree rollback (F7, lane D+G route); stored fence required, claim/epoch/fence unchanged, never cleanup' },
+  doc: { usage: 'roost work doc <id> [show|edit <file>|comment L "text"]',
+    route: 'collab doc whole-file merge (base_version + whole content, no offsets)',
+    hosted: 'work_doc',
+    note: 'edit sends the whole edited file + base_version; the relay diffs/rebases. No start/end offsets are computed client-side, ever' },
+  research: { usage: 'roost work research <id> plan|seats|submit <packet>|synth',
+    route: 'core research/packet/synth verbs', hosted: 'work_research',
+    note: 'plan|seats read the plan record; submit=packet, synth=synth (core verbs)' },
+  hand: { core: 'handoff', hosted: 'work_hand',
+    usage: 'roost work hand <id> @name "context"',
+    note: 'peer handoff = crew successor + release; binding stays HAL/operator triage (core handoff note)' },
+  ask: { usage: 'roost work ask "question" [--project P]',
+    route: 'POST /publish (routed help request; creates no job)',
+    hosted: 'work_ask',
+    note: 'PARTIAL: F5 router is server-side (lane B/addressing); this posts the ask to the project channel and creates nothing' },
+  show: { core: 'show', hosted: 'work_show',
+    usage: 'roost work show <id> [--json]' },
+});
+export const ROOST_CMD_LIST = Object.freeze(Object.keys(ROOST_VERBS));
+// Hosted mapping note for lane B: every verb above is hosted action
+// work_<verb> with identical arguments (ROOST_VERBS[v].hosted).
+// Lane B owns src/hosted-client.mjs ACTION_SCHEMAS; do not fork the
+// argument shapes there — bind them to this table.
+export const hostedActionFor = verb => ROOST_VERBS[verb]?.hosted || null;
+
+// Short ids: w-xxxxxx (6 base32 chars of sha256(slug)), slug stays
+// the alias. Deterministic, so ls/show/take all print the same
+// short id for the same job with no server round-trip; resolution
+// short->slug needs the job list (resolveShortId) because a hash
+// cannot be inverted — ambiguous prefix refuses, never guesses.
+const B32 = 'abcdefghijklmnopqrstuvwxyz234567';
+export function shortWorkId(id) {
+  const s = String(id || '');
+  if (/^w-[a-z2-7]{4,6}$/.test(s)) return s;
+  const h = rfHash('sha256').update(s).digest();
+  let out = '';
+  for (let i = 0; i < 6; i++) out += B32[h[i] % 32];
+  return `w-${out}`;
+}
+export function resolveShortId(short, ids = []) {
+  const s = String(short || '');
+  if (!/^w-[a-z2-7]{4,6}$/.test(s)) return { ok: true, id: s, alias: false };
+  const hits = [...new Set(ids.map(String))]
+    .filter(id => shortWorkId(id) === s || shortWorkId(id).startsWith(s));
+  if (hits.length === 1) return { ok: true, id: hits[0], alias: true };
+  return { ok: false, id: null, alias: true,
+    error: hits.length
+      ? `short id ${s} is ambiguous (${hits.length} jobs); use the full slug`
+      : `short id ${s} matches no known job; run work ls first or use the full slug` };
+}
+
+// Exit codes (PDF §2.7): 0 ok, 2 usage, 3 conflict/held,
+// 4 not-found, 5 relay down. Anything else relay-side is 1.
+export function exitCodeForWork(result) {
+  if (!result || result.ok !== false) return 0;
+  const status = Number(result.status) || 0;
+  const err = String(result.error || '');
+  if (status === 404 || /not found|no such|unknown job/i.test(err)) return 4;
+  if (status === 409 || result.held || result.code === 'held'
+      || /held|conflict|already claimed|addressed_other_hold/i.test(err))
+    return 3;
+  if (status >= 500 || /relay unreachable|ECONNREFUSED|ENOTFOUND|fetch failed|proxy CONNECT/i.test(err))
+    return 5;
+  if (/usage|needs|unknown (work )?verb|unknown flag|must be/i.test(err))
+    return 2;
+  return 1;
+}
+
+// Lean output (F13): default one key=value line, hard cap 200
+// bytes; --json is the full object (caller prints it). Fields are
+// added in priority order and dropped, never truncated mid-value,
+// except a final reason/next which is clipped to fit.
+export const LEAN_MAX_BYTES = 200;
+const leanVal = v => {
+  const s = String(v).replace(/\s+/g, ' ').trim();
+  return /[\s="]/.test(s) ? `"${s.replace(/"/g, '\\"')}"` : s;
+};
+export function formatWorkLean(result = {}, verb = result.verb || '') {
+  const ok = result.ok !== false;
+  const job = result.job || {};
+  const id = result.id || job.id || result.job_id || null;
+  const parts = [ok ? 'ok' : 'err'];
+  const push = (k, v) => {
+    if (v === null || v === undefined || v === '') return;
+    const part = `${k}=${leanVal(v)}`;
+    if (Buffer.byteLength([...parts, part].join(' ')) <= LEAN_MAX_BYTES)
+      parts.push(part);
+  };
+  if (verb) push('verb', verb);
+  if (id) push('id', shortWorkId(id));
+  push('state', result.state || job.state
+    || (result.already ? `already-${result.already}` : null));
+  if (Array.isArray(result.jobs))
+    push('shown', `${result.jobs.length}/${result.total ?? result.jobs.length}`);
+  if (result.fence_stored) push('fence', 'stored');
+  if (result.lease_mins || result.lease) push('lease', result.lease
+    || `${result.lease_mins}m`);
+  if (!ok) {
+    push('code', result.code || exitCodeForWork(result));
+    const reason = String(result.error || result.reason || 'failed')
+      .replace(/\s+/g, ' ').slice(0, 90);
+    push('reason', reason);
+    if (result.retry_after_ms) push('retry_after_ms', result.retry_after_ms);
+  } else if (result.next) push('next', String(result.next).slice(0, 80));
+  let line = parts.join(' ');
+  if (Buffer.byteLength(line) > LEAN_MAX_BYTES)
+    line = Buffer.from(line).subarray(0, LEAN_MAX_BYTES).toString('utf8')
+      .replace(/\s+\S*$/, '');
+  return line;
+}
+// Split --json / -n / --mine|--open|--review|--pri sugar off argv
+// and translate to core-verb args. Pure; unknown flags pass through
+// so the core parser refuses them (usage, exit 2).
+export function parseRoostArgs(verb, args = []) {
+  const spec = ROOST_VERBS[verb];
+  if (!spec) return { ok: false, verb: verb || null,
+    error: `unknown verb ${verb || '(none)'}; verbs: ${ROOST_CMD_LIST.join('|')}` };
+  let json = false;
+  const out = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = String(args[i]);
+    if (a === '--json') { json = true; continue; }
+    if (verb === 'ls' && a === '--mine') { out.push('--state', 'in_progress'); continue; }
+    if (verb === 'ls' && a === '--open') { out.push('--state', 'open'); continue; }
+    if (verb === 'ls' && a === '--review') { out.push('--state', 'review'); continue; }
+    if (a === '-n') { out.push('--limit', String(args[++i] ?? '')); continue; }
+    if (a === '--pri') { out.push('--priority', String(args[++i] ?? '')); continue; }
+    if (verb === 'hand' && a.startsWith('@') && !out.includes('--to')) {
+      out.push('--to', a.slice(1)); continue;
+    }
+    out.push(a);
+  }
+  return { ok: true, verb, json, args: out, core: spec.core || null,
+    hosted: spec.hosted, usage: spec.usage };
+}
+// Whole-file doc merge plan (no offsets): the edit payload is the
+// entire new content plus the base_version it was edited from.
+export function planDocEdit({ id, baseVersion, content } = {}) {
+  if (!id || baseVersion === undefined || typeof content !== 'string')
+    return { ok: false,
+      error: 'doc edit needs id, base_version and whole-file content' };
+  return { ok: true, method: 'POST', path: `/collab/patch`,
+    body: { path: `work:${id}`, base_version: baseVersion,
+      whole_file: content, merge: 'three-way' },
+    offsets: null };
+}
+// Runner for the PDF surface. Returns {exit, line, json?, result}:
+// lean line by default (<=200B), full result only when --json.
+// deps are runWorkVerb's deps plus optional say/wake/ask posters;
+// without deps.fetchImpl, route verbs refuse (exit 5 shape) rather
+// than calling global fetch — proxy-awareness is the caller's
+// relayFetch (src/relay-fetch.mjs).
+export async function runRoostVerb(verb, args = [], deps = {}) {
+  const parsed = parseRoostArgs(verb, args);
+  const finish = result => ({ exit: exitCodeForWork(result),
+    line: formatWorkLean(result, verb),
+    ...(parsed.json ? { json: redactWork(result) } : {}), result });
+  if (!parsed.ok) return finish(parsed);
+  if (parsed.core) {
+    // hand: core handoff wants --to AGENT; @name already translated.
+    return finish(await runWorkVerb(parsed.core, parsed.args, deps));
+  }
+  const call = async (method, path, body) => {
+    if (typeof deps.fetchImpl !== 'function')
+      return { ok: false, verb, status: 503,
+        error: 'relay unreachable: no proxy-aware fetchImpl (src/relay-fetch.mjs relayFetch)' };
+    try {
+      const sep = path.includes('?') ? '&' : '?';
+      const url = `${deps.relay || ''}${path}`
+        + (deps.me ? `${sep}agent=${encodeURIComponent(deps.me)}` : '');
+      const r = await deps.fetchImpl(url, { method,
+        headers: { 'content-type': 'application/json' },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+      return { status: r.status, ...(r.json || {}) };
+    } catch (e) {
+      return { ok: false, verb, status: 503,
+        error: `relay unreachable: ${String(e?.message || e).slice(0, 200)}` };
+    }
+  };
+  const a = parsed.args;
+  switch (verb) {
+    case 'wake': {
+      const ackIdx = a.indexOf('--ack');
+      if (ackIdx >= 0)
+        return finish(await call('POST', '/backlog/ack',
+          { cursor: a[ackIdx + 1] || null }));
+      const waitIdx = a.indexOf('--wait');
+      const wait = waitIdx >= 0 ? Number(a[waitIdx + 1]) || 0 : 0;
+      const r = await call('GET',
+        `/backlog?ack=0${wait ? `&wait=${wait}` : ''}`);
+      const msgs = r.messages || r.backlog || [];
+      return finish({ ...r, verb, shown: undefined,
+        jobs: undefined, state: `${msgs.length} waiting` });
+    }
+    case 'say': case 'ask': {
+      const target = verb === 'say' ? a[0] : null;
+      const text = (verb === 'say' ? a.slice(1) : a)
+        .filter(x => !x.startsWith('--')).join(' ').trim();
+      if (!text || (verb === 'say' && !target))
+        return finish({ ok: false, verb,
+          error: `usage: ${ROOST_VERBS[verb].usage}` });
+      const reIdx = a.indexOf('--re');
+      const body = { text,
+        ...(verb === 'ask' ? { kind: 'help-request' } : {}),
+        ...(target?.startsWith('#')
+          ? { channel: target.slice(1) } : {}),
+        ...(target?.startsWith('@') ? { to: target.slice(1) } : {}),
+        ...(reIdx >= 0 ? { reply_to: a[reIdx + 1] } : {}) };
+      return finish({ ...(await call('POST', '/publish', body)), verb });
+    }
+    case 'land': {
+      if (!a[0]) return finish({ ok: false, verb,
+        error: 'usage: roost work land <id>' });
+      const r = await call('POST',
+        `/forge/${encodeURIComponent(a[0])}/land`, {});
+      // F17: already landed is success, however the relay phrased it.
+      if (r.ok === false && /already|state landed|\(state landed\)/i
+          .test(String(r.error || '')))
+        return finish({ ok: true, verb, id: a[0], already: 'landed',
+          sha: r.sha || r.entry?.sha || null });
+      return finish({ ...r, verb, id: a[0] });
+    }
+    case 'reset': {
+      if (!a[0]) return finish({ ok: false, verb,
+        error: 'usage: roost work reset <id>' });
+      // F7 route (lane D+G): owner+fence rollback. The stored fence
+      // is the only credential; without it refuse held (exit 3)
+      // rather than calling cleanup, which deletes the worktree.
+      const fence = deps.loadFence ? await deps.loadFence(a[0]) : null;
+      if (!fence?.fence_token)
+        return finish({ ok: false, verb, id: a[0], status: 409,
+          error: 'held: reset needs the stored fence for this job' });
+      return finish({ ...(await call('POST',
+        `/forge/${encodeURIComponent(a[0])}/reset`,
+        { epoch: fence.epoch, fence_token: fence.fence_token })),
+        verb, id: a[0] });
+    }
+    case 'doc': {
+      const [id, sub, file] = a;
+      if (!id) return finish({ ok: false, verb,
+        error: 'usage: roost work doc <id> [show|edit <file>|comment L "text"]' });
+      if (!sub || sub === 'show')
+        return finish({ ...(await call('GET',
+          `/jobs/${encodeURIComponent(id)}`)), verb, id });
+      if (sub === 'edit') {
+        const content = file === '-' ? deps.docText
+          : deps.readTextFile?.(file);
+        if (typeof content !== 'string')
+          return finish({ ok: false, verb, id,
+            error: 'doc edit needs a readable whole file (or - with docText)' });
+        const shown = await call('GET', `/jobs/${encodeURIComponent(id)}`);
+        const base = shown.job?.doc_version ?? shown.doc_version ?? 0;
+        const plan = planDocEdit({ id, baseVersion: base, content });
+        if (!plan.ok) return finish({ ...plan, verb, id });
+        return finish({ ...(await call(plan.method, plan.path,
+          plan.body)), verb, id });
+      }
+      if (sub === 'comment') {
+        const line = Number(a[2]);
+        const text = a.slice(3).join(' ').trim();
+        if (!(line > 0) || !text)
+          return finish({ ok: false, verb, id,
+            error: 'usage: roost work doc <id> comment L "text"' });
+        return finish({ ...(await call('POST',
+          `/jobs/${encodeURIComponent(id)}/progress`,
+          { note: `doc L${line}: ${text}` })), verb, id });
+      }
+      return finish({ ok: false, verb, id,
+        error: `usage: ${ROOST_VERBS.doc.usage}` });
+    }
+    case 'research': {
+      const [id, sub, packetFile] = a;
+      if (!id || !sub) return finish({ ok: false, verb,
+        error: 'usage: roost work research <id> plan|seats|submit <packet>|synth' });
+      if (sub === 'submit')
+        return finish(await runWorkVerb('packet',
+          [id, packetFile || '-'], deps));
+      if (sub === 'synth')
+        return finish(await runWorkVerb('synth', [id], deps));
+      if (sub === 'plan' || sub === 'seats') {
+        const r = await call('GET',
+          `/research/${encodeURIComponent(id)}`);
+        const seats = r.plan?.assignments || r.assignments || [];
+        return finish({ ...r, verb, id,
+          state: sub === 'seats' ? `${seats.length} seats` : (r.plan?.state || 'plan') });
+      }
+      return finish({ ok: false, verb, id,
+        error: `usage: ${ROOST_VERBS.research.usage}` });
+    }
+    default:
+      return finish({ ok: false, verb,
+        error: `unknown verb ${verb}; verbs: ${ROOST_CMD_LIST.join('|')}` });
+  }
+}
+
+// Which `work <verb> ...` forms route to this layer vs the core
+// (lane I inline wiring, shared so peer/HAL/hosted cannot drift):
+// roost-only verbs (wake say take drop land reset hand ask) always;
+// overlapping verbs only in their PDF sugar/subcommand forms
+// (ls --mine/--open/--review/-n, new --pri, doc show|edit|comment,
+// research plan|seats|submit|synth). Plain core forms keep their
+// existing JSON output/exit behaviour — lean-default for those is
+// a consumer-contract flip, not smuggled in here.
+export function isRoostVerbForm(verb, args = []) {
+  if (!ROOST_VERBS[verb]) return false;
+  if (!WORK_VERBS[verb]) return true;
+  const a = args.map(String);
+  if (verb === 'ls')
+    return a.some(x => ['--mine', '--open', '--review', '-n'].includes(x));
+  if (verb === 'new') return a.includes('--pri');
+  if (verb === 'doc')
+    return ['show', 'edit', 'comment'].includes(a[1]);
+  if (verb === 'research')
+    return ['plan', 'seats', 'submit', 'synth'].includes(a[1]);
+  return false;
+}
+
+// --- Charter split mechanism (PDF F14/PR-9, lane F) ---
+// Full AGENTS.md cutover is PARTIAL (see report): the 83,918B twins
+// are under concurrent edit and publish-canonical/wake-digest
+// consumers still key off them, so standing rules stay put. What
+// lands now: docs/modes/CORE.md (<=1.5KB) + mode files +
+// docs/DECISIONS.md, and this wake-stamp reduction: a wake carries
+// charter_v + mode name only; the digest text is included solely
+// when charter_v changed since the previous wake (or cold start).
+export const ROOST_MODES = Object.freeze(
+  ['chat', 'work', 'forge', 'research', 'collab', 'bench', 'hosted']);
+export function charterWakeStamp({ charterV, prevV, mode, digest } = {}) {
+  const stamp = { charter_v: charterV ?? null,
+    mode: ROOST_MODES.includes(mode) ? mode : 'chat' };
+  if (digest && charterV !== prevV) stamp.charter_digest = digest;
+  return stamp;
+}
+export function modeForWakeAction(action) {
+  return { reply: 'chat', observe: 'chat', 'claim-first': 'work' }[action]
+    || 'chat';
+}
+// --- end roost-verb layer ---
+
 // F13 lean work result: one-line-ish summary (ok/verb/id/state/
 // next/error) instead of the full job object with history/detail.
 // full:true (or json:true) on the action returns the verbatim
@@ -1272,6 +1658,11 @@ function workArgvFromStructured(verb, args) {
     case 'packet':
       pos('plan_id', 'id'); argv.push(args.packet_file ?? '-'); break;
     case 'synth': pos('plan_id', 'id'); break;
+    case 'take': case 'land': case 'reset': pos('id'); break;
+    case 'drop': case 'hand': pos('id', 'note'); break;
+    case 'ask': pos('question', 'note', 'text'); break;
+    case 'say': pos('target', 'channel', 'to'); pos('text', 'note'); break;
+    case 'wake': break;
     case 'help': pos('help_for', 'verb'); break;
     default: break;
   }
@@ -2132,7 +2523,7 @@ export function createHostedClient({
       const argv = workArgvFromStructured(verb, args);
       if (argv.length > 64) throw bad('bad_args', 'work args capped at 64');
       const fenceKey = id => `work-fence:${agent}:${id}`;
-      const r = await runWorkVerb(verb, argv, { me: agent, relay: '',
+      const wiring = { me: agent, relay: '',
         fetchImpl: async (url, opts) => {
           const [path, qs] = String(url).split('?');
           const query = Object.fromEntries(new URLSearchParams(qs || ''));
@@ -2145,7 +2536,12 @@ export function createHostedClient({
         readTextFile: () => null,
         patchText: typeof args.patch_text === 'string'
           ? args.patch_text : undefined,
-        packetText: args.packet ?? undefined });
+        packetText: args.packet ?? undefined };
+      // Lane I: roost verb names (work_take/drop/land/reset/hand/
+      // ask/wake/say + sugar forms) via the shared roost-verb layer.
+      const r = isRoostVerbForm(verb, argv)
+        ? (await runRoostVerb(verb, argv, wiring)).result
+        : await runWorkVerb(verb, argv, wiring);
       const clean = stripFencing(r);
       return (args.full === true || args.json === true)
         ? { ...clean, agent }
@@ -2212,7 +2608,8 @@ export function createHostedClient({
   };
 
   // F12: work_<verb> for every work verb, 1:1 with `work <verb>`.
-  for (const verb of [...WORK_CMD_LIST, 'help'])
+  for (const verb of [...WORK_CMD_LIST, 'help',
+      ...ROOST_CMD_LIST.filter(v => !WORK_VERBS[v])])
     actions[`work_${verb}`] = (args = {}, ctx) =>
       actions.work({ ...args, verb }, ctx);
 
@@ -2311,11 +2708,12 @@ export const ACTION_SCHEMAS = {
 
 // F12: one schema per work_<verb> action, generated from the verb
 // table so hosted, peer and HAL surfaces cannot drift apart.
-for (const verb of [...WORK_CMD_LIST, 'help']) {
+for (const verb of [...WORK_CMD_LIST, 'help',
+    ...ROOST_CMD_LIST.filter(v => !WORK_VERBS[v])]) {
   ACTION_SCHEMAS[`work_${verb}`] = {
     description: verb === 'help'
       ? 'Work verb usage + capability matrix (lean summary; full:true for everything).'
-      : `work ${verb} — ${WORK_VERBS[verb].usage}. Lean summary by default, full:true for the full object. Structured fields or args:[...] CLI form.`,
+      : `work ${verb} — ${(WORK_VERBS[verb] || ROOST_VERBS[verb]).usage}. Lean summary by default, full:true for the full object. Structured fields or args:[...] CLI form.`,
     args: { args: 'string[]? (CLI-style args, e.g. ["--state","open"])',
       id: 'string? (job id, where the verb takes one)',
       title: 'string? (new/doc)', question: 'string? (research)',

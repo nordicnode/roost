@@ -82,8 +82,12 @@ test('idle peer nudged once, zero-occupancy busy peer nudged too, throttle dedup
 });
 
 test('creating a P5 job triggers awareness via mutation hook', async () => {
-  const { relay, call } = await start();
+  const { relay, call, tokens } = await start();
   try {
+    // F10: only present seats are nudged/assigned — heartbeat first.
+    for (const a of ['bond', 'nord'])
+      await call('/heartbeat', { token: tokens[a], method: 'POST',
+        body: { agent: a } });
     const created = await call('/jobs', { method: 'POST',
       body: { title: 'Awareness mutation proof job', priority: 5 } });
     assert.ok(created.status < 300, JSON.stringify(created.json));

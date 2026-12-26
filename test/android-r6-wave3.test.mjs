@@ -38,12 +38,13 @@ test('inboxItems classification: needs/replies/fyi, dedupe', () => {
   const a = html.indexOf('function inboxItems');
   const b = html.indexOf('function inboxNow', a);
   assert.ok(a > 0 && b > a);
-  const jobNeedsMe = j => j.state === 'pending_review'
+  const jobNeedsAgents = j => j.state === 'pending_review'
     || j.state === 'blocked' || j.assignee === 'operator';
   const menOf = m => ({ mentions: m.mentions || [],
     everyone: !!m.mention_everyone });
-  const fn = new Function('jobNeedsMe', 'menOf',
-    html.slice(a, b) + '; return inboxItems;')(jobNeedsMe, menOf);
+  const fn = new Function('jobNeedsAgents', 'menOf', 'displayName',
+    html.slice(a, b) + '; return inboxItems;')
+    (jobNeedsAgents, menOf, id => id);
   const box = fn({
     jobs: [
       { id: 'j1', title: 'Decide', state: 'pending_review',
@@ -77,8 +78,10 @@ test('inboxItems classification: needs/replies/fyi, dedupe', () => {
         ts: 25, payload: { text: 'latest pair' } }],
     readAt: { '#chat': 59 },
   });
-  assert.deepEqual(box.needs.map(x => x.key),
-    ['msg:m1', 'job:j1', 'research:p1']);
+  // Agent work is FYI, never Needs me: only direct @Operator is needs.
+  assert.deepEqual(box.needs.map(x => x.key), ['msg:m1']);
+  assert.ok(box.fyi.some(x => x.key === 'job:j1'));
+  assert.ok(box.fyi.some(x => x.key === 'research:p1'));
   assert.deepEqual(box.replies.map(x => x.key), ['msg:m2', 'msg:m3']);
   assert.ok(box.fyi.some(x => x.key === 'msg:m4')); // everyone FYI
   assert.ok(box.fyi.some(x => x.key === 'job:j2'));

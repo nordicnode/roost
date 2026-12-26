@@ -333,7 +333,7 @@ test('peer daemon singleton: second daemon and --once skip, stale lock recovers'
     AGENT_ID: 'agentpeer008@example.invalid',
     AGENT_COMMS_RELAY: 'http://127.0.0.1:9' }; // dead relay; daemon still runs
   const cfg = join(home, '.config', 'agent-comms');
-  const lock = join(cfg, 'agentpeer008_example_invalid-daemon.lock');
+  const lock = join(cfg, 'agentpeer008_gmail_com-daemon.lock');
   const spawnDaemon = () => spawn(process.execPath,
     [join(ROOT, 'peer/agent-peer.mjs'), 'daemon'],
     { env, stdio: 'ignore' });

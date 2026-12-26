@@ -12,7 +12,8 @@
 // start exit 0 with "already running". Silent deaths, all three ways.
 //
 // This supervisor never pattern-matches command lines. Identity is exact:
-// argv must be precisely [node, <script>] (no subcommand args), resolved
+// argv must be precisely [node, <script>] or [node, <script>, 'daemon']
+// (the explicit daemon verb spawnChild passes; bare is the legacy form), resolved
 // against the process cwd, and the pid's /proc start-ticks must match the
 // ticks recorded in the status/lock file, so a recycled pid is never
 // signalled. Health is a status heartbeat the daemon writes itself
@@ -70,6 +71,14 @@ export const LIMITS = {
   backoffMs: num(process.env.HAL_SUPERVISOR_BACKOFF_MS, 1000),
   killAfterMs: num(process.env.HAL_SUPERVISOR_KILL_AFTER_MS, 5000),
 };
+
+// The listener daemon's exact argv tails. spawnChild passes the explicit
+// 'daemon' verb (bare listener exits 2 usage); [] is the pre-verb legacy
+// form an adopted orphan may still carry. Every identity check on the
+// listener must use this — defaulting to [[]] made the supervisor spawn a
+// daemon it then judged argv-mismatch, could not signal, and --ensure
+// reported supervisor-healthy-listener-unhealthy forever (2026-12-25).
+export const LISTENER_ALLOWED_ARGS = [[], ['daemon']];
 
 const nowIso = () => new Date().toISOString();
 const log = (...a) => console.log(nowIso(), 'hal-supervisor', ...a);
@@ -140,7 +149,7 @@ export function atomicWriteJson(path, obj) {
 }
 // Health = right pid, exact identity, fresh heartbeat. Existence alone and
 // a status file written by some other (transient) process do not count.
-export function assessStatus(status, { script, staleMs, now = Date.now(), expectedPid = null } = {}) {
+export function assessStatus(status, { script, staleMs, now = Date.now(), expectedPid = null, allowedArgs } = {}) {
   if (!status || typeof status !== 'object') return { ok: false, reason: 'missing-status' };
   const pid = Number(status.pid);
   if (!Number.isInteger(pid) || pid <= 1) return { ok: false, reason: 'bad-status-pid', status };
@@ -148,7 +157,7 @@ export function assessStatus(status, { script, staleMs, now = Date.now(), expect
     return { ok: false, reason: 'pid-mismatch', pid, expected_pid: Number(expectedPid), status };
   const updated = Date.parse(status.updated_at || '');
   const ageMs = Number.isFinite(updated) ? now - updated : Infinity;
-  const identity = processIdentity(pid, script, { expectedTicks: status.proc_start_ticks });
+  const identity = processIdentity(pid, script, { expectedTicks: status.proc_start_ticks, allowedArgs });
   if (!identity.alive) return { ok: false, reason: 'dead', pid, age_ms: ageMs, identity, status };
   if (!identity.exact) return { ok: false, reason: identity.reason, pid, age_ms: ageMs, identity, status };
   if (!(ageMs <= staleMs)) return { ok: false, reason: 'stale-heartbeat', pid, age_ms: ageMs, identity, status };
@@ -160,7 +169,8 @@ export function assessSupervisor(now = Date.now()) {
 }
 export function assessListener(now = Date.now(), expectedPid = null) {
   return assessStatus(readJsonFile(PATHS.listenerStatus),
-    { script: PATHS.listenerScript, staleMs: LIMITS.listenerStaleMs, now, expectedPid });
+    { script: PATHS.listenerScript, staleMs: LIMITS.listenerStaleMs, now, expectedPid,
+      allowedArgs: LISTENER_ALLOWED_ARGS });
 }
 
 // --- pid locks with stale recovery ------------------------------------------
@@ -203,8 +213,8 @@ export function releasePidLock(path) {
   } catch {}
 }
 
-async function signalExact(pid, script, signal, expectedTicks = null) {
-  const id = processIdentity(pid, script, { expectedTicks });
+async function signalExact(pid, script, signal, expectedTicks = null, allowedArgs) {
+  const id = processIdentity(pid, script, { expectedTicks, allowedArgs });
   if (!id.alive) return { signalled: false, reason: 'dead', identity: id };
   if (!id.exact) return { signalled: false, reason: id.reason, identity: id };
   try { process.kill(Number(pid), signal); return { signalled: true, identity: id }; }
@@ -271,7 +281,8 @@ async function runSupervisor() {
     let fd;
     try { mkdirSync(dirname(PATHS.listenerLog), { recursive: true }); fd = openSync(PATHS.listenerLog, 'a'); }
     catch { fd = 'inherit'; }
-    const proc = spawn(process.execPath, [PATHS.listenerScript], {
+    // Explicit daemon verb (UX/CLI F6): bare listener exits 2 usage.
+    const proc = spawn(process.execPath, [PATHS.listenerScript, 'daemon'], {
       cwd: ROOT, env: process.env, stdio: ['ignore', fd, fd],
     });
     if (typeof fd === 'number') { try { closeSync(fd); } catch {} }
@@ -300,13 +311,13 @@ async function runSupervisor() {
     const ticks = adoptedPid === pid ? adoptedTicks
       : (Number(ls?.pid) === pid ? ls.proc_start_ticks : null);
     log(`terminating listener pid ${pid}: ${reason}`);
-    const r = await signalExact(pid, PATHS.listenerScript, 'SIGTERM', ticks);
+    const r = await signalExact(pid, PATHS.listenerScript, 'SIGTERM', ticks, LISTENER_ALLOWED_ARGS);
     if (!r.signalled) logErr(`SIGTERM not sent to ${pid}: ${r.reason}`);
     if (killTimer) clearTimeout(killTimer);
     killTimer = setTimeout(async () => {
       // Capture pid: never SIGKILL whatever child replaced the victim.
       if (childPid !== pid && adoptedPid !== pid) return;
-      const k = await signalExact(pid, PATHS.listenerScript, 'SIGKILL', ticks);
+      const k = await signalExact(pid, PATHS.listenerScript, 'SIGKILL', ticks, LISTENER_ALLOWED_ARGS);
       log(k.signalled ? `SIGKILL listener pid ${pid} (ignored SIGTERM)` : `SIGKILL skipped for ${pid}: ${k.reason}`);
     }, LIMITS.killAfterMs);
     killTimer.unref?.();
@@ -319,7 +330,8 @@ async function runSupervisor() {
     if (lk?.pid && Number(lk.pid) !== Number(ls?.pid))
       candidates.push({ pid: Number(lk.pid), ticks: lk.proc_start_ticks, from: 'lock' });
     for (const c of candidates) {
-      const id = processIdentity(c.pid, PATHS.listenerScript, { expectedTicks: c.ticks });
+      const id = processIdentity(c.pid, PATHS.listenerScript,
+        { expectedTicks: c.ticks, allowedArgs: LISTENER_ALLOWED_ARGS });
       if (!id.alive || !id.exact) continue;
       adoptedPid = c.pid; adoptedTicks = c.ticks || id.start_ticks;
       childPid = c.pid; childStartedAt = Date.now();
@@ -338,7 +350,8 @@ async function runSupervisor() {
   function tick() {
     const now = Date.now();
     if (adoptedPid) {
-      const id = processIdentity(adoptedPid, PATHS.listenerScript, { expectedTicks: adoptedTicks });
+      const id = processIdentity(adoptedPid, PATHS.listenerScript,
+        { expectedTicks: adoptedTicks, allowedArgs: LISTENER_ALLOWED_ARGS });
       if (!id.alive || !id.exact) {
         log(`adopted listener pid ${adoptedPid} gone (${id.reason})`);
         lastExit = { pid: adoptedPid, code: null, signal: null, at: nowIso(), adopted: true };

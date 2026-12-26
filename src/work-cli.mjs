@@ -715,14 +715,15 @@ export function computeWorkNotify(job = {}, event = {}, opts = {}) {
 }
 // --- end work-cli core ---
 
-// --- UX/CLI PDF PR-6/PR-9 layer (lane F, 2026-12-25) ---
-// Additive, OUTSIDE the byte-identical core above: the three inline
-// clients (peer/HAL/hosted) keep the R6 core verbs unchanged until
-// their owners re-splice; this layer is the canonical PDF §2.7
-// surface (verb names, lean output, exit codes, short ids) that a
-// `roost` wrapper / hosted work_<verb> mapping (lane B) binds to.
-// Nothing here adds a relay route: every verb maps to an existing
-// route or to a core verb, named in ROOST_VERBS.
+// --- roost-verb layer (canonical src/work-cli.mjs; inline copies in
+// peer/agent-peer.mjs + hal-listener.mjs + src/hosted-client.mjs —
+// keep byte-identical, test/uxcli-lane-i.test.mjs enforces) ---
+// UX/CLI PDF PR-6/PR-9 layer (lane F, 2026-12-25), spliced into the
+// three inline clients by lane I (2026-12-25) as the F18 shared-core
+// extraction step: one canonical PDF §2.7 surface (verb names, lean
+// output, exit codes, short ids), never a per-client fork. Edit
+// here, re-splice, never edit a copy alone. Nothing here adds a
+// relay route: every verb maps to an existing route or a core verb.
 import { createHash as rfHash } from 'node:crypto';
 
 // PDF §2.7 verb set. `core` = delegated to runWorkVerb unchanged;
@@ -759,9 +760,9 @@ export const ROOST_VERBS = Object.freeze({
     route: 'POST /forge/:id/land', hosted: 'work_land',
     note: 'idempotent: already-landed is ok (F17), never a held/not-approved error' },
   reset: { usage: 'roost work reset <id>',
-    route: 'POST /forge/:id/cleanup (existing) until relay reset lands',
+    route: 'POST /forge/:id/reset',
     hosted: 'work_reset',
-    note: 'PARTIAL: owner+fence dirty-worktree rollback needs the relay reset verb (PR-5 lane); this maps to cleanup only when deps.allowCleanup, else refuses with that reason instead of pretending' },
+    note: 'owner+fence dirty-worktree rollback (F7, lane D+G route); stored fence required, claim/epoch/fence unchanged, never cleanup' },
   doc: { usage: 'roost work doc <id> [show|edit <file>|comment L "text"]',
     route: 'collab doc whole-file merge (base_version + whole content, no offsets)',
     hosted: 'work_doc',
@@ -986,15 +987,15 @@ export async function runRoostVerb(verb, args = [], deps = {}) {
     case 'reset': {
       if (!a[0]) return finish({ ok: false, verb,
         error: 'usage: roost work reset <id>' });
-      if (!deps.allowCleanup)
-        return finish({ ok: false, verb, id: a[0],
-          error: 'reset unavailable: relay owner+fence rollback (PR-5) not landed; refusing to fake it with cleanup' });
+      // F7 route (lane D+G): owner+fence rollback. The stored fence
+      // is the only credential; without it refuse held (exit 3)
+      // rather than calling cleanup, which deletes the worktree.
       const fence = deps.loadFence ? await deps.loadFence(a[0]) : null;
       if (!fence?.fence_token)
         return finish({ ok: false, verb, id: a[0], status: 409,
           error: 'held: reset needs the stored fence for this job' });
       return finish({ ...(await call('POST',
-        `/forge/${encodeURIComponent(a[0])}/cleanup`,
+        `/forge/${encodeURIComponent(a[0])}/reset`,
         { epoch: fence.epoch, fence_token: fence.fence_token })),
         verb, id: a[0] });
     }
@@ -1056,6 +1057,28 @@ export async function runRoostVerb(verb, args = [], deps = {}) {
   }
 }
 
+// Which `work <verb> ...` forms route to this layer vs the core
+// (lane I inline wiring, shared so peer/HAL/hosted cannot drift):
+// roost-only verbs (wake say take drop land reset hand ask) always;
+// overlapping verbs only in their PDF sugar/subcommand forms
+// (ls --mine/--open/--review/-n, new --pri, doc show|edit|comment,
+// research plan|seats|submit|synth). Plain core forms keep their
+// existing JSON output/exit behaviour — lean-default for those is
+// a consumer-contract flip, not smuggled in here.
+export function isRoostVerbForm(verb, args = []) {
+  if (!ROOST_VERBS[verb]) return false;
+  if (!WORK_VERBS[verb]) return true;
+  const a = args.map(String);
+  if (verb === 'ls')
+    return a.some(x => ['--mine', '--open', '--review', '-n'].includes(x));
+  if (verb === 'new') return a.includes('--pri');
+  if (verb === 'doc')
+    return ['show', 'edit', 'comment'].includes(a[1]);
+  if (verb === 'research')
+    return ['plan', 'seats', 'submit', 'synth'].includes(a[1]);
+  return false;
+}
+
 // --- Charter split mechanism (PDF F14/PR-9, lane F) ---
 // Full AGENTS.md cutover is PARTIAL (see report): the 83,918B twins
 // are under concurrent edit and publish-canonical/wake-digest
@@ -1076,3 +1099,4 @@ export function modeForWakeAction(action) {
   return { reply: 'chat', observe: 'chat', 'claim-first': 'work' }[action]
     || 'chat';
 }
+// --- end roost-verb layer ---

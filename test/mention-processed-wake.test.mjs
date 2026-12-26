@@ -305,7 +305,7 @@ test('peer daemon coalesces Operator others-only channel post', async () => {
   // summary the backlog instead of coalescing the fresh post.
   mkdirSync(join(home, '.config', 'agent-comms'), { recursive: true });
   writeFileSync(join(home, '.config', 'agent-comms',
-    'agentpeer008_example_invalid-state.json'),
+    'agentpeer008_gmail_com-state.json'),
     JSON.stringify({ seq: 0, initialized: true, seen: [], seenKeys: [] }));
   let served = false;
   const server = http.createServer(async (req, res) => {

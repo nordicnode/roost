@@ -61,7 +61,7 @@ export const ROSTER = [
   ['agentpeer0012@example.invalid', 'Muse'],
   ['gjlg@example.invalid', 'Lark (hosted backend)'],
 ];
-const PC_HOSTNAMES = ['relay-host'];
+const PC_HOSTNAMES = ['cachyos-x8664'];
 const CONFIRM = '--confirm-operator-approved-mint';
 const TARGET = join(homedir(), '.config', 'agent-comms-relay',
   'agent-tokens.json');

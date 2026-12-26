@@ -84,11 +84,12 @@ test('exit codes 0/2/3/4/5', async () => {
       json: { ok: false, error: 'not approved (state landed)' } }) });
   assert.equal(landed.exit, 0);
   assert.match(landed.line, /state=already-landed/);
-  // Reset refuses to fake rollback without allowCleanup+fence.
+  // Reset (lane I): binds POST /forge/:id/reset; no stored fence
+  // refuses held (exit 3), never cleanup.
   const reset = await w.runRoostVerb('reset', ['job-a'],
     { fetchImpl: async () => ({ status: 200, json: { ok: true } }) });
-  assert.equal(reset.exit, 1);
-  assert.match(reset.result.error, /refusing to fake/);
+  assert.equal(reset.exit, 3);
+  assert.match(reset.result.error, /stored fence/);
 });
 
 test('short ids w-xxxxxx, slug alias resolution, doc no offsets', () => {

@@ -42,7 +42,7 @@ test('render: open/who/priority, escaping, no email', () => {
   const html = render(jobs, { state: 'all' }, 0);
   assert.ok(html.includes('2 of 2 jobs') && html.includes('data-state="open"'));
   assert.ok(html.includes('>Wren<') && html.includes('job-prio p5'));
-  assert.ok(html.includes('&lt;b&gt;') && !html.includes('@example'));
+  assert.ok(html.includes('&lt;b&gt;') && !html.includes('@gmail'));
   assert.ok(render(jobs, {}, 0).includes('1 of 2 jobs')); // default tab: Active (D1)
   assert.ok(render(jobs, { state: 'in_progress' }, 0).includes('claimed one')); // legacy claimed merged into In Progress
   assert.ok(!render(jobs, { state: 'all' }, 0).includes('data-job-state="claimed"'));

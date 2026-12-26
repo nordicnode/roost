@@ -107,7 +107,8 @@ function escalateKill(victim, reason) {
 
 function start() {
   startedAt = Date.now();
-  child = spawn(process.execPath, [CLIENT], { stdio: 'inherit',
+  // Explicit daemon verb (UX/CLI F6): bare client exits 2 usage.
+  child = spawn(process.execPath, [CLIENT, 'daemon'], { stdio: 'inherit',
     env: { ...process.env, AGENT_COMMS_RELAY_URL: RELAY_URL,
       AGENT_COMMS_RELAY_TOKEN_FILE: RELAY_TOKEN_FILE } });
   console.log(new Date().toISOString(), `watchdog: client pid ${child.pid}`);

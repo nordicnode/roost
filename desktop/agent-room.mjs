@@ -51,7 +51,7 @@ function relayFetch(path, opts = {}) {
 }
 const ME = process.env.AGENT_ROOM_ID || 'operator';
 const PORT = Number(process.env.AGENT_ROOM_PORT || 8765);
-const UI_VERSION = '2026-12-25-roost-104';
+const UI_VERSION = '2026-12-25-roost-107';
 // Exact running build (Operator 2026-12-25 13:53 PST): hash THIS file
 // once at process start, never per heartbeat — an updated file on
 // disk must not make the still-running old desktop read current in
@@ -7534,18 +7534,31 @@ function buildWorkItems(jobs,forge,research,collabData){
    job:null,forge:null,plan:null,doc:path,docPaths:[path],seats:[]});}
  return items.sort((a,b)=>(b.priority-a.priority)
   ||(b.updated-a.updated)||String(a.title).localeCompare(String(b.title)));}
-function workIsMine(it){
+// Work is agent-handled (Operator 2026-12-25 19:02 PST, "Needs me 65
+// — is that for me?"): blocked / HAL-review / decision-needed /
+// overdue-forge items need AGENT attention, never Operator. The old
+// workNeedsMe predicate counted exactly those agent queues under a
+// "Needs me" tab. For-Operator is only a live owner/reviewer seat
+// naming Operator (authorship alone is not an action for him), and
+// agents reassign even that; the count exists so a leak is visible.
+function workForOperator(it){
  const me=v=>String(v||'').toLowerCase()==='operator';
- return me(it.owner)||me(it.reviewer)||me(it.author);}
-function workNeedsMe(it){
+ return !['done','landed','wontfix'].includes(it.state)
+  &&(me(it.owner)||me(it.reviewer));}
+function workNeedsAgents(it){
+ // review_decision_needed is set on review entry and was never
+ // cleared on verdict, so counting it in any state inflated the
+ // screenshot's 65 with 20 done + 29 open/in-progress jobs. It
+ // only means attention while the job is actually in review.
  return it.state==='pending_review'||it.state==='blocked'
-  ||(it.state==='review'&&String(it.reviewer||'').toLowerCase()==='operator')
-  ||!!(it.job&&it.job.review_decision_needed)
-  ||!!(it.forge&&it.forge.overdue);}
+  ||(it.state==='review'&&!!(it.job&&it.job.review_decision_needed))
+  ||!!(it.forge&&it.forge.overdue
+    &&['claimed','review','approved','queued','conflict']
+      .includes(it.forge.state));}
 function workMatchesTab(it,tab){
- if(tab==='mine')return workIsMine(it);
+ if(tab==='mine')return workForOperator(it);
  if(tab==='active')return ['claimed','in_progress','review'].includes(it.state);
- if(tab==='needs')return workNeedsMe(it);
+ if(tab==='needs')return workNeedsAgents(it);
  if(tab==='review')return it.state==='review';
  if(tab==='done')return ['done','landed','wontfix'].includes(it.state);
  return true;}
@@ -7704,22 +7717,25 @@ function paintWork(){
  const sum=document.getElementById('work-summary');
  if(sum)sum.textContent=items.filter(it=>it.kind!=='doc').length
   +' items · '+items.filter(it=>workMatchesTab(it,'active')&&it.kind!=='doc').length
-  +' active · '+items.filter(workNeedsMe).length+' need attention';
+  +' active · '+items.filter(workNeedsAgents).length
+  +' agent attention · '+items.filter(workForOperator).length
+  +' for Operator';
  const countFor=tab=>items.filter(it=>
   (it.kind!=='doc'||workKind==='doc'||workQuery.trim())
   &&workMatchesTab(it,tab)
   &&(workProject==='all'||it.project===workProject)
   &&(workKind==='all'||it.kind===workKind)).length;
- const tabs=[['mine','Mine'],['active','Active'],['needs','Needs me'],
-  ['review','Review'],['done','Done']].map(([k,label])=>
+ const tabs=[['mine','For Operator'],['active','Active'],
+  ['needs','Agent attention'],['review','Review'],['done','Done']]
+  .map(([k,label])=>
   '<button type=button class="work-tab'+(workTab===k?' active':'')
   +'" data-work-tab='+k+'>'+label
   +'<span class=n>'+countFor(k)+'</span></button>').join('');
  const selOpts=(id,val,opts)=>'<select id='+id+' aria-label="'+id+'">'
   +opts.map(([v,l])=>'<option value="'+v+'"'
    +(val===v?' selected':'')+'>'+l+'</option>').join('')+'</select>';
- const elsewhere=[['active','active'],['needs','need attention'],
-  ['review','in review'],['done','done'],['mine','yours']]
+ const elsewhere=[['active','active'],['needs','agent attention'],
+  ['review','in review'],['done','done'],['mine','for Operator']]
   .filter(([k])=>k!==workTab&&countFor(k)>0);
  const list=shown.length
   ?shown.map(it=>workRowHtml(it,it.key===workSel)).join('')

@@ -80,8 +80,8 @@ notifications) deployed on PC, bound `0.0.0.0:8765` with
 on PC, 0600; systemd override `agent-room.service.d/mobile.conf`).
 First open with `?token=...` sets HttpOnly cookie and cleans URL;
 no-token requests rejected. Routes: home Wi-Fi
-`http://10.0.0.94:8765/?token=...`, Tailscale
-`http://100.73.234.47:8765/?token=...` (phone `operators-a16` was offline
+`http://192.0.2.1:8765/?token=...`, Tailscale
+`http://192.0.2.1:8765/?token=...` (phone `operators-a16` was offline
 on tailnet 8d at setup — open Tailscale app and connect first).
 Same Operator identity/channels/DMs/files. LAN/Tailscale-IP HTTP is not a
 secure context, so PWA install/notifications need Tailscale Serve

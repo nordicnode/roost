@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import {
   isExactNodeScript, assessStatus, acquirePidLock, releasePidLock, readProcStartTicks,
+  LISTENER_ALLOWED_ARGS,
 } from '../hal-supervisor.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -45,6 +46,24 @@ test('exact identity rejects the old pgrep false matches', () => {
   assert.equal(isExactNodeScript(['node', './hal-listener.mjs'], LISTENER, { cwd: ROOT }), true);
   // Same basename in another directory is not this daemon.
   assert.equal(isExactNodeScript(['node', 'hal-listener.mjs'], LISTENER, { cwd: '/tmp' }), false);
+  // Regression 2026-12-25: spawnChild passes the explicit 'daemon' verb,
+  // so listener identity must accept it (and the legacy bare form) while
+  // still rejecting every CLI verb and daemon-plus-extra-args.
+  assert.deepEqual(LISTENER_ALLOWED_ARGS, [[], ['daemon']]);
+  assert.equal(isExactNodeScript(['node', LISTENER, 'daemon'], LISTENER,
+    { cwd: '/tmp', allowedArgs: LISTENER_ALLOWED_ARGS }), true);
+  assert.equal(isExactNodeScript(['node', LISTENER], LISTENER,
+    { cwd: '/tmp', allowedArgs: LISTENER_ALLOWED_ARGS }), true);
+  for (const args of [['daemon', 'extra'], ['send'], ['--once']])
+    assert.equal(isExactNodeScript(['node', LISTENER, ...args], LISTENER,
+      { cwd: '/tmp', allowedArgs: LISTENER_ALLOWED_ARGS }), false, args.join(' '));
+  // Supervisor source: every listener identity site uses the shared list,
+  // and the listener's own lock-owner check accepts the daemon verb.
+  const sup = readFileSync(SUPERVISOR, 'utf8');
+  assert.ok((sup.match(/LISTENER_ALLOWED_ARGS/g) || []).length >= 6,
+    'assess/signal/adopt/tick all pass LISTENER_ALLOWED_ARGS');
+  assert.match(readFileSync(LISTENER, 'utf8'),
+    /parsed\.cmd != null && parsed\.cmd !== 'daemon'/);
 });
 
 test('status health requires right pid, exact identity, fresh heartbeat', async () => {

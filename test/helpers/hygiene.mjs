@@ -62,7 +62,7 @@ export const SANITIZER_MAP = [
   [/[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev/gi, 'relay.example.invalid'],
   // Fleet seat emails (private) / seat@example.invalid (stripped).
   [/agentpeer[0-9]+@example\.invalid/gi, 'seat@example.invalid'],
-  [/gjlg@example\.shop/gi, 'seat@example.invalid'],
+  [/gjlg@example\.invalid/gi, 'seat@example.invalid'],
   [/seat@example\.invalid/gi, 'seat@example.invalid'],
   // Tailscale CGNAT addresses.
   [/\b100\.(?:6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]+\.[0-9]+\b/g,

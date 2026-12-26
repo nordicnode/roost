@@ -111,5 +111,5 @@ test('caption, download and open-original wire from the image', () => {
   assert.match(script, /getElementById\('lb-open'\)\.href=src/);
   // No email ids in the caption path: author is the chosen name.
   assert.doesNotMatch(script.slice(script.indexOf('function fileHtml'),
-    script.indexOf('function activityHtml')), /@example|@example/);
+    script.indexOf('function activityHtml')), /@gmail|@xoned/);
 });

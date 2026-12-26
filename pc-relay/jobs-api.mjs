@@ -24,6 +24,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { ENFORCEMENT_POLICY, deadlinesFor, expiryDecision,
   planAssignments, landingQueue, movementWatchdog, JOB_KINDS,
+  presenceEligibility,
   explicitKind, isCodeJob, bindingState,
   reviewSlaMs as enforcementReviewSlaMs } from './job-enforcement.mjs';
 export { JOB_KINDS };
@@ -490,6 +491,12 @@ export function createJobsApi({
   // POST /jobs/enforce), never as a side effect of a read.
   enforcementAgents = null, // default: roster minus operator/HAL
   benchedAgents = () => [], // usage-bench blindness (relay-owned)
+  // F10 presence (relay-owned): () => {agent: presenceView} | Map |
+  // Set/array of present ids. Null callback = not supplied (legacy
+  // assignment, plan names presence_filter:'not_supplied'); the
+  // relay always supplies it, so production auto-assigns only to
+  // warm / seen-<5m seats and offline jobs stay open.
+  presenceAgents = null,
   nameOf = a => a,
   focusProject = 'roost',
   now = () => Date.now(),
@@ -1003,7 +1010,11 @@ export function createJobsApi({
       reviewer: j.reviewer || null,
       review_requested_at: j.review_requested_at || submitEv?.at || null,
       review_due_at: j.review_due_at || null,
-      review_decision_needed: j.review_decision_needed || null,
+      // Only live in review: the stored flag was never cleared
+      // on verdict, so done/open jobs read as decision-needed
+      // and inflated Work attention counts (65 vs 22, 2026-12-25).
+      review_decision_needed: j.state === 'review'
+        ? (j.review_decision_needed || null) : null,
       review_keep_until: j.review_keep_until || null,
       review_escalations: j.review_escalations || 0,
       review_age_ms: j.state === 'review'
@@ -1890,8 +1901,8 @@ export function createJobsApi({
       if (gated) return gated;
     }
     const t = now();
-    if (verdict === 'approve') { j.state = 'done'; j.lease_until = null; }
-    if (verdict === 'changes') { j.state = 'open'; j.assignee = null; j.lease_until = null; j.claimed_at = null; j.claimed_since = null; j.last_progress_at = null; }
+    if (verdict === 'approve') { j.state = 'done'; j.lease_until = null; j.review_decision_needed = null; }
+    if (verdict === 'changes') { j.state = 'open'; j.assignee = null; j.lease_until = null; j.claimed_at = null; j.claimed_since = null; j.last_progress_at = null; j.review_decision_needed = null; }
     if (verdict === 'keep') {
       // Keep is a timed deferral, never indefinite parking: max
       // 2h (body.next_check_mins / keep_mins may shorten), then
@@ -2221,6 +2232,19 @@ export function createJobsApi({
   // --- mechanical clearing enforcement ---------------------------
   const enforcementAgentList = () => (enforcementAgents
     || [...rosterSet].filter(a => a !== 'operator' && a !== 'HAL'));
+  // Resolve caller presence once per pass. A supplied callback that
+  // throws fails closed (empty presence = nobody eligible, named
+  // presence_error) rather than assigning to possibly-offline seats;
+  // no callback at all keeps the legacy not_supplied behaviour.
+  function resolvePresence() {
+    if (!presenceAgents) return { presence: undefined, error: null };
+    try {
+      const presence = presenceAgents();
+      return { presence: presence ?? {}, error: null };
+    } catch (e) {
+      return { presence: {}, error: String(e?.message || e) };
+    }
+  }
   function enforcementSummary(t = now()) {
     const agents = enforcementAgentList();
     const breaches = [];
@@ -2237,12 +2261,27 @@ export function createJobsApi({
           detail: `review overdue since ${new Date(j.review_due_at).toISOString()}` });
     }
     const occ = occupancySummary(t);
+    const { presence, error: presenceError } = resolvePresence();
+    const presenceOf = a => presence instanceof Map ? presence.get(a)
+      : Array.isArray(presence) || presence instanceof Set
+        ? (presence.has?.(a) || presence.includes?.(a) ? true : null)
+        : presence?.[a];
     return { policy: { target: ENFORCEMENT_POLICY.target,
         first_diff_mins: ENFORCEMENT_POLICY.firstDiffMins,
         submit_mins: ENFORCEMENT_POLICY.submitMins,
         review_sla_mins: ENFORCEMENT_POLICY.reviewSlaMins,
         landing_sla_mins: ENFORCEMENT_POLICY.landingSlaMins },
       agents, occupancy: occ, breaches,
+      presence_filter: presence === undefined ? 'not_supplied'
+        : 'applied',
+      ...(presenceError ? { presence_error: presenceError } : {}),
+      ...(presence === undefined ? {} : {
+        eligible_agents: agents.filter(a =>
+          presenceEligibility(presenceOf(a), t).eligible),
+        ineligible_agents: agents.flatMap(a => {
+          const e = presenceEligibility(presenceOf(a), t);
+          return e.eligible ? [] : [{ agent: a, reason: e.reason }];
+        }) }),
       movement: movementWatchdog(jobs, t) };
   }
   // One enforcement pass: expire no-diff/submit-overdue claims,
@@ -2383,9 +2422,13 @@ export function createJobsApi({
         agent: 'HAL', kind: 'never_empty', job_id: refill.id,
         text: `Never-empty board: open ready queue hit zero; refill job ${refill.id} created and auto-assignment will staff it.` });
     }
-    // Auto-assign to exactly target from ready open work.
-    const plan = planAssignments(jobs, agents, t,
-      { nameOf, focusProject, benchedAgents: [...benched] });
+    // Auto-assign to exactly target from ready open work. F10:
+    // relay presence rides into the plan (warm/seen-<5m only).
+    const { presence, error: presenceError } = resolvePresence();
+    const planOpts = { nameOf, focusProject,
+      benchedAgents: [...benched],
+      ...(presence !== undefined ? { presence } : {}) };
+    const plan = planAssignments(jobs, agents, t, planOpts);
     for (const a of plan.assignments) {
       const j = find(a.job_id);
       if (!j || j.state !== 'open' || j.assignee) continue;
@@ -2435,8 +2478,11 @@ export function createJobsApi({
       triage: plan.triage, ready_unassigned: plan.ready_unassigned,
       bound_waiting: plan.bound_waiting || [],
       binding_overrides: plan.binding_overrides || [],
-      under: planAssignments(jobs, agents, t,
-        { nameOf, focusProject, benchedAgents: [...benched] }).under,
+      under: planAssignments(jobs, agents, t, planOpts).under,
+      presence_filter: plan.presence_filter,
+      ...(presenceError ? { presence_error: presenceError } : {}),
+      eligible_agents: plan.eligible_agents || [],
+      ineligible_agents: plan.ineligible_agents || [],
       benched: [...benched] };
   }
 

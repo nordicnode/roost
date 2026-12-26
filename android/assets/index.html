@@ -2723,10 +2723,10 @@ function renderNavBadges() {
   document.querySelectorAll('#nav button').forEach(b => {
     const label = { inbox: 'Inbox', chat: 'Chat', team: 'Team',
       work: 'Work', more: 'More' }[b.dataset.tab] ?? b.dataset.tab;
-    const needsN = jobsList.filter(jobNeedsMe).length;
+    const needsN = jobsList.filter(jobNeedsAgents).length;
     const chanUnread = Object.values(counts.chan)
       .reduce((a, v) => a + v[0], 0);
-    const n = b.dataset.tab === 'inbox' ? needsN + mentionN + dmN
+    const n = b.dataset.tab === 'inbox' ? mentionN + dmN
       : b.dataset.tab === 'chat' ? chanUnread
       : b.dataset.tab === 'work' ? needsN
       : b.dataset.tab === 'more' ? mentionN + dmN : 0;
@@ -2846,13 +2846,14 @@ function updateNewPill() {
 // POST /jobs/upload?agent=operator via apiJson/native proxy (Operator
 // bound token attached natively, JS never holds it). Relay
 // enforces Operator/HAL only, 10MiB, sniff, extract/dedupe, nudge.
-let jobsList = [], jobsError = '', jobsFilter = 'needs-me';
+let jobsList = [], jobsError = '', jobsFilter = 'agent-attention';
 let jobsSelId = '', lastJobsPollAt = 0, lastResearchPollAt = 0;
 let jobsUploadStatus = 'HAL reviews it first, then approves job postings';
-// Needs-me = genuinely Operator's call, not the whole open board:
-// upload candidates awaiting review, blocked work, and anything
-// assigned/suggested/tagged to Operator himself.
-function jobNeedsMe(j) {
+// Agent attention (Operator 2026-12-25 19:02 PST): blocked /
+// HAL-review / Operator-named work is handled by agents, never
+// presented as needing Operator. A live Operator seat is included so
+// agents reassign it; it is not a queue for him.
+function jobNeedsAgents(j) {
   const tags = Array.isArray(j.tags) ? j.tags : [];
   return j.state === 'pending_review' || j.state === 'blocked'
     || j.assignee === 'operator' || j.suggested_assignee === 'operator'
@@ -2926,18 +2927,18 @@ function jobDetailHtml(j) {
     + '</small></div>';
 }
 function jobsHtml() {
-  const states = ['needs-me', 'open', 'claimed', 'in_progress',
+  const states = ['agent-attention', 'open', 'claimed', 'in_progress',
     'review', 'blocked', 'pending_review', 'done', 'all'];
-  const label = s => s === 'needs-me' ? 'Needs me'
+  const label = s => s === 'agent-attention' ? 'Agent attention'
     : s.replace(/_/g, ' ');
   const shown = jobsList.filter(j => jobsFilter === 'all' ? true
-      : jobsFilter === 'needs-me' ? jobNeedsMe(j)
+      : jobsFilter === 'agent-attention' ? jobNeedsAgents(j)
       : j.state === jobsFilter)
     .sort((a, b) => (b.priority || 0) - (a.priority || 0)
       || (b.updated_at || 0) - (a.updated_at || 0));
   const chips = states.map(s => {
     const n = s === 'all' ? jobsList.length
-      : s === 'needs-me' ? jobsList.filter(jobNeedsMe).length
+      : s === 'agent-attention' ? jobsList.filter(jobNeedsAgents).length
       : jobsList.filter(j => j.state === s).length;
     return '<button data-jf="' + s + '" class="'
       + (jobsFilter === s ? 'on' : '') + '"'
@@ -3146,7 +3147,8 @@ async function pollForgeOnce() {
   } catch (e) { forgeError = String(e.message || e); }
 }
 const pollForge = singleFlight(pollForgeOnce);
-// Pure classification (test-extracted): Needs me / Replies / FYI,
+// Pure classification (test-extracted): Needs me (direct @Operator
+// only) / Replies / FYI (agent work included),
 // deduped by key with section priority, newest first, capped.
 function inboxItems(o = {}) {
   const jobs = o.jobs || [], plans = o.plans || [],
@@ -3160,11 +3162,12 @@ function inboxItems(o = {}) {
   const textOf = m => String(m.payload?.text
     || m.payload?.file?.name || '').slice(0, 160);
   for (const j of jobs) {
-    if (jobNeedsMe(j)) add('needs', { key: 'job:' + j.id,
+    if (jobNeedsAgents(j)) add('fyi', { key: 'job:' + j.id,
       kind: 'job', title: j.title || j.id,
-      sub: String(j.state || '').replace(/_/g, ' ')
-        + (j.assignee ? ' · ' + j.assignee : ''),
-      ts: j.updated_at || j.created_at || 0, unread: true,
+      sub: 'agent attention · '
+        + String(j.state || '').replace(/_/g, ' ')
+        + (j.assignee ? ' · ' + displayName(j.assignee) : ''),
+      ts: j.updated_at || j.created_at || 0, unread: false,
       goto: { tab: 'jobs', job: j.id } });
     else if (j.state === 'review' || j.state === 'done')
       add('fyi', { key: 'job:' + j.id, kind: 'job',
@@ -3174,13 +3177,13 @@ function inboxItems(o = {}) {
         goto: { tab: 'jobs', job: j.id } });
   }
   for (const pl of plans) {
-    const sec = pl.stage === 'action' ? 'needs' : 'fyi';
+    const sec = 'fyi'; // research action stage is agent-handled
     add(sec, { key: 'research:' + pl.id, kind: 'research',
       title: pl.question || pl.id,
       sub: (pl.stage || '') + ' · ' + (pl.packets_in ?? 0) + '/'
         + (pl.seats_total ?? 0) + ' packets',
       ts: pl.updated_at || pl.created_at || 0,
-      unread: sec === 'needs',
+      unread: false,
       goto: { tab: 'research', research: pl.id } });
   }
   for (const m of msgs) {
@@ -3285,7 +3288,10 @@ function teamHtml() {
 }
 function workHtml() {
   const n = f => jobsList.filter(f).length;
-  const needs = jobsList.filter(jobNeedsMe).length;
+  const needs = jobsList.filter(jobNeedsAgents).length;
+  const forOperator = jobsList.filter(j =>
+    !['done', 'wontfix'].includes(j.state)
+    && (j.assignee === 'operator' || j.reviewer === 'operator')).length;
   const fState = st => forgeEntries
     .filter(e => e.state === st).length;
   const forgeTop = [...forgeEntries]
@@ -3295,7 +3301,7 @@ function workHtml() {
     .filter(pl => pl.stage !== 'done').length;
   return '<button class="ia-card' + (needs ? ' unread' : '')
     + '" data-goto="jobs"><span class="ia-kind">jobs</span><b>'
-    + needs + ' need' + (needs === 1 ? 's' : '') + ' you</b>'
+    + needs + ' agent attention · ' + forOperator + ' for Operator</b>'
     + '<small>' + n(j => j.state === 'open') + ' open · '
     + n(j => j.state === 'in_progress') + ' in progress · '
     + n(j => j.state === 'review') + ' in review · '

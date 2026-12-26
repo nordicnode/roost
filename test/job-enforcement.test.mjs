@@ -196,6 +196,11 @@ test('relay scan enforces live: auto-assign + escalation DM + forge gate', async
     return { status: r.status, json: await r.json().catch(() => null) };
   };
   try {
+    // F10: auto-assign only to present seats — bond/nord heartbeat
+    // first (a never-seen seat now gets nothing, jobs stay open).
+    for (const a of ['bond', 'nord'])
+      await call('/heartbeat', { token: tokens[a], method: 'POST',
+        body: { agent: a } });
     for (let i = 0; i < 6; i++)
       await call('/jobs', { method: 'POST',
         body: { title: `Fix relay enforcement ${i}`, priority: 5 } });

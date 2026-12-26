@@ -148,7 +148,7 @@ export const DEFAULT_ROSTER = ['operator', 'HAL', 'agentpeer007@example.invalid'
   'agentpeer0010@example.invalid', 'agentpeer0011@example.invalid',
   'agentpeer0012@example.invalid', 'gjlg@example.invalid'];
 const ACK = ['sent', 'relayed', 'delivered', 'acked', 'done'];
-const RELAY_VERSION = '2026-12-25-roost-89';
+const RELAY_VERSION = '2026-12-25-roost-90';
 // R6 C1 (2026-12-25): canonical surfaces in the shared tree are
 // read-only mirrors for roster seats. Writing them (shared PUT or
 // collab write-through) requires a per-agent BOUND identity of
@@ -465,6 +465,12 @@ export function parseConfig(argv = [], env = process.env) {
     // idling the stream out; comment frames carry no event id).
     sseHeartbeatMs: Math.min(60_000, Math.max(100,
       Number(env.AGENT_COMMS_SSE_HEARTBEAT_MS) || 15_000)),
+    // WS heartbeat ping cadence + pong-fresh window (F19): delivery
+    // counts only on a socket that ponged inside the window.
+    wsPingMs: Math.min(60_000, Math.max(50,
+      Number(env.AGENT_COMMS_WS_PING_MS) || 30_000)),
+    wsPongWindowMs: Math.min(300_000, Math.max(50,
+      Number(env.AGENT_COMMS_WS_PONG_WINDOW_MS) || 0)) || null,
     // Collab retention caps, clamped so a typo cannot unbound
     // state.json (or lock seeding below the old 256-doc floor).
     collabMaxDocs: Math.min(8192, Math.max(256,
@@ -720,6 +726,17 @@ export function createRelay(cfg) {
       jobsOptions: { nameOf: a => AGENT_NAMES[a] || a,
         benchedAgents: () => Object.entries(state.bench || {})
           .filter(([, b]) => b?.benched).map(([a]) => a),
+        // F10: per-agent presence into planAssignments. Warm state,
+        // last-seen (heartbeat/poll/publish beat), custom-client
+        // blindness and usage bench ride on the presenceView row;
+        // customClientBlind is the authoritative blindness check.
+        presenceAgents: () => Object.fromEntries(roster.map(a => {
+          const v = presenceView(a);
+          return [a, { warm: v.warm, last_seen_at: v.last_seen_at,
+            last_poll_at: v.last_poll_at,
+            custom_client: customClientBlind(a) || v.custom_client,
+            bench: v.bench }];
+        })),
         focusProject: (process.env.AGENT_COMMS_JOBS_FOCUS_PROJECT
           || 'roost').toLowerCase() },
       onRecover: i => cfg.log('JOBS STATE RECOVERED from .bak:',
@@ -885,7 +902,20 @@ export function createRelay(cfg) {
   const clientOf = agent => state.presence[agent]?.client ?? null;
   const seenWindowMs = agent =>
     ['hosted','local-self'].includes(clientOf(agent)) ? HOSTED_SEEN_MS : POLL_LIVE_MS;
-  const wsLive = agent => (sessions.get(agent)?.size ?? 0) > 0;
+  // F19: a socket that has not ponged inside the heartbeat window
+  // is not live and does not count as delivered (SIGKILLed client
+  // whose TCP has not RST yet). Window defaults to ping cadence
+  // + 5s grace: a healthy socket pongs each ping, so its last pong
+  // is never older than one cadence. Handshake / any inbound frame
+  // also stamps last_pong_at (proof of life at connect).
+  const WS_PING_MS = Math.min(60_000, Math.max(50,
+    Number(cfg.wsPingMs) || 30_000));
+  const WS_PONG_WINDOW_MS = Math.min(300_000, Math.max(50,
+    Number(cfg.wsPongWindowMs) || WS_PING_MS + 5_000));
+  const wsPongFresh = (conn, now = Date.now()) =>
+    now - (Number(conn?.last_pong_at) || 0) <= WS_PONG_WINDOW_MS;
+  const wsLive = agent => [...(sessions.get(agent) ?? [])]
+    .some(c => wsPongFresh(c));
   // --- SSE /events lean delta (speed slice, 2026-12-24) ---
   // One monotonic relay cursor (state.event_seq, persisted) orders
   // message/claim/dm_activity deltas. The replay ring is in-memory
@@ -2004,12 +2034,8 @@ export function createRelay(cfg) {
   // Posting is presence: clearTyping -> storePresence refreshes the
   // sender's heartbeat timestamp as it clears their typing marker.
   function applyPublishTyping(e) {
-    // payload.client:'hosted' tags the sender hosted (210s seen window).
-    if (e.payload?.client || e.payload?.client_info)
-      storePresence(e.from, { client: e.payload.client,
-        client_info: e.payload.client_info });
-    state.last_publish_at = state.last_publish_at ?? {};
-    state.last_publish_at[e.from] = Date.now();
+    // Presence beat itself is stamped at publish entry (D5, incl
+    // held/duplicate); a landed publish also clears typing.
     clearTyping(e.from);
   }
   // Delivery to a client's own drain/ack IS the seen signal, for
@@ -2436,11 +2462,19 @@ export function createRelay(cfg) {
       // never as HAL — seats must not learn to obey coordinator
       // orders HAL never wrote, and HAL's thread/ledger stays his.
       const base = { v: 1,
-        msg_id: `client-update-${canonical.epoch}-${a.type}-`
-          + `${a.agent ?? 'room'}-${a.level}-${now}-${++clientUpdateSeq}`,
+        // Deterministic msg_id (2026-12-25 duplicate epoch-10 HAL
+        // closed): every client-update action is logically once
+        // per epoch/tree/type/agent/level (breach repeats carry
+        // distinct levels), so publish()'s seen[msg_id] dedupe
+        // must be able to catch a re-emit from a seat flap, a
+        // state-loss rescan, or overlapping scans. The old
+        // now+seq suffix made every duplicate a brand-new message.
+        msg_id: `client-update-${canonical.epoch}-`
+          + `${String(canonical.tree_sha256 ?? '').slice(0, 12)}-`
+          + `${a.type}-${a.agent ?? 'room'}-${a.level}`,
         from: AUTOMATION_SENDER, from_name: AUTOMATION_SENDER_LABEL,
         ack: 'sent', ts: now,
-        seq: 970000 + clientUpdateSeq,
+        seq: 970000 + (++clientUpdateSeq),
         payload: { text: a.text,
           claim_keys: [`client-update-epoch-${canonical.epoch}`],
           automation: { kind: 'client-update',
@@ -2762,6 +2796,19 @@ export function createRelay(cfg) {
     }
     const modeStamp = stampThreadMode(e);
     if (!modeStamp.ok) return bad([modeStamp.error]);
+    // D5: a CLI publish is a presence beat (relay side). HAL read
+    // Offline seconds after posting through the CLI because only
+    // heartbeats counted. Beat here — after sender identity is
+    // proven, before the addressed-other hold / duplicate return —
+    // so held and duplicate-retry publishes count too; the sender
+    // demonstrably just ran. Client/client_info ride along when
+    // the envelope carries them so the version report refreshes.
+    if (roster.includes(e.from)) {
+      state.last_publish_at = state.last_publish_at ?? {};
+      state.last_publish_at[e.from] = Date.now();
+      storePresence(e.from, { client: e.payload?.client,
+        client_info: e.payload?.client_info });
+    }
 
     // Canonical file_key + legacy r2_key alias: emit both so old and
     // new clients read the same claim-check reference.
@@ -2816,6 +2863,11 @@ export function createRelay(cfg) {
     // holds nobody (F9: Operator replying to their own post
     // blocked the whole channel for 60s). Held is reported as
     // held:true + retry_after_ms, never duplicate:true.
+    // Idempotent retry of an already-landed envelope answers
+    // duplicate before the hold below: it already posted, a 409
+    // held would misreport a landed send as refused.
+    if (state.seen[e.msg_id])
+      return { status: 200, body: { ok: true, ack: 'relayed', duplicate: true } };
     const forceSend = e.force === true || e.payload?.force === true;
     if (!forceSend && e.from !== 'operator' && e.from !== 'operator'
         && e.channel && !e.reply_to
@@ -2880,13 +2932,6 @@ export function createRelay(cfg) {
           hold_msg_id: holdOrig.msg_id,
           hint: 'this Operator post is addressed to someone else; give them first shot (60s hold), stay silent unless addressed (--force overrides)' } };
     }
-    if (state.seen[e.msg_id]) {
-      // A duplicate retry still proves the sender is awake now
-      // (hosted gjlg/009 have no daemon heartbeat between actions).
-      if (roster.includes(e.from))
-        storePresence(e.from, { client: e.payload?.client });
-      return { status: 200, body: { ok: true, ack: 'relayed', duplicate: true } };
-    }
     const relayReceivedAt = Date.now();
     state.seen[e.msg_id] = relayReceivedAt; pruneSeen();
     // relay_seq + dedupe_key assigned ONCE here, before history,
@@ -2934,7 +2979,7 @@ export function createRelay(cfg) {
       }
       return c;
     };
-    let delivered = 0;
+    let delivered = 0, wsStale = 0;
     const wsAgents = [], pollingAgents = [];
     const now = Date.now();
     for (const t of targets) {
@@ -2942,8 +2987,14 @@ export function createRelay(cfg) {
       const socks = sessions.get(t);
       let pushed = false;
       if (socks?.size)
-        for (const s of socks) if (s.send(JSON.stringify(seat))) {
-          delivered++; pushed = true;
+        for (const s of socks) {
+          // F19: write to every socket (backlog is authoritative
+          // anyway) but count delivery only on a pong-fresh one.
+          const fresh = wsPongFresh(s, now);
+          if (s.send(JSON.stringify(seat))) {
+            if (fresh) { delivered++; pushed = true; }
+            else wsStale++;
+          }
         }
       if (pushed) wsAgents.push(t);
       else if (pollLive(t, now) || waiters.get(t)?.size) pollingAgents.push(t);
@@ -2985,7 +3036,7 @@ export function createRelay(cfg) {
     return { status: 200, body: { ok: true,
       relay_seq: e.relay_seq, dedupe_key: e.dedupe_key,
       ack: delivered ? 'delivered' : 'relayed', delivered,
-      ws_delivered: delivered, ws_agents: wsAgents,
+      ws_delivered: delivered, ws_stale: wsStale, ws_agents: wsAgents,
       polling_agents: pollingAgents,
       reachable: wsAgents.length + pollingAgents.length,
       backlogged: targets.length, targets: targets.length,
@@ -4502,11 +4553,19 @@ export function createRelay(cfg) {
         && (occupancy[a] || 0) > 3);
       const blockedFullPeers = roster.filter(a => a !== 'operator' && a !== 'HAL'
         && (occupancy[a] || 0) >= 3 && !(occDetail[a]?.active > 0));
+      // F10: presence-ineligible (offline/blind/benched) seats are
+      // not under-target and are not pestered; jobs stay open for
+      // them until they are warm/seen again.
+      const ineligiblePeers = new Set([
+        ...(enforcement?.ineligible_agents || []).map(x => x.agent),
+        ...benchedAgents()]);
       const zeroPeers = roster.filter(a => a !== 'operator' && a !== 'HAL'
+        && !ineligiblePeers.has(a)
         && !(occupancy[a] > 0));
       // Target 3, not 1-3 (Operator 12:15 PST still idle at 13/211):
       // anyone under 3 is under-occupied, slice claim or not.
       const underPeers = roster.filter(a => a !== 'operator' && a !== 'HAL'
+        && !ineligiblePeers.has(a)
         && (occupancy[a] || 0) < 3);
       // Stale-progress audit (Operator 2026-12-25 11:34 PST): owner
       // pinged at >60m no recorded progress, HAL escalated >120m;
@@ -4578,7 +4637,8 @@ export function createRelay(cfg) {
       const stale = p5.filter(j => now - (j.created_at || now) > 1800_000);
       const targets = [...new Set([...underPeers, ...overPeers,
         ...blockedFullPeers,
-        ...(p5.length ? idlePeers() : [])])];
+        ...(p5.length ? idlePeers()
+          .filter(a => !ineligiblePeers.has(a)) : [])])];
       if (stale.length && targets.length === 0) targets.push('HAL');
       for (const agent of targets) {
         const heldNow = occupancy[agent] || 0;
@@ -4611,7 +4671,9 @@ export function createRelay(cfg) {
       }
       if (nudged.length) persist();
       return { nudged, open: open.length, p5: p5.length,
-        top: top?.id ?? null, occupancy, occupancy_detail: occDetail, zero_peers: zeroPeers, under_peers: underPeers, over_peers: overPeers, blocked_full_peers: blockedFullPeers };
+        top: top?.id ?? null, occupancy, occupancy_detail: occDetail, zero_peers: zeroPeers, under_peers: underPeers, over_peers: overPeers, blocked_full_peers: blockedFullPeers,
+        ineligible_peers: [...ineligiblePeers],
+        presence_filter: enforcement?.presence_filter ?? null };
     } catch (e) { cfg.log('jobs awareness failed:', e.message);
       return { nudged: [], error: e.message }; }
   }
@@ -4826,7 +4888,7 @@ export function createRelay(cfg) {
           autoLand: body.auto_land !== false, by: me });
       return sendJson(res, out.ok === false ? 503 : 200, out);
     }
-    const m = /^\/forge(?:\/([^/]+))?(?:\/(claim|submit|review|land|cleanup|diff|patch|validate-push|push-patch))?$/.exec(url.pathname);
+    const m = /^\/forge(?:\/([^/]+))?(?:\/(claim|submit|review|land|cleanup|reset|diff|patch|validate-push|push-patch))?$/.exec(url.pathname);
     if (!m) return errJson(res, 404, 'unknown forge route');
     const jobId = m[1] ? decodeURIComponent(m[1]) : body.job_id || body.jobId;
     const action = m[2] || body.action;
@@ -4872,13 +4934,18 @@ export function createRelay(cfg) {
         r = forge.review({ jobId, reviewer: me, verdict: body.verdict, note: body.note });
       else if (req.method === 'POST' && action === 'land') r = forge.land({ jobId, agent: me });
       else if (req.method === 'POST' && action === 'cleanup') r = forge.cleanup({ jobId, agent: me });
+      else if (req.method === 'POST' && action === 'reset')
+        // F7 owner+fence dirty-worktree rollback; forge.reset gates
+        // owner/epoch/fence/state, ledger mirror below names it.
+        r = forge.reset({ jobId, agent: me, epoch: body.epoch,
+          fenceToken: body.fence_token });
       else return errJson(res, 404, 'unknown forge route');
       // Mirror every forge mutation onto the ledger — claim and
       // push-patch included (head/files/last_error truth), and
       // refusals as patch-only last_error mirrors, never a
       // transition. Sync failure surfaces as sync_error.
       if (['claim', 'push-patch', 'submit', 'review', 'land',
-          'cleanup'].includes(action) && r.json?.entry
+          'cleanup', 'reset'].includes(action) && r.json?.entry
           && (r.status < 300 || r.json.entry.agent === me
             || ['HAL', 'Operator'].includes(me))) {
         // Land plans are state-driven (landed->done, conflict->
@@ -6519,6 +6586,9 @@ export function createRelay(cfg) {
     let fragments = [], fragOpcode = null, alive = true, closed = false;
     const conn = {
       agent,
+      // F19 pong-fresh stamp: handshake proves life at connect;
+      // every pong / inbound frame refreshes it.
+      last_pong_at: Date.now(),
       send(text) {
         if (closed || socket.destroyed) return false;
         try { socket.write(wsFrame(text)); return true; }
@@ -6543,7 +6613,7 @@ export function createRelay(cfg) {
       if (!alive) { conn.close(); socket.destroy(); return; }
       alive = false;
       try { socket.write(wsFrame(Buffer.alloc(0), 0x9)); } catch {}
-    }, 30_000);
+    }, WS_PING_MS);
     pingTimer.unref?.();
     const cleanup = () => {
       closed = true;
@@ -6580,10 +6650,12 @@ export function createRelay(cfg) {
         if (mask) for (let i = 0; i < payload.length; i++)
           payload[i] ^= mask[i % 4];
         if (opcode === 0x9) { // ping -> pong
+          conn.last_pong_at = Date.now();
           try { socket.write(wsFrame(payload, 0xa)); } catch {}
           continue;
         }
-        if (opcode === 0xa) { alive = true; continue; }
+        if (opcode === 0xa) { alive = true;
+          conn.last_pong_at = Date.now(); continue; }
         if (opcode === 0x8) { conn.close(); return; }
         if (opcode === 0x0 || opcode === 0x1 || opcode === 0x2) {
           if (opcode !== 0x0) { fragOpcode = opcode; fragments = [payload]; }
@@ -6593,6 +6665,7 @@ export function createRelay(cfg) {
           if (!fin) continue;
           const text = Buffer.concat(fragments).toString('utf8');
           fragments = []; fragOpcode = null;
+          alive = true; conn.last_pong_at = Date.now();
           let e; try { e = JSON.parse(text); } catch { continue; }
           if (e.kind === 'heartbeat') { storePresence(agent, e); continue; }
           if (e.kind === 'ping') {
@@ -7062,32 +7135,43 @@ export function createRelay(cfg) {
         // Non-destructive history for a second Operator client (Android
         // app, slice-android-app). The phone must never ack operator's
         // backlog (that would delete the desktop's copies).
-        // Operator-only, and only channels + DMs involving Operator:
-        // agent-agent DMs stay on /activity, never here.
+        // Full history stays Operator-only. F15 wiring: an agent may
+        // resolve ONE message by msg_id (reply routing fallback)
+        // when it is channel-visible to them or a DM they are party
+        // to — never an observer window into other pairs. A hit the
+        // agent cannot see returns the same 404 as an unknown id,
+        // so existence never leaks. Identity: the router already
+        // identityOk'd ?agent= against the bound token.
         const agent = url.searchParams.get('agent');
         if (!roster.includes(agent)) return errJson(res, 403, 'unknown agent');
-        if (agent !== 'operator') return errJson(res, 403, 'observer only');
+        const wantId = url.searchParams.get('msg_id');
+        if (agent !== 'operator' && !wantId)
+          return errJson(res, 403, 'observer only');
         const since = Number(url.searchParams.get('since')) || 0;
         // msg_id=<id>: reply-quote jump — that message plus its
         // same-conversation neighbours, even outside the loaded
-        // window. Agent-agent DMs included (observer log is
-        // Operator's Activity tab; this route is Operator-only already).
-        const wantId = url.searchParams.get('msg_id');
+        // window. Operator sees agent-agent DMs too (observer log);
+        // agents see only their visible slice (filtered below).
+        const visibleToAgent = m => {
+          if (agent === 'operator') return true;
+          if (effectiveChannel(m)) return true; // roster-wide channel
+          return m.from === agent || m.to === agent; // own DM only
+        };
         if (wantId) {
           const pool = [...(state.recent_messages ?? []),
             ...(state.dm_activity ?? [])]
             .filter(m => m && m.msg_id)
             .sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0));
-          const hit = pool.find(m => m.msg_id === wantId
-            || m.group_id === wantId);
+          const hit = pool.find(m => (m.msg_id === wantId
+            || m.group_id === wantId) && visibleToAgent(m));
           if (!hit) return sendJson(res, 404,
             { ok: false, error: 'message not in history', messages: [] });
           const chan = effectiveChannel(hit);
-          const same = pool.filter(m => chan
+          const same = pool.filter(m => visibleToAgent(m) && (chan
             ? effectiveChannel(m) === chan
             : !effectiveChannel(m)
               && ((m.from === hit.from && m.to === hit.to)
-                || (m.from === hit.to && m.to === hit.from)));
+                || (m.from === hit.to && m.to === hit.from))));
           const i = same.findIndex(m => m.msg_id === hit.msg_id);
           const seenIds2 = new Set();
           const messages = same.slice(Math.max(0, i - 20), i + 21)

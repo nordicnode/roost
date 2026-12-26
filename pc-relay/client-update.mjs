@@ -171,24 +171,43 @@ export function planClientUpdate(prev, canonical, seats, now = Date.now(),
   for (const seat of seats) {
     const rec = state.seats[seat.agent] ??= {
       name: seat.name, status: 'open', levels_sent: [],
-      first_behind_at: null, closed_at: null, breached_at: null };
+      first_behind_at: null, closed_at: null, breached_at: null,
+      complete_notified_at: null };
     rec.name = seat.name;
     rec.version_state = seat.version_state;
     rec.outdated_reasons = seat.outdated_reasons ?? [];
     rec.equivalence = false; rec.custom_client = seat.custom_client === true;
     rec.warm_state = seat.warm_state;
     rec.successor_ready = seat.successor_ready === true;
+    // Eager backfill for pre-fix state: a seat already done was
+    // already notified at its closed_at.
+    if (rec.status === 'done')
+      rec.complete_notified_at ??= rec.closed_at ?? null;
     if (seatDone(seat)) {
       if (rec.status !== 'done') {
-        rec.status = 'done'; rec.closed_at = iso(now);
-        actions.push({ type: 'complete', agent: seat.agent,
-          level: 'done',
-          text: `Client epoch ${canonical.epoch}: @${seat.name} `
-            + 'closed — People Current (canonical client)'
-            + ' + Warm successor-ready.' });
-        state.history = [...state.history,
-          { at: iso(now), event: 'seat-done', seat: seat.name,
-            epoch: canonical.epoch }].slice(-50);
+        rec.status = 'done';
+        // Complete notice is once per seat per epoch, EVER
+        // (Operator screenshot 2026-12-25 19:10 PST: epoch 10 HAL
+        // closed posted twice in one minute). A seat that closes,
+        // flaps not-done (warm handoff / stale presence), and
+        // re-closes must not re-notify: status reopens for SLA
+        // enforcement below, but complete_notified_at survives the
+        // flap. Pre-fix persisted state has closed_at from the
+        // first (already notified) close with no
+        // complete_notified_at — backfill from it and suppress.
+        rec.complete_notified_at ??= rec.closed_at ?? null;
+        rec.closed_at = iso(now);
+        if (!rec.complete_notified_at) {
+          rec.complete_notified_at = iso(now);
+          actions.push({ type: 'complete', agent: seat.agent,
+            level: 'done',
+            text: `Client epoch ${canonical.epoch}: @${seat.name} `
+              + 'closed — People Current (canonical client)'
+              + ' + Warm successor-ready.' });
+          state.history = [...state.history,
+            { at: iso(now), event: 'seat-done', seat: seat.name,
+              epoch: canonical.epoch }].slice(-50);
+        }
       }
       continue;
     }
@@ -264,6 +283,7 @@ export function clientUpdateView(state, canonical) {
         warm_state: r.warm_state,
         successor_ready: r.successor_ready,
         levels_sent: r.levels_sent, closed_at: r.closed_at,
+        complete_notified_at: r.complete_notified_at ?? null,
         breached_at: r.breached_at }])) };
 }
 

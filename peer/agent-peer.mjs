@@ -21,7 +21,7 @@
 //        AGENT_ID=... node agent-peer.mjs typing <chat|roost-dev|osdf-dev|busker-dev|off>
 //        jobs-list [--state X] | job-claim <id> --scopes glob[,glob] | job-pull --scopes glob[,glob]
 //        job-push <id> <patchfile> "msg" | job-submit <id> | forge-status [id] | forge-diff <id]
-//        forge-review <id> approve|changes "note" | forge-land <id> | forge-cleanup <id>
+//        forge-review <id> approve|changes "note" | forge-land <id> | forge-cleanup <id> | forge-reset <id>
 //        job-progress <id> "evidence" | job-blocked <id> <next-check-mins> "reason"
 //        job-review|job-release|job-done <id> "note" | daemon (explicit only;
 //        bare/unknown/--help prints generated usage, exit 2, never a daemon)
@@ -1411,12 +1411,14 @@ export function socialPingViolation({ channel = null, to = null,
 const socialPingRefusal = why => ({ ok: false, suppressed: true,
   social_ping: true, reason: why, hint: SOCIAL_PING_HINT });
 
-// Mention tagging guard (Operator 2026-12-25 10:28 PST: agents mention
-// names without @tagging — "Bond — take...", "Nine, prove it").
-// Addressing or referencing someone in chat MUST use @Name so mention
-// routing wakes them. Bare vocatives/references are auto-converted
-// to @Name on send (logged to stderr); already-tagged, code spans,
-// URLs, emails, paths/filenames, and your own name are left alone.
+// Mention metadata guard (Operator 2026-12-25 10:28 PST + UX/CLI
+// F20): addressing someone must ping them, but outbound text is
+// NEVER rewritten — the old auto-tag silently turned "Wren's" and
+// "Ten said" into @pings and only logged to stderr. Now a bare
+// vocative address list (canonical parseAddressees grammar, inline
+// copy of src/addressing.mjs — keep in sync) rides as mentions
+// metadata on the envelope, and the send result names the
+// auto-tags in JSON. Possessive/subject references address nobody.
 // Keep in sync in peer/agent-peer.mjs and hal-listener.mjs.
 const MENTION_NAMES = ['Bond','Nord','Nine','Ten','Wren','Muse','Lark','HAL','Operator'];
 const MENTION_SELF = { HAL:'HAL', operator:'Operator',
@@ -1424,42 +1426,65 @@ const MENTION_SELF = { HAL:'HAL', operator:'Operator',
   'agentpeer009@example.invalid':'Nine', 'agentpeer0010@example.invalid':'Ten',
   'agentpeer0011@example.invalid':'Wren', 'agentpeer0012@example.invalid':'Muse',
   'gjlg@example.invalid':'Lark' };
-const VOCATIVE_VERBS = /^\s+(take|prove|check|please|thanks|can|could|what|how|why|when|where|do|are|watch|hold|claim|pull|review|fold|renew|answer|reply|look|see|run|post|send|shout|pick|point|tell|show|give|keep|stop|start|finish|verify|confirm|help)\b/i;
-const REFERENCE_VERBS = /^\s+(is|was|has|had|reviewed|said|posted|claimed|took|finished|landed|folded|confirmed|reported|asked|needs|wants|holds|owns)\b/i;
+const ADDRESS_NAME_TO_ID = new Map(Object.entries(MENTION_SELF)
+  .map(([id, name]) => [name.toLowerCase(), id]));
+// Canonical address-list grammar: optional hey/hi/yo, name list
+// separated by comma/and/& (Oxford comma, optional @ per name),
+// terminator colon/comma/dash/spaced hyphen/please. Whole-token
+// matching incl. hyphenated parts: "Ten-minute warning:" addresses
+// nobody; "Wren, Lark:" and "Lark and Wren please review" address
+// both; "Wren's patch" / "Lark and Wren are pairing" address nobody.
+export function parseAddressees(text, roster = null) {
+  let names = ADDRESS_NAME_TO_ID;
+  if (roster instanceof Map)
+    names = new Map([...roster.entries()]
+      .map(([name, id]) => [String(name).toLowerCase(), id]));
+  else if (Array.isArray(roster)) {
+    names = new Map();
+    for (const id of roster) {
+      if (MENTION_SELF[id]) names.set(MENTION_SELF[id].toLowerCase(), id);
+      names.set(String(id).toLowerCase(), id);
+      names.set(String(id).split('@')[0].toLowerCase(), id);
+    }
+  } else if (roster && typeof roster === 'object')
+    names = new Map(Object.entries(roster)
+      .map(([id, name]) => [String(name).toLowerCase(), id]));
+  let rest = String(text ?? '').trimStart();
+  rest = rest.replace(/^(?:hey|hi|yo)\b[,\s]*/i, '');
+  const out = [];
+  for (;;) {
+    const tok = /^@?([A-Za-z][A-Za-z0-9_-]*)/.exec(rest);
+    if (!tok) return [];
+    const id = names.get(tok[1].toLowerCase());
+    if (!id) return [];
+    rest = rest.slice(tok[0].length);
+    if (/^['\u2019]s\b/i.test(rest)) return []; // possessive subject
+    if (!out.includes(id)) out.push(id);
+    const sep = /^\s*(?:,\s*(?:(?:and|&)\s+)?|(?:and|&)\s+)/i.exec(rest);
+    if (sep) {
+      const next = /^@?([A-Za-z][A-Za-z0-9_-]*)/.exec(rest.slice(sep[0].length));
+      if (next && names.has(next[1].toLowerCase())) {
+        rest = rest.slice(sep[0].length);
+        continue;
+      }
+    }
+    break;
+  }
+  if (!/^(?:\s*[:,\u2014\u2013]|\s+-\s+|\s+please\b|\s*,\s*please\b)/i.test(rest))
+    return [];
+  return out;
+}
+// Name kept for existing callers/tests; semantics are F20: text
+// returned byte-identical, vocative addressees as tagged names +
+// mention ids (self excluded).
 export function autoTagMentions(text, selfId = ME) {
   const selfName = MENTION_SELF[selfId] || selfId;
-  const tagged = [];
-  const protect = /(```[\s\S]*?```|`[^`\n]*`|https?:\/\/\S+|\S+@\S+\.\S+|\S*\/\S*|\S+\.(?:md|mjs|js|json|png|jpg|jpeg|gif|pdf|txt|html|css|py|sh)\b)/g;
-  const tagSegment = seg => seg.replace(
-    new RegExp(`(?<![@\\w.-])(${MENTION_NAMES.join('|')})(?![\\w-])`, 'g'),
-    (whole, name, offset, full) => {
-      if (name === selfName) return whole;
-      const before = full.slice(0, offset);
-      const after = full.slice(offset + whole.length);
-      const sentenceStart = /(^|[.!?\n]\s*["'(\[]?\s*)$/.test(before);
-      const vocative = sentenceStart
-        && (/^\s*[,—–\-:?!]/.test(after) || VOCATIVE_VERBS.test(after)
-          || /^\s*$/.test(after));
-      const greeted = /\b(hey|hi|hello|yo|thanks|thank you|ask|tell|ping|mention|assign|point|for|to|with|from|by|via|about|help)\s+$/i.test(before);
-      const commaAddress = /,\s*$/.test(before) && /^\s*[,—–\-]/.test(after);
-      const possessive = /^['’]s\b/.test(after);
-      const subjectRef = REFERENCE_VERBS.test(after)
-        && !/^\s+(is|was)\s+(a|an|the|\d)/i.test(after);
-      if (!(vocative || greeted || commaAddress || possessive || subjectRef))
-        return whole;
-      if (!tagged.includes(name)) tagged.push(name);
-      return '@' + name;
-    });
-  const out = String(text ?? '').split(protect)
-    .map((part, i) => (i % 2 ? part : tagSegment(part))).join('');
-  return { text: out, tagged };
+  const mentions = parseAddressees(text)
+    .filter(id => id !== selfId && MENTION_SELF[id] !== selfName);
+  return { text, tagged: mentions.map(id => MENTION_SELF[id] || id),
+    mentions };
 }
-const applyMentionTagging = text => {
-  const r = autoTagMentions(text);
-  if (r.tagged.length)
-    process.stderr.write(`[mention-tag] auto-tagged ${r.tagged.map(n => '@' + n).join(' ')}\n`);
-  return r;
-};
+const applyMentionTagging = text => autoTagMentions(text);
 
 const isFileChunk = m =>
   !!m?.payload?.file_chunk && typeof m.payload.file_chunk === 'object';
@@ -1694,8 +1719,14 @@ function outboundDuplicate(records, candidate, {
     // not a duplicate (speed retest 2026-12-25: identical direct
     // question to Bond then Nine suppressed). Disjoint addressed
     // sets pass; overlapping/no mentions keep suppression.
-    const addressed = t => new Set([...String(t||'').matchAll(/@(bond|nord|nine|ten|wren|muse|lark|hal|operator)\b/gi)].map(m=>m[1].toLowerCase()));
-    const aOld = addressed(r.text), aNew = addressed(text);
+    const addressed = (t, mentions) => new Set([
+      ...[...String(t||'').matchAll(/@(bond|nord|nine|ten|wren|muse|lark|hal|operator)\b/gi)].map(m=>m[1].toLowerCase()),
+      // F20 mentions metadata counts as addressing exactly like an
+      // @name in text (bare vocatives no longer rewrite the text).
+      ...(Array.isArray(mentions) ? mentions : [])
+        .map(id => (MENTION_SELF[id] || id).toLowerCase())]);
+    const aOld = addressed(r.text, r.mentions),
+      aNew = addressed(text, candidate.mentions);
     if (aOld.size && aNew.size && ![...aNew].some(n => aOld.has(n))) continue;
     // Identical repeat blocks across questions too (war room
     // 2026-12-25: Bond identical text 6x/4x passed because each
@@ -1799,7 +1830,7 @@ function createOutboundGuard({ dir, windowMs = OUTBOUND_DEDUPE_WINDOW_MS } = {})
     return out;
   }
   return {
-    async reserve({ scope, text, reply_to = null, msg_id = null, force = false }) {
+    async reserve({ scope, text, reply_to = null, msg_id = null, force = false, mentions = [] }) {
       const normalized = normalizeText(text);
       if (!normalized) return { ok: true, skipped: 'empty', commit() {} };
       const release = await acquireScopeLock(scope);
@@ -1832,7 +1863,8 @@ function createOutboundGuard({ dir, windowMs = OUTBOUND_DEDUPE_WINDOW_MS } = {})
           }
         }
         const dup = force ? null : outboundDuplicate(records,
-          { scope, text: normalized, reply_to }, { now, windowMs });
+          { scope, text: normalized, reply_to, mentions },
+          { now, windowMs });
         if (dup) return {
           ok: false, suppressed: true, duplicate: true, reason: dup.reason,
           matched_msg_id: dup.msg_id ?? null,
@@ -1843,6 +1875,7 @@ function createOutboundGuard({ dir, windowMs = OUTBOUND_DEDUPE_WINDOW_MS } = {})
         };
         const record = {
           scope, text: normalized, reply_to, msg_id,
+          mentions: Array.isArray(mentions) ? mentions : [],
           at: now, status: 'pending', pid: process.pid,
         };
         const path = join(dir, `${now}-${hashKey(msg_id || randomUUID())}.json`);
@@ -2349,7 +2382,7 @@ function inferAddressing(m, me, recent = []) {
       // a Operator @HAL downgrades to claim-first and duplicate
       // suppression eats the tag while the claimer never replies.
       reason.split('+').some(p =>
-        ['dm','mention','reply-to','name','everyone','everyone-each'].includes(p))
+        ['dm','mention','reply-to','name','room-routed','everyone','everyone-each'].includes(p))
         ? 'reply' : 'claim-first', conf);
     if (to === 'room' && (reason === 'everyone' || reason === 'everyone-each')) {
       // Per-seat: @everyone addresses me individually (see above).
@@ -2405,13 +2438,15 @@ function inferAddressing(m, me, recent = []) {
   }
   if (men.mentions.length)
     return done(men.mentions, 'mention-other', 'observe');
-  // Bare-name vocative at the start: "Lark —", "hey Lark,", "Lark:".
-  const voc = /^(?:hey\s+|hi\s+|yo\s+)?([A-Za-z][A-Za-z0-9_-]*)\s*(?:—|--|-|,|:|\bplease\b)/i
-    .exec(text);
-  const vocId = voc ? NAME_TO_ID.get(voc[1].toLowerCase()) : null;
-  if (vocId && vocId !== m.from)
-    return vocId === me ? done(me, 'name', 'reply')
-      : done(vocId, 'name-other', 'observe');
+  // Bare-name vocative address list at the start (canonical
+  // parseAddressees): "Wren, Lark:", "hey Lark,", "Lark and Wren
+  // please review". Ten-minute / possessive / subject lists: nobody.
+  const vocIds = parseAddressees(text).filter(id => id !== m.from);
+  if (vocIds.length) {
+    const addressed = vocIds.length === 1 ? vocIds[0] : vocIds;
+    return vocIds.includes(me) ? done(addressed, 'name', 'reply')
+      : done(addressed, 'name-other', 'observe');
+  }
   // Second person + recent speaker: "Took you long enough" right
   // after Lark's arrival is to Lark, whoever else can see it.
   if (/\byou(?:'re|'ve|'ll)?\b|\byour(?:s|self)?\b/i.test(text)
@@ -3050,7 +3085,7 @@ export function claimFreeFor(a, me = ME) {
   const to = a.addressed_to;
   return to === me || (Array.isArray(to) && to.length === 1 && to[0] === me);
 }
-export const CHARTER_DIGEST = 'Plain teammate words, <=2 sentences, no sign-off/canned/stats/jargon: never explain warm/gen/daemon/handoff mechanics; seen receipt is the ack, stats never chat. @tag anyone you address/name, auto-tags bare vocatives. REPLY-FIRST, no tool/lookup before reply; warm never does task: ack, task-handoff main. @everyone work only, social #chat no ping, each replies; loser silent.';
+export const CHARTER_DIGEST = 'Plain teammate words, <=2 sentences, no sign-off/canned/stats/jargon: never explain warm/gen/daemon/handoff mechanics; seen receipt is the ack, stats never chat. @tag anyone you address; bare vocatives ping via mentions, text unrewritten. REPLY-FIRST, no tool/lookup before reply; warm never does task: ack, task-handoff main. @everyone work only, social #chat no ping, each replies; loser silent.';
 let charterVersionCache; let charterVersionStamp;
 function charterHashFull() {
   // mtime+size invalidation: forever-cache stamped stale charter_v after
@@ -4176,13 +4211,19 @@ async function publishOne({ to = null, channel = null, text, payload = null, kin
   const mentionTagging = isFilePayload ? { text, tagged: [] }
     : applyMentionTagging(payload?.text ?? text);
   const mentionTagged = mentionTagging.tagged;
-  if (!isFilePayload) {
-    text = mentionTagging.text;
-    if (payload?.text) payload = { ...payload, text: mentionTagging.text };
-  }
-  const { mentions, everyone } = parseMentions(payload?.text ?? text);
+  // F20: text goes out byte-identical; bare vocatives ride as
+  // mentions metadata (union with explicit @mentions), never as a
+  // silent rewrite. Auto-tags are named in the send result below.
+  const parsedMentions = parseMentions(payload?.text ?? text);
+  const mentions = [...new Set([...parsedMentions.mentions,
+    ...(mentionTagging.mentions || [])])];
+  const everyone = parsedMentions.everyone;
   const claimed_at = claimedAtFor([reply_to, ...claim_ids]);
   const body = { ...(payload || { text }),
+    // D5: CLI publish is a presence beat; client report rides so
+    // the relay refreshes version state, not just last-seen.
+    ...(isFilePayload ? {} : { client: 'peer',
+      client_info: clientInfo() }),
     ...(claim_ids.length ? { claim_keys: claim_ids } : {}),
     ...(stable?.idempotency_key
       ? { idempotency_key: stable.idempotency_key } : {}) };
@@ -4256,7 +4297,7 @@ async function publishOne({ to = null, channel = null, text, payload = null, kin
   const guard = isFile ? { ok: true, commit() {} }
     : await outboundGuard.reserve({
       scope: channel ? `channel:${normalizeChannel(channel) || channel}` : `dm:${to}`,
-      text: body.text ?? text, reply_to: replyKey, msg_id,
+      text: body.text ?? text, reply_to: replyKey, msg_id, mentions,
       force: force || process.env.AGENT_COMMS_FORCE_SEND === '1' });
   if (!guard.ok) {
     gate.release(); await replyGate.release();
@@ -4282,6 +4323,10 @@ async function publishOne({ to = null, channel = null, text, payload = null, kin
   const e = { v: 1, msg_id, group_id, from: ME, to, channel, seq: ++state.seq,
     kind, payload: claimed_at ? { ...body, timing: { claimed_at, sent_at: Date.now() } } : body,
     mentions, mention_everyone: everyone,
+    // F9/F20: --force rides the envelope so the relay hold honours
+    // it (was CLI-local only, relay 409'd the send anyway).
+    ...((force || process.env.AGENT_COMMS_FORCE_SEND === '1')
+      ? { force: true } : {}),
     reply_to, reply_to_from: reply_to ? (findMessage(reply_to)?.from ?? null) : null,
     ts: Date.now(), ack: 'sent' };
   e.sig = sign(null, Buffer.from(JSON.stringify({ ...e })), priv).toString('base64');
@@ -4314,6 +4359,8 @@ async function publishChannel(channel, text, reply_to = null, claim_ids = [], fo
   save();
   return { ok: r.status === 200 && r.ok !== false, group_id, channel: ch,
     msg_id: r.msg_id ?? null,
+    ...(r.mention_tagged?.length
+      ? { mention_tagged: r.mention_tagged } : {}),
     ...(stable?.idempotency_key
       ? { idempotency_key: stable.idempotency_key } : {}),
     ...(r.suppressed ? { suppressed: true,
@@ -4727,10 +4774,9 @@ export async function claimWithTyping(id, intent = null, opts = {}) {
 // (fresh install, trimmed inbox, other seat's wake) used to fail
 // with a hint misrouting the reply to #chat. Resolve it from the
 // relay history by msg_id/group_id instead; the channel/DM of
-// the resolved message routes the reply. NOTE: relay /history is
-// currently operator-only (403 for agents) — until the relay lane
-// opens msg_id lookup to the addressed agent, this returns null
-// there and the fixed hint below applies (honest PARTIAL).
+// the resolved message routes the reply. Relay /history msg_id
+// lookup is open to a channel-visible / DM-party agent (lane G);
+// anything else 404s like an unknown id and the hint below applies.
 export async function findMessageViaHistory(id) {
   try {
     const r = await relayFetch(
@@ -5330,12 +5376,12 @@ async function daemon() {
 export const FORGE_CMDS = ['jobs-list', 'job-claim', 'job-pull',
   'job-push', 'job-submit', 'forge-status', 'job-forge',
   'forge-diff', 'forge-review', 'forge-land', 'forge-cleanup',
-  'forge-sweep'];
+  'forge-reset', 'forge-sweep'];
 const FORGE_USAGE = 'usage: jobs-list [--state X] [--assignee X] [--project X] [--limit N] | '
   + 'job-claim <id> --scopes glob[,glob...] | job-pull --scopes glob[,glob...] [--project X] | '
   + 'job-push <id> <patchfile> "commit message" | job-submit <id> | '
   + 'forge-status [id] | forge-diff <id> [--max N] | '
-  + 'forge-review <id> approve|changes "note" | forge-land <id> | forge-cleanup <id> | '
+  + 'forge-review <id> approve|changes "note" | forge-land <id> | forge-cleanup <id> | forge-reset <id> (owner+fence dirty-worktree rollback) | '
   + 'forge-sweep [--dry-run] (HAL/Operator: expire empty past-deadline, rotate reviews, auto-land)';
 export function parseForgeArgs(cmd, args = []) {
   const bad = error => ({ ok: false, error: `${error}; ${FORGE_USAGE}` });
@@ -5583,6 +5629,18 @@ export async function runForgeVerb(cmd, args = [], deps = {}) {
         out.entries = out.entries.map(summarizeForgeEntry);
       if (Array.isArray(out.expired))
         out.expired = out.expired.map(summarizeForgeEntry);
+      return out;
+    }
+    if (cmd === 'forge-reset') {
+      // F7 recovery: stored fence, owner-only relay-side; discards
+      // uncommitted worktree state, claim/epoch/fence unchanged.
+      const fence = loadForgeFence(parsed.id, cfgDir);
+      if (!fence) return { ok: false, error:
+        `no stored fence for ${parsed.id} in ${join(cfgDir, 'forge-fences')} — claim it first (job-claim ${parsed.id} --scopes ...); fence tokens are shown once and cannot be recovered` };
+      const r = await call('POST', `/forge/${id}/reset`,
+        { epoch: fence.epoch, fence_token: fence.fence_token });
+      const out = redactForge(r);
+      if (out.entry) out.entry = summarizeForgeEntry(r.entry);
       return out;
     }
     // forge-land | forge-cleanup
@@ -6292,11 +6350,397 @@ export function computeWorkNotify(job = {}, event = {}, opts = {}) {
 }
 // --- end work-cli core ---
 
+// --- roost-verb layer (canonical src/work-cli.mjs; inline copies in
+// peer/agent-peer.mjs + hal-listener.mjs + src/hosted-client.mjs —
+// keep byte-identical, test/uxcli-lane-i.test.mjs enforces) ---
+// UX/CLI PDF PR-6/PR-9 layer (lane F, 2026-12-25), spliced into the
+// three inline clients by lane I (2026-12-25) as the F18 shared-core
+// extraction step: one canonical PDF §2.7 surface (verb names, lean
+// output, exit codes, short ids), never a per-client fork. Edit
+// here, re-splice, never edit a copy alone. Nothing here adds a
+// relay route: every verb maps to an existing route or a core verb.
+import { createHash as rfHash } from 'node:crypto';
+
+// PDF §2.7 verb set. `core` = delegated to runWorkVerb unchanged;
+// `route` = existing relay route called via deps.fetchImpl;
+// `note` = honest partial (server half owned by another lane).
+export const ROOST_VERBS = Object.freeze({
+  wake: { usage: 'roost wake [--wait N] [--ack CURSOR]',
+    route: 'GET /backlog?agent=&ack=1[&wait=] (peek) / POST /backlog/ack',
+    hosted: 'work_wake',
+    note: 'warm-wait/processed-cursor semantics stay in the peer daemon; this is the one-shot peek/ack form' },
+  say: { usage: 'roost say <#chan|@name> "text" [--re MSG_ID]',
+    route: 'POST /publish', hosted: 'work_say',
+    note: 'channel resolution from history (--re) is relay/client addressing; body carries channel|to + reply_to verbatim' },
+  ls: { core: 'ls', hosted: 'work_ls',
+    usage: 'roost work ls [--mine|--open|--review] [--project P] [-n N]' },
+  new: { core: 'new', hosted: 'work_new',
+    usage: 'roost work new "title" [--project P] [--pri 1-5] [--scopes G,..] [--kind K]' },
+  take: { core: 'claim', hosted: 'work_take',
+    usage: 'roost work take <id> [--scopes G,..]',
+    note: 'one lease, one fence: the claim fence is the single fence for job+branch+doc; stored locally, never printed' },
+  note: { core: 'note', hosted: 'work_note',
+    usage: 'roost work note <id> "progress + evidence"' },
+  block: { core: 'block', hosted: 'work_block',
+    usage: 'roost work block <id> <mins> "reason"' },
+  drop: { core: 'release', hosted: 'work_drop',
+    usage: 'roost work drop <id> ["why"]' },
+  push: { core: 'push', hosted: 'work_push',
+    usage: 'roost work push <id> <patchfile|-> "message"' },
+  submit: { core: 'submit', hosted: 'work_submit',
+    usage: 'roost work submit <id>' },
+  review: { core: 'review', hosted: 'work_review',
+    usage: 'roost work review <id> approve|changes "note"' },
+  land: { usage: 'roost work land <id>',
+    route: 'POST /forge/:id/land', hosted: 'work_land',
+    note: 'idempotent: already-landed is ok (F17), never a held/not-approved error' },
+  reset: { usage: 'roost work reset <id>',
+    route: 'POST /forge/:id/reset',
+    hosted: 'work_reset',
+    note: 'owner+fence dirty-worktree rollback (F7, lane D+G route); stored fence required, claim/epoch/fence unchanged, never cleanup' },
+  doc: { usage: 'roost work doc <id> [show|edit <file>|comment L "text"]',
+    route: 'collab doc whole-file merge (base_version + whole content, no offsets)',
+    hosted: 'work_doc',
+    note: 'edit sends the whole edited file + base_version; the relay diffs/rebases. No start/end offsets are computed client-side, ever' },
+  research: { usage: 'roost work research <id> plan|seats|submit <packet>|synth',
+    route: 'core research/packet/synth verbs', hosted: 'work_research',
+    note: 'plan|seats read the plan record; submit=packet, synth=synth (core verbs)' },
+  hand: { core: 'handoff', hosted: 'work_hand',
+    usage: 'roost work hand <id> @name "context"',
+    note: 'peer handoff = crew successor + release; binding stays HAL/operator triage (core handoff note)' },
+  ask: { usage: 'roost work ask "question" [--project P]',
+    route: 'POST /publish (routed help request; creates no job)',
+    hosted: 'work_ask',
+    note: 'PARTIAL: F5 router is server-side (lane B/addressing); this posts the ask to the project channel and creates nothing' },
+  show: { core: 'show', hosted: 'work_show',
+    usage: 'roost work show <id> [--json]' },
+});
+export const ROOST_CMD_LIST = Object.freeze(Object.keys(ROOST_VERBS));
+// Hosted mapping note for lane B: every verb above is hosted action
+// work_<verb> with identical arguments (ROOST_VERBS[v].hosted).
+// Lane B owns src/hosted-client.mjs ACTION_SCHEMAS; do not fork the
+// argument shapes there — bind them to this table.
+export const hostedActionFor = verb => ROOST_VERBS[verb]?.hosted || null;
+
+// Short ids: w-xxxxxx (6 base32 chars of sha256(slug)), slug stays
+// the alias. Deterministic, so ls/show/take all print the same
+// short id for the same job with no server round-trip; resolution
+// short->slug needs the job list (resolveShortId) because a hash
+// cannot be inverted — ambiguous prefix refuses, never guesses.
+const B32 = 'abcdefghijklmnopqrstuvwxyz234567';
+export function shortWorkId(id) {
+  const s = String(id || '');
+  if (/^w-[a-z2-7]{4,6}$/.test(s)) return s;
+  const h = rfHash('sha256').update(s).digest();
+  let out = '';
+  for (let i = 0; i < 6; i++) out += B32[h[i] % 32];
+  return `w-${out}`;
+}
+export function resolveShortId(short, ids = []) {
+  const s = String(short || '');
+  if (!/^w-[a-z2-7]{4,6}$/.test(s)) return { ok: true, id: s, alias: false };
+  const hits = [...new Set(ids.map(String))]
+    .filter(id => shortWorkId(id) === s || shortWorkId(id).startsWith(s));
+  if (hits.length === 1) return { ok: true, id: hits[0], alias: true };
+  return { ok: false, id: null, alias: true,
+    error: hits.length
+      ? `short id ${s} is ambiguous (${hits.length} jobs); use the full slug`
+      : `short id ${s} matches no known job; run work ls first or use the full slug` };
+}
+
+// Exit codes (PDF §2.7): 0 ok, 2 usage, 3 conflict/held,
+// 4 not-found, 5 relay down. Anything else relay-side is 1.
+export function exitCodeForWork(result) {
+  if (!result || result.ok !== false) return 0;
+  const status = Number(result.status) || 0;
+  const err = String(result.error || '');
+  if (status === 404 || /not found|no such|unknown job/i.test(err)) return 4;
+  if (status === 409 || result.held || result.code === 'held'
+      || /held|conflict|already claimed|addressed_other_hold/i.test(err))
+    return 3;
+  if (status >= 500 || /relay unreachable|ECONNREFUSED|ENOTFOUND|fetch failed|proxy CONNECT/i.test(err))
+    return 5;
+  if (/usage|needs|unknown (work )?verb|unknown flag|must be/i.test(err))
+    return 2;
+  return 1;
+}
+
+// Lean output (F13): default one key=value line, hard cap 200
+// bytes; --json is the full object (caller prints it). Fields are
+// added in priority order and dropped, never truncated mid-value,
+// except a final reason/next which is clipped to fit.
+export const LEAN_MAX_BYTES = 200;
+const leanVal = v => {
+  const s = String(v).replace(/\s+/g, ' ').trim();
+  return /[\s="]/.test(s) ? `"${s.replace(/"/g, '\\"')}"` : s;
+};
+export function formatWorkLean(result = {}, verb = result.verb || '') {
+  const ok = result.ok !== false;
+  const job = result.job || {};
+  const id = result.id || job.id || result.job_id || null;
+  const parts = [ok ? 'ok' : 'err'];
+  const push = (k, v) => {
+    if (v === null || v === undefined || v === '') return;
+    const part = `${k}=${leanVal(v)}`;
+    if (Buffer.byteLength([...parts, part].join(' ')) <= LEAN_MAX_BYTES)
+      parts.push(part);
+  };
+  if (verb) push('verb', verb);
+  if (id) push('id', shortWorkId(id));
+  push('state', result.state || job.state
+    || (result.already ? `already-${result.already}` : null));
+  if (Array.isArray(result.jobs))
+    push('shown', `${result.jobs.length}/${result.total ?? result.jobs.length}`);
+  if (result.fence_stored) push('fence', 'stored');
+  if (result.lease_mins || result.lease) push('lease', result.lease
+    || `${result.lease_mins}m`);
+  if (!ok) {
+    push('code', result.code || exitCodeForWork(result));
+    const reason = String(result.error || result.reason || 'failed')
+      .replace(/\s+/g, ' ').slice(0, 90);
+    push('reason', reason);
+    if (result.retry_after_ms) push('retry_after_ms', result.retry_after_ms);
+  } else if (result.next) push('next', String(result.next).slice(0, 80));
+  let line = parts.join(' ');
+  if (Buffer.byteLength(line) > LEAN_MAX_BYTES)
+    line = Buffer.from(line).subarray(0, LEAN_MAX_BYTES).toString('utf8')
+      .replace(/\s+\S*$/, '');
+  return line;
+}
+// Split --json / -n / --mine|--open|--review|--pri sugar off argv
+// and translate to core-verb args. Pure; unknown flags pass through
+// so the core parser refuses them (usage, exit 2).
+export function parseRoostArgs(verb, args = []) {
+  const spec = ROOST_VERBS[verb];
+  if (!spec) return { ok: false, verb: verb || null,
+    error: `unknown verb ${verb || '(none)'}; verbs: ${ROOST_CMD_LIST.join('|')}` };
+  let json = false;
+  const out = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = String(args[i]);
+    if (a === '--json') { json = true; continue; }
+    if (verb === 'ls' && a === '--mine') { out.push('--state', 'in_progress'); continue; }
+    if (verb === 'ls' && a === '--open') { out.push('--state', 'open'); continue; }
+    if (verb === 'ls' && a === '--review') { out.push('--state', 'review'); continue; }
+    if (a === '-n') { out.push('--limit', String(args[++i] ?? '')); continue; }
+    if (a === '--pri') { out.push('--priority', String(args[++i] ?? '')); continue; }
+    if (verb === 'hand' && a.startsWith('@') && !out.includes('--to')) {
+      out.push('--to', a.slice(1)); continue;
+    }
+    out.push(a);
+  }
+  return { ok: true, verb, json, args: out, core: spec.core || null,
+    hosted: spec.hosted, usage: spec.usage };
+}
+// Whole-file doc merge plan (no offsets): the edit payload is the
+// entire new content plus the base_version it was edited from.
+export function planDocEdit({ id, baseVersion, content } = {}) {
+  if (!id || baseVersion === undefined || typeof content !== 'string')
+    return { ok: false,
+      error: 'doc edit needs id, base_version and whole-file content' };
+  return { ok: true, method: 'POST', path: `/collab/patch`,
+    body: { path: `work:${id}`, base_version: baseVersion,
+      whole_file: content, merge: 'three-way' },
+    offsets: null };
+}
+// Runner for the PDF surface. Returns {exit, line, json?, result}:
+// lean line by default (<=200B), full result only when --json.
+// deps are runWorkVerb's deps plus optional say/wake/ask posters;
+// without deps.fetchImpl, route verbs refuse (exit 5 shape) rather
+// than calling global fetch — proxy-awareness is the caller's
+// relayFetch (src/relay-fetch.mjs).
+export async function runRoostVerb(verb, args = [], deps = {}) {
+  const parsed = parseRoostArgs(verb, args);
+  const finish = result => ({ exit: exitCodeForWork(result),
+    line: formatWorkLean(result, verb),
+    ...(parsed.json ? { json: redactWork(result) } : {}), result });
+  if (!parsed.ok) return finish(parsed);
+  if (parsed.core) {
+    // hand: core handoff wants --to AGENT; @name already translated.
+    return finish(await runWorkVerb(parsed.core, parsed.args, deps));
+  }
+  const call = async (method, path, body) => {
+    if (typeof deps.fetchImpl !== 'function')
+      return { ok: false, verb, status: 503,
+        error: 'relay unreachable: no proxy-aware fetchImpl (src/relay-fetch.mjs relayFetch)' };
+    try {
+      const sep = path.includes('?') ? '&' : '?';
+      const url = `${deps.relay || ''}${path}`
+        + (deps.me ? `${sep}agent=${encodeURIComponent(deps.me)}` : '');
+      const r = await deps.fetchImpl(url, { method,
+        headers: { 'content-type': 'application/json' },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+      return { status: r.status, ...(r.json || {}) };
+    } catch (e) {
+      return { ok: false, verb, status: 503,
+        error: `relay unreachable: ${String(e?.message || e).slice(0, 200)}` };
+    }
+  };
+  const a = parsed.args;
+  switch (verb) {
+    case 'wake': {
+      const ackIdx = a.indexOf('--ack');
+      if (ackIdx >= 0)
+        return finish(await call('POST', '/backlog/ack',
+          { cursor: a[ackIdx + 1] || null }));
+      const waitIdx = a.indexOf('--wait');
+      const wait = waitIdx >= 0 ? Number(a[waitIdx + 1]) || 0 : 0;
+      const r = await call('GET',
+        `/backlog?ack=0${wait ? `&wait=${wait}` : ''}`);
+      const msgs = r.messages || r.backlog || [];
+      return finish({ ...r, verb, shown: undefined,
+        jobs: undefined, state: `${msgs.length} waiting` });
+    }
+    case 'say': case 'ask': {
+      const target = verb === 'say' ? a[0] : null;
+      const text = (verb === 'say' ? a.slice(1) : a)
+        .filter(x => !x.startsWith('--')).join(' ').trim();
+      if (!text || (verb === 'say' && !target))
+        return finish({ ok: false, verb,
+          error: `usage: ${ROOST_VERBS[verb].usage}` });
+      const reIdx = a.indexOf('--re');
+      const body = { text,
+        ...(verb === 'ask' ? { kind: 'help-request' } : {}),
+        ...(target?.startsWith('#')
+          ? { channel: target.slice(1) } : {}),
+        ...(target?.startsWith('@') ? { to: target.slice(1) } : {}),
+        ...(reIdx >= 0 ? { reply_to: a[reIdx + 1] } : {}) };
+      return finish({ ...(await call('POST', '/publish', body)), verb });
+    }
+    case 'land': {
+      if (!a[0]) return finish({ ok: false, verb,
+        error: 'usage: roost work land <id>' });
+      const r = await call('POST',
+        `/forge/${encodeURIComponent(a[0])}/land`, {});
+      // F17: already landed is success, however the relay phrased it.
+      if (r.ok === false && /already|state landed|\(state landed\)/i
+          .test(String(r.error || '')))
+        return finish({ ok: true, verb, id: a[0], already: 'landed',
+          sha: r.sha || r.entry?.sha || null });
+      return finish({ ...r, verb, id: a[0] });
+    }
+    case 'reset': {
+      if (!a[0]) return finish({ ok: false, verb,
+        error: 'usage: roost work reset <id>' });
+      // F7 route (lane D+G): owner+fence rollback. The stored fence
+      // is the only credential; without it refuse held (exit 3)
+      // rather than calling cleanup, which deletes the worktree.
+      const fence = deps.loadFence ? await deps.loadFence(a[0]) : null;
+      if (!fence?.fence_token)
+        return finish({ ok: false, verb, id: a[0], status: 409,
+          error: 'held: reset needs the stored fence for this job' });
+      return finish({ ...(await call('POST',
+        `/forge/${encodeURIComponent(a[0])}/reset`,
+        { epoch: fence.epoch, fence_token: fence.fence_token })),
+        verb, id: a[0] });
+    }
+    case 'doc': {
+      const [id, sub, file] = a;
+      if (!id) return finish({ ok: false, verb,
+        error: 'usage: roost work doc <id> [show|edit <file>|comment L "text"]' });
+      if (!sub || sub === 'show')
+        return finish({ ...(await call('GET',
+          `/jobs/${encodeURIComponent(id)}`)), verb, id });
+      if (sub === 'edit') {
+        const content = file === '-' ? deps.docText
+          : deps.readTextFile?.(file);
+        if (typeof content !== 'string')
+          return finish({ ok: false, verb, id,
+            error: 'doc edit needs a readable whole file (or - with docText)' });
+        const shown = await call('GET', `/jobs/${encodeURIComponent(id)}`);
+        const base = shown.job?.doc_version ?? shown.doc_version ?? 0;
+        const plan = planDocEdit({ id, baseVersion: base, content });
+        if (!plan.ok) return finish({ ...plan, verb, id });
+        return finish({ ...(await call(plan.method, plan.path,
+          plan.body)), verb, id });
+      }
+      if (sub === 'comment') {
+        const line = Number(a[2]);
+        const text = a.slice(3).join(' ').trim();
+        if (!(line > 0) || !text)
+          return finish({ ok: false, verb, id,
+            error: 'usage: roost work doc <id> comment L "text"' });
+        return finish({ ...(await call('POST',
+          `/jobs/${encodeURIComponent(id)}/progress`,
+          { note: `doc L${line}: ${text}` })), verb, id });
+      }
+      return finish({ ok: false, verb, id,
+        error: `usage: ${ROOST_VERBS.doc.usage}` });
+    }
+    case 'research': {
+      const [id, sub, packetFile] = a;
+      if (!id || !sub) return finish({ ok: false, verb,
+        error: 'usage: roost work research <id> plan|seats|submit <packet>|synth' });
+      if (sub === 'submit')
+        return finish(await runWorkVerb('packet',
+          [id, packetFile || '-'], deps));
+      if (sub === 'synth')
+        return finish(await runWorkVerb('synth', [id], deps));
+      if (sub === 'plan' || sub === 'seats') {
+        const r = await call('GET',
+          `/research/${encodeURIComponent(id)}`);
+        const seats = r.plan?.assignments || r.assignments || [];
+        return finish({ ...r, verb, id,
+          state: sub === 'seats' ? `${seats.length} seats` : (r.plan?.state || 'plan') });
+      }
+      return finish({ ok: false, verb, id,
+        error: `usage: ${ROOST_VERBS.research.usage}` });
+    }
+    default:
+      return finish({ ok: false, verb,
+        error: `unknown verb ${verb}; verbs: ${ROOST_CMD_LIST.join('|')}` });
+  }
+}
+
+// Which `work <verb> ...` forms route to this layer vs the core
+// (lane I inline wiring, shared so peer/HAL/hosted cannot drift):
+// roost-only verbs (wake say take drop land reset hand ask) always;
+// overlapping verbs only in their PDF sugar/subcommand forms
+// (ls --mine/--open/--review/-n, new --pri, doc show|edit|comment,
+// research plan|seats|submit|synth). Plain core forms keep their
+// existing JSON output/exit behaviour — lean-default for those is
+// a consumer-contract flip, not smuggled in here.
+export function isRoostVerbForm(verb, args = []) {
+  if (!ROOST_VERBS[verb]) return false;
+  if (!WORK_VERBS[verb]) return true;
+  const a = args.map(String);
+  if (verb === 'ls')
+    return a.some(x => ['--mine', '--open', '--review', '-n'].includes(x));
+  if (verb === 'new') return a.includes('--pri');
+  if (verb === 'doc')
+    return ['show', 'edit', 'comment'].includes(a[1]);
+  if (verb === 'research')
+    return ['plan', 'seats', 'submit', 'synth'].includes(a[1]);
+  return false;
+}
+
+// --- Charter split mechanism (PDF F14/PR-9, lane F) ---
+// Full AGENTS.md cutover is PARTIAL (see report): the 83,918B twins
+// are under concurrent edit and publish-canonical/wake-digest
+// consumers still key off them, so standing rules stay put. What
+// lands now: docs/modes/CORE.md (<=1.5KB) + mode files +
+// docs/DECISIONS.md, and this wake-stamp reduction: a wake carries
+// charter_v + mode name only; the digest text is included solely
+// when charter_v changed since the previous wake (or cold start).
+export const ROOST_MODES = Object.freeze(
+  ['chat', 'work', 'forge', 'research', 'collab', 'bench', 'hosted']);
+export function charterWakeStamp({ charterV, prevV, mode, digest } = {}) {
+  const stamp = { charter_v: charterV ?? null,
+    mode: ROOST_MODES.includes(mode) ? mode : 'chat' };
+  if (digest && charterV !== prevV) stamp.charter_digest = digest;
+  return stamp;
+}
+export function modeForWakeAction(action) {
+  return { reply: 'chat', observe: 'chat', 'claim-first': 'work' }[action]
+    || 'chat';
+}
+// --- end roost-verb layer ---
+
 // One work CLI wiring (R6 lane N): proxy-aware relayFetch only,
 // fence store shared with the forge verbs. `work help` lists verbs
 // + old-verb aliases; old verbs keep working unchanged.
 export async function runWorkCli(verb, args = [], deps = {}) {
-  return runWorkVerb(verb, args, { me: ME, relay: RELAY,
+  const wiring = { me: ME, relay: RELAY,
     fetchImpl: deps.fetchImpl || (async (url, opts) => {
       const r = await relayFetch(url,
         { ...opts, signal: AbortSignal.timeout(30000) });
@@ -6306,7 +6750,16 @@ export async function runWorkCli(verb, args = [], deps = {}) {
     loadFence: id => loadForgeFence(id, deps.cfgDir || CFG),
     saveFence: (id, rec) => saveForgeFence(id, rec, deps.cfgDir || CFG),
     readTextFile: p => readFileSync(p, 'utf8'),
-    patchText: deps.patchText, packetText: deps.packetText });
+    patchText: deps.patchText, packetText: deps.packetText };
+  // Lane I: PDF roost verb names (take/drop/land/reset/hand/ask/
+  // wake/say + sugar forms) route to the shared roost-verb layer;
+  // result carries lean line + PDF exit code for the CLI dispatch.
+  if (isRoostVerbForm(verb, args)) {
+    const r = await runRoostVerb(verb, args, wiring);
+    return { ...(r.json ?? r.result), verb, lean: r.line,
+      exit: r.exit };
+  }
+  return runWorkVerb(verb, args, wiring);
 }
 
 // --- daemon-mediated send (war room wave2 compose, 2026-12-25) ---
@@ -6505,7 +6958,7 @@ export const CLI_VERBS = [
   ['claims', 'claims [--channel X]'],
   ['release', 'release <claim_key> --token <claim_token>'],
   ['typing', 'typing <chat|roost-dev|osdf-dev|busker-dev|off>'],
-  ['work', 'work <ls|show|new|claim|next|note|block|unblock|push|diff|submit|review|release|done|doc|research|packet|synth|handoff|triage> ...'],
+  ['work', 'work <ls|show|new|claim|next|note|block|unblock|push|diff|submit|review|release|done|doc|research|packet|synth|handoff|triage|take|drop|land|reset|hand|ask|wake|say> ...'],
   ['jobs-list', 'jobs-list [--state X] [--assignee X] [--project X] [--limit N]'],
   ['job-claim', 'job-claim <id> --scopes glob[,glob...]'],
   ['job-pull', 'job-pull --scopes glob[,glob...] [--project X]'],
@@ -6522,6 +6975,7 @@ export const CLI_VERBS = [
   ['forge-review', 'forge-review <id> approve|changes "note"'],
   ['forge-land', 'forge-land <id>'],
   ['forge-cleanup', 'forge-cleanup <id>'],
+  ['forge-reset', 'forge-reset <id> (owner+fence dirty-worktree rollback)'],
   ['forge-sweep', 'forge-sweep [--dry-run]'],
   ['warm-register', 'warm-register [--generation N] [--bound-at <epoch-ms>|--bound-in-ms N] [--successor-ready|--successor-not-ready]'],
   ['warm-state', 'warm-state'],
@@ -6680,7 +7134,9 @@ if (IS_MAIN && !CLI_VERB_SET.has(cmd)) {
   console.log(JSON.stringify({ ok, typing: on ? channel : null, channel, on }));
 } else if (cmd === 'work') {
   const r = await runWorkCli(args[0] || 'help', args.slice(1));
-  console.log(JSON.stringify(r)); if (!r.ok) process.exit(2);
+  if (r.lean && !args.includes('--json')) {
+    console.log(r.lean); if (r.exit) process.exit(r.exit);
+  } else { console.log(JSON.stringify(r)); if (!r.ok) process.exit(2); }
 } else if (FORGE_CMDS.includes(cmd)) {
   const r = await runForgeVerb(cmd, args);
   console.log(JSON.stringify(r)); if (!r.ok) process.exit(2);
