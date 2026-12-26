@@ -205,8 +205,12 @@ test('badgeLabel caps unread/mention badges at 99+', () => {
 test('right-rail status clamps to 2 lines, full text in title', () => {
   const html = renderUi();
   assert.ok(html.includes('-webkit-line-clamp:2'), 'rail clamp CSS');
-  assert.ok(html.includes("title=\"'+esc(status)+'\">"),
+  // Full status in the ledger-state tooltip (memberStatus is never
+  // pre-truncated; visible row is the plain state label only).
+  assert.ok(html.includes('memberStatus(a,cl,typing,working)'),
     'full status in tooltip');
+  assert.ok(!html.includes('plainWorkTitle(cl.intent).slice(0,60)'),
+    'status intent not pre-truncated');
 });
 
 test('tree defaults folded; active folders and user toggles win', () => {
@@ -346,7 +350,7 @@ test('hosted label follows current client, not identity/history', () => {
   const html = renderUi();
   for (const needle of ['hosted · last check-in',
     'hosted · no check-in yet', 'hosted-off',
-    'checks in about every 2 minutes', "clientOf(a)==='local-self'"])
+    'HOSTED_TTL_MS=210e3', "clientOf(a)==='local-self'"])
     assert.ok(html.includes(needle), `served UI has ${needle}`);
   assert.ok(!html.includes('HOSTED_AGENTS'),
     'no hardcoded hosted identity set (Nine/Lark are local-self)');

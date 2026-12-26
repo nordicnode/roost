@@ -33,8 +33,8 @@ const jobs = [
 
 test('full-page route, no modal', () => {
   assert.ok(!desktop.includes('jobs-overlay') && !desktop.includes('aria-modal=true aria-label="Job board"'));
-  for (const s of ["item('jobs')", "target==='jobs'", 'jobs-page',
-    'refreshJobsPage', 'applyJobsHash', 'jobsHash', "['jobs','▦','Jobs']",
+  for (const s of ["item('work')", "target==='jobs'", 'jobs-page',
+    'refreshJobsPage', 'applyJobsHash', 'jobsHash', "['work','▦','Work']",
     '← Chat', "e.key==='/'", 'ArrowDown'])
     assert.ok(desktop.includes(s), s);
 });

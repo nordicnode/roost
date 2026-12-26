@@ -594,8 +594,21 @@ async function collabSave(storage, c, keys) {
 }
 // Append to the replayable log; server stamps seq/ts/author.
 function collabEvent(c, kind, agent, fields) {
-  const ev = { seq: ++c.meta.seq, ts: Date.now(), kind, agent,
-    author: agent, ...fields };
+  // Deep-clone fields (pc-relay parity): events are history, never
+  // aliases of live presence/proposal/run/comment state.
+  const seq = ++c.meta.seq;
+  const cloned = JSON.parse(JSON.stringify(fields ?? {}));
+  for (const k of ['presence', 'proposal', 'run', 'comment'])
+    if (cloned[k] && typeof cloned[k] === 'object') {
+      if (cloned[k].seq == null) cloned[k].seq = seq;
+      if (k === 'comment' && !cloned[k].id)
+        cloned[k].id = 'comment-' + seq;
+      if (k === 'proposal' && kind !== 'patch.tray'
+          && cloned[k].decided_seq == null)
+        cloned[k].decided_seq = seq;
+    }
+  const ev = { seq, ts: Date.now(), kind, agent,
+    author: agent, ...cloned };
   c.events.push(ev);
   return ev;
 }

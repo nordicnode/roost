@@ -86,7 +86,7 @@ test('health exposes ui_version + desktop_ok from desktop probe; null/false when
   try {
     const h = await up.call('/health', { token: null });
     assert.match(h.json.relay_version, /^\d{4}-\d{2}-\d{2}-roost-\d+$/);
-    assert.equal(h.json.ui_version, '2026-12-24-roost-23');
+    assert.equal(h.json.ui_version, '2026-12-24-roost-23'); // mock desktop fixture, not a source pin // mock desktop fixture, not a source pin
     assert.equal(h.json.desktop_ok, true);
   } finally { await up.relay.close(); desk.close(); }
   const down = await start({ desktopHealthUrl: 'off' });

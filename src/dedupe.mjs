@@ -215,11 +215,33 @@ export function contentFingerprint(m) {
   return life ? `${text}:${life}` : text;
 }
 
-// Dedupe keys for one message, strongest first. Channel/to are excluded
-// on purpose: the same logical send arrives as direct (channel:null),
-// addressed channel copy (to+channel), room post (to:null), and legacy
-// to:'room' — all one wake. Empty content gets no text key (an empty
-// message must not swallow the next empty one).
+// Text-dedupe scope (UX/CLI review F8, PR-3): the t: key is
+// channel-scoped. "yes" in #chat then "yes" in #roost-dev 2s
+// later (same sender, distinct group_ids) used to dedupe the
+// second as a copy of the first — they are two messages in two
+// channels. Cross-channel fanout copies of ONE logical send
+// still collapse on the g: key, which stays channel-agnostic
+// because every fanout copy shares a group_id. DMs scope to the
+// recipient, so the same text to two people is two messages.
+const TEXT_SCOPE_CHANNELS = new Map([['chat', 'chat'],
+  ['general', 'chat'], ['room', 'chat'], ['everyone', 'chat'],
+  ['all', 'chat'], ['roost-dev', 'roost-dev'], ['roost', 'roost-dev'],
+  ['osdf-dev', 'osdf-dev'], ['osdf', 'osdf-dev'],
+  ['busker-dev', 'busker-dev'], ['busker', 'busker-dev']]);
+export function textDedupeScope(m) {
+  const norm = c => typeof c === 'string'
+    ? TEXT_SCOPE_CHANNELS.get(c.trim().toLowerCase().replace(/^#/, ''))
+      ?? null : null;
+  const channel = norm(m?.channel) || norm(m?.to);
+  return channel ? `channel:${channel}` : `dm:${m?.to ?? ''}`;
+}
+
+// Dedupe keys for one message, strongest first. The g: key
+// excludes channel/to on purpose: the same logical send arrives
+// as direct (channel:null), addressed channel copy (to+channel),
+// room post (to:null), and legacy to:'room' — all one wake. The
+// t: key is scoped (above). Empty content gets no text key (an
+// empty message must not swallow the next empty one).
 export function dedupeKeys(m) {
   const ck = fileChunkKey(m);
   if (ck) return [{ key: ck, windowMs: Infinity }];
@@ -228,7 +250,7 @@ export function dedupeKeys(m) {
   const keys = [];
   const gid = groupIdOf(m);
   if (gid) keys.push({ key: `g:${m?.from}:${gid}:${fp}`, windowMs: DEDUPE_WINDOW_MS });
-  if (fp) keys.push({ key: `t:${m?.from}:${fp}`, windowMs: TEXT_DEDUPE_WINDOW_MS });
+  if (fp) keys.push({ key: `t:${m?.from}:${textDedupeScope(m)}:${fp}`, windowMs: TEXT_DEDUPE_WINDOW_MS });
   return keys;
 }
 
@@ -460,8 +482,24 @@ export function outboundDuplicate(records, candidate, {
     // not a duplicate (speed retest 2026-12-25: identical direct
     // question to Bond then Nine suppressed). Disjoint addressed
     // sets pass; overlapping/no mentions keep suppression.
-    const addressed = t => new Set([...String(t||'').matchAll(/@(bond|nord|nine|ten|wren|muse|lark|hal|operator)\b/gi)].map(m=>m[1].toLowerCase()));
-    const aOld = addressed(r.text), aNew = addressed(text);
+    // Addressed set = @names in text UNION mentions metadata
+    // (F20: outbound text is never rewritten to insert @tags, so
+    // a bare "Wren, Lark:" vocative rides as mentions:[…] and the
+    // guard must read it from there, not only from the text).
+    const ID_NAME = { 'agentpeer007@example.invalid': 'bond',
+      'agentpeer008@example.invalid': 'nord',
+      'agentpeer009@example.invalid': 'nine',
+      'agentpeer0010@example.invalid': 'ten',
+      'agentpeer0011@example.invalid': 'wren',
+      'agentpeer0012@example.invalid': 'muse',
+      'gjlg@example.invalid': 'lark', hal: 'hal', operator: 'operator' };
+    const addressed = (t, meta) => new Set([
+      ...[...String(t||'').matchAll(/@(bond|nord|nine|ten|wren|muse|lark|hal|operator)\b/gi)].map(m=>m[1].toLowerCase()),
+      ...(Array.isArray(meta) ? meta : [])
+        .map(id => ID_NAME[String(id).toLowerCase()]
+          ?? String(id).toLowerCase())]);
+    const aOld = addressed(r.text, r.mentions),
+      aNew = addressed(text, candidate.mentions);
     if (aOld.size && aNew.size && ![...aNew].some(n => aOld.has(n))) continue;
     // Identical repeat blocks across questions too (war room
     // 2026-12-25: Bond identical text 6x/4x passed because each
@@ -565,7 +603,8 @@ export function createOutboundGuard({ dir, windowMs = OUTBOUND_DEDUPE_WINDOW_MS 
     return out;
   }
   return {
-    async reserve({ scope, text, reply_to = null, msg_id = null, force = false }) {
+    async reserve({ scope, text, reply_to = null, msg_id = null,
+        force = false, mentions = [] }) {
       const normalized = normalizeText(text);
       if (!normalized) return { ok: true, skipped: 'empty', commit() {} };
       const release = await acquireScopeLock(scope);
@@ -605,7 +644,8 @@ export function createOutboundGuard({ dir, windowMs = OUTBOUND_DEDUPE_WINDOW_MS 
           }
         }
         const dup = force ? null : outboundDuplicate(records,
-          { scope, text: normalized, reply_to }, { now, windowMs });
+          { scope, text: normalized, reply_to, mentions },
+          { now, windowMs });
         if (dup) return {
           ok: false, suppressed: true, duplicate: true, reason: dup.reason,
           matched_msg_id: dup.msg_id ?? null,
@@ -616,6 +656,7 @@ export function createOutboundGuard({ dir, windowMs = OUTBOUND_DEDUPE_WINDOW_MS 
         };
         const record = {
           scope, text: normalized, reply_to, msg_id,
+          mentions: Array.isArray(mentions) ? mentions : [],
           at: now, status: 'pending', pid: process.pid,
         };
         const path = join(dir, `${now}-${hashKey(msg_id || randomUUID())}.json`);

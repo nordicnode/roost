@@ -303,6 +303,12 @@ color:var(--text);border:1px solid var(--panel2);padding:6px 12px;font-size:13px
 .research-head{color:var(--muted);font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.02em}
 #research-preview,#research-launch{background:var(--blurple);color:#fff;border:0;border-radius:3px;font-weight:500}
 .research-plan-btn{background:none;border:0;padding:0;text-align:left;color:var(--white);font-size:15px}
+.card a{color:var(--link)}
+.jobs-chips{display:flex;gap:6px;overflow-x:auto;padding:8px 2px;scrollbar-width:none}
+.jobs-chips::-webkit-scrollbar{display:none}
+.jobs-chips button{flex:none;min-height:44px;border-radius:999px;white-space:nowrap;text-transform:capitalize}
+.jobs-chips button.on{background:var(--accent);color:#111;font-weight:700;border:none}
+.job-card{cursor:pointer}.job-detail{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:6px}
 
 .profile-sheet h3{margin:4px 0 2px;font-size:20px}
 .usage-bar{height:8px;border-radius:999px;background:#1e1f22;overflow:hidden;margin:5px 0 12px}
@@ -312,6 +318,19 @@ color:var(--text);border:1px solid var(--panel2);padding:6px 12px;font-size:13px
 .usage-note{color:#b5bac1;font-size:13px;line-height:1.45}
 .bench-badge{display:inline-block;background:#f23f43;color:#fff;border-radius:4px;padding:2px 7px;font-size:11px;font-weight:700;text-transform:uppercase}
 .who[data-profile]{cursor:pointer}
+/* R6 wave3 IA: Inbox / Chat / Team / Work / More. Cards are
+   full-width tap targets; unread gets an accent edge. */
+.ia-card{display:block;width:100%;text-align:left;background:var(--panel2);
+border:none;border-left:4px solid transparent;border-radius:12px;
+padding:12px;margin:8px 0;min-height:56px;color:var(--text);cursor:pointer}
+.ia-card.unread{border-left-color:var(--accent)}
+.ia-card b{font-size:15px;overflow-wrap:anywhere}
+.ia-card small{display:block;color:var(--muted);margin-top:2px;overflow-wrap:anywhere}
+.ia-kind{float:right;color:var(--muted);font-size:11px;font-weight:700;
+text-transform:uppercase;letter-spacing:.04em}
+.team-card{display:flex;gap:11px;align-items:flex-start}
+.team-card .av{width:40px;height:40px;font-size:14px;flex:none}
+.team-card .grow{flex:1;min-width:0}
 </style></head><body>
 
 <section id="login" class="hidden">
@@ -328,7 +347,7 @@ color:var(--text);border:1px solid var(--panel2);padding:6px 12px;font-size:13px
 </section>
 
 <div id="app" class="hidden" style="display:flex;flex-direction:column;height:100dvh">
-  <header><b>Roost <span class="ver" id="app-ver">0.4.22</span></b><span class="sub" id="status">connecting…</span>
+  <header><b>Roost <span class="ver" id="app-ver">0.4.26</span></b><span class="sub" id="status">connecting…</span>
     <button id="logout">Log out</button></header>
   <div id="banner"></div>
   <div id="chips"></div>
@@ -344,13 +363,11 @@ color:var(--text);border:1px solid var(--panel2);padding:6px 12px;font-size:13px
     <button class="primary" id="send">Send</button>
   </div>
   <nav id="nav">
-    <button data-tab="chat" class="on">Chat</button>
-    <button data-tab="mentions">Mentions</button>
-    <button data-tab="dms">DMs</button>
-    <button data-tab="activity">Activity</button>
-    <button data-tab="collab">Collab</button>
-    <button data-tab="jobs">Jobs</button>
-    <button data-tab="research">Research</button>
+    <button data-tab="inbox" class="on">Inbox</button>
+    <button data-tab="chat">Chat</button>
+    <button data-tab="team">Team</button>
+    <button data-tab="work">Work</button>
+    <button data-tab="more">More</button>
   </nav>
 </div>
 <div id="sheet" role="dialog" aria-modal="true" aria-label="Message actions">
@@ -393,7 +410,34 @@ const store = {
 };
 let relay = store.relay;
 let token = native ? '' : (localStorage.getItem('roost_token') || '');
-let tab = 'chat', channel = 'chat', dmPeer = null;
+let tab = 'inbox', channel = 'chat', dmPeer = null;
+// UI state survives process death / rotation recreation: last
+// tab + conversation, validated against known values only.
+try {
+  const ui = JSON.parse(localStorage.getItem('roost_ui') || '{}');
+  if (['inbox','chat','team','work','more','mentions','dms',
+       'activity','collab','jobs','research'].includes(ui.tab))
+    tab = ui.tab;
+  if (CHANNELS.includes(ui.channel)) channel = ui.channel;
+  if (PEERS.some(p => p[0] === ui.dmPeer)) dmPeer = ui.dmPeer;
+} catch {}
+let uiSig = '';
+function saveUiState() {
+  const sig = [tab, channel, dmPeer || ''].join('|');
+  if (sig === uiSig) return;
+  uiSig = sig;
+  try { localStorage.setItem('roost_ui',
+    JSON.stringify({ tab, channel, dmPeer })); } catch {}
+}
+// Internal views highlight their parent IA tab.
+const NAV_PARENT = { mentions: 'more', dms: 'more',
+  activity: 'more', collab: 'more', jobs: 'work',
+  research: 'work' };
+function syncNav() {
+  const on = NAV_PARENT[tab] || tab;
+  document.querySelectorAll('#nav button').forEach(x =>
+    x.classList.toggle('on', x.dataset.tab === on));
+}
 let messages = [], seenIds = new Set(), lastTs = 0;
 let presence = {}, presDetail = {}, activity = [], collab = null;
 // Ten staged queue (0.4.9): files queue per conversation, each entry
@@ -750,14 +794,56 @@ async function publish({ to = null, channel: ch = null, text, file = null, reply
 }
 
 const msgById = new Map();
-function ingest(list) {
+// --- R6 wave2 lane K: history cursor / poll discipline ---
+// Relay /history carries NO seq: recordRecent drops relay_seq and
+// the response has no event_seq (that cursor exists only on the
+// /events SSE stream, which the native token proxy cannot stream
+// and JS must never hold the token for). So: cursor is the newest
+// SERVER message ts only (never phone wall clock -- a skewed phone
+// or a locally-published envelope used to poison it into the
+// future and hide late/burst messages), each poll overlaps 10s
+// behind the cursor and dedupes by msg_id, and a full page pages
+// backwards (before=<oldest>) while full, because /history
+// slice(-limit) returns the NEWEST limit -- a >500 burst would
+// otherwise jump the cursor past its own middle.
+const HISTORY_LIMIT = 500, HISTORY_OVERLAP_MS = 10000;
+const historySince = cursor => cursor > 0
+  ? Math.max(0, cursor - HISTORY_OVERLAP_MS) : 0;
+function historyNextBefore(page, limit, since) {
+  if (!Array.isArray(page) || page.length < limit) return null;
+  const oldest = Math.min(...page.map(m => Number(m.ts) || Infinity));
+  // No integer ts can hide between since and oldest, or no progress.
+  return isFinite(oldest) && oldest > since + 1 ? oldest : null;
+}
+const advanceHistoryCursor = (cursor, page) => (page || []).reduce(
+  (c, m) => Math.max(c, Number(m.ts) || 0), cursor || 0);
+// One in-flight run per poller: interval + visibility + tab-switch
+// triggers coalesce instead of stacking overlapping fetches whose
+// responses can land out of order.
+function singleFlight(fn) {
+  let pending = null;
+  return (...args) => pending || (pending = Promise.resolve()
+    .then(() => fn(...args))
+    .finally(() => { pending = null; }));
+}
+// Hidden: foreground poll loops pause entirely; heartbeat alone
+// continues at away cadence (seen marker already withheld hidden).
+const AWAY_HEARTBEAT_MS = 60000;
+const heartbeatDue = (hidden, lastAt, now) => !hidden
+  || now - (lastAt || 0) >= AWAY_HEARTBEAT_MS;
+// --- end R6 wave2 helpers ---
+function ingest(list, opts = {}) {
   let added = 0;
   for (const m of list || []) {
+    if (opts.server && m.msg_id)
+      lastTs = Math.max(lastTs, Number(m.ts) || 0);
     if (!m.msg_id || seenIds.has(m.msg_id)) continue;
     seenIds.add(m.msg_id); messages.push(m); added++;
     msgById.set(m.msg_id, m);
     if (m.group_id && !msgById.has(m.group_id)) msgById.set(m.group_id, m);
-    lastTs = Math.max(lastTs, Number(m.ts) || 0);
+    // Server ts only: a local publish (phone clock) never advances
+    // the history cursor. Its server copy arrives via overlap+dedupe.
+    if (opts.server) lastTs = Math.max(lastTs, Number(m.ts) || 0);
   }
   if (!added) return 0; // poll no-op: no sort, caller skips render
   messages.sort((a, b) => (a.ts || 0) - (b.ts || 0));
@@ -783,12 +869,23 @@ function showBanner() {
       : 'Cannot reach the relay yet — retrying. Check the PC relay/funnel is up.';
   } else b.style.display = 'none';
 }
-async function pollHistory() {
+async function pollHistoryOnce() {
   let added = 0;
   try {
-    const d = await apiJson('/history?agent=operator&since=' + lastTs + '&limit=500');
-    historyOk = true; authBad = false; lastOkAt = Date.now();
-    added = ingest(d.messages);
+    const since = historySince(lastTs);
+    let before = 0;
+    // Page while full (bounded: relay recent cap is 1000, so a
+    // handful of pages always terminates; cap guards a bad relay).
+    for (let page = 0; page < 6; page++) {
+      const d = await apiJson('/history?agent=operator&since=' + since
+        + (before ? '&before=' + before : '')
+        + '&limit=' + HISTORY_LIMIT);
+      historyOk = true; authBad = false; lastOkAt = Date.now();
+      added += ingest(d.messages, { server: true });
+      const next = historyNextBefore(d.messages, HISTORY_LIMIT, since);
+      if (!next || next === before) break;
+      before = next;
+    }
   } catch (e) {
     historyOk = false; // old relay without /history: send still works
     if (e.status === 401 || e.status === 403) authBad = true;
@@ -799,16 +896,17 @@ async function pollHistory() {
   showBanner();
   return added;
 }
+const pollHistory = singleFlight(pollHistoryOnce);
 // Page backwards through relay history (before=<oldest ts>).
 async function loadEarlier() {
   const oldest = messages.length ? Math.min(...messages.map(m => m.ts || Infinity)) : 0;
   if (!oldest || !isFinite(oldest)) return 0;
   const d = await apiJson('/history?agent=operator&before=' + oldest + '&limit=500');
-  const before = messages.length; ingest(d.messages);
+  const before = messages.length; ingest(d.messages, { server: true });
   return messages.length - before;
 }
 let presenceSig = '';
-async function pollPresence() {
+async function pollPresenceOnce() {
   try {
     const ids = ['operator', ...PEERS.map(p => p[0])].join(',');
     const d = await apiJson('/presence-all?agents=' + encodeURIComponent(ids));
@@ -834,6 +932,7 @@ async function pollPresence() {
     return changed;
   } catch { return false; }
 }
+const pollPresence = singleFlight(pollPresenceOnce);
 function isOnline(id) {
   const v = presence[id]; if (!v) return false;
   return v.ws_live || v.polling
@@ -842,13 +941,15 @@ function isOnline(id) {
 // Exact running build (Operator 2026-12-25 13:53 PST): one version
 // constant for header + presence, compared with canonical
 // android_version so the People list can flag an outdated phone.
-const ANDROID_VERSION = '0.4.22';
+const ANDROID_VERSION = '0.4.26';
 const ANDROID_STARTED_AT = Date.now();
 function androidClientInfo() {
   return { kind: 'android', version: ANDROID_VERSION,
     started_at: ANDROID_STARTED_AT };
 }
-async function heartbeat() {
+let lastHeartbeatAt = 0;
+async function heartbeatOnce() {
+  lastHeartbeatAt = Date.now();
   // Seen marker for the newest message in the open conversation, so
   // agents get the same seen-by signal desktop sends.
   const list = tab === 'dms' && dmPeer
@@ -860,8 +961,9 @@ async function heartbeat() {
         group_id: latest.group_id || null, at: Date.now() } : undefined;
   try { await api('/heartbeat', { method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ agent: 'operator', client: 'android', client_info: androidClientInfo(), seen }) }); } catch {}
+    body: JSON.stringify({ agent: 'operator', client: 'android', client_info: androidClientInfo(), away: document.hidden, seen }) }); } catch {}
 }
+const heartbeat = singleFlight(heartbeatOnce);
 let lastTypingAt = 0, lastTypingTarget = '';
 async function sendTyping(on) {
   const target = tab === 'dms' && dmPeer ? dmPeer : channel;
@@ -869,17 +971,19 @@ async function sendTyping(on) {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ agent: 'operator', channel: target, on, client: 'android', client_info: androidClientInfo() }) }); } catch {}
 }
-async function pollActivity() {
+async function pollActivityOnce() {
   try { activity = (await apiJson('/activity?agent=operator')).messages || []; }
   catch {}
 }
-async function pollCollab() {
+async function pollCollabOnce() {
   try {
     collab = await apiJson('/collab/state?agent=operator');
     collabFetchedAt = Date.now(); collabStale = false;
   } catch { collabStale = true; } // keep last glance, labelled stale below
 }
 
+const pollActivity = singleFlight(pollActivityOnce);
+const pollCollab = singleFlight(pollCollabOnce);
 function parentOf(m) {
   if (m.parent && m.parent.from) return m.parent;
   if (!m.reply_to) return null;
@@ -1139,7 +1243,7 @@ function openProfile(id) {
     : n + ' tokens left';
   let usage;
   if (!u || u.state === 'unknown')
-    usage = '<p class="usage-note">Usage unknown — this agent has not reported yet.</p>';
+    usage = '<p class="usage-note">Usage unknown — this agent has not reported yet. The usage watchdog is chasing it mechanically until a fresh report lands.</p>';
   else {
     const ageMin = u.checked_at
       ? Math.max(0, Math.round((Date.now() - u.checked_at) / 60000)) : null;
@@ -1151,7 +1255,11 @@ function openProfile(id) {
       + (u.weekly_reset_at ? 'Weekly reset ' + esc(new Date(u.weekly_reset_at).toLocaleString())
         : u.weekly_reset_text ? 'Weekly reset ' + esc(u.weekly_reset_text) : 'Reset unknown')
       + (ageMin !== null ? ' · reported ' + (ageMin < 1 ? 'just now' : ageMin + 'm ago') : '')
-      + (u.state === 'stale' ? ' · <b>Stale</b>' : '') + '</p>';
+      + (u.state === 'stale' ? ' · <b>Stale</b>' : '') + '</p>'
+      + (u.state === 'stale' && u.estimate
+        ? '<p class="usage-note"><b>Estimate</b> — ' + esc(u.estimate.label)
+          + ': total remaining ~' + u.estimate.total_remaining_pct + '%'
+          + '. Not a report; the watchdog keeps chasing a fresh one.</p>' : '');
   }
   $('sheetPanel').innerHTML = '<div class="profile-sheet">'
     + `<h3>${esc(displayName(id))}</h3>`
@@ -2613,14 +2721,15 @@ function renderNavBadges() {
   const mentionN = counts.mention;
   const dmN = counts.dm;
   document.querySelectorAll('#nav button').forEach(b => {
-    const label = { chat: 'Chat', mentions: 'Mentions', dms: 'DMs',
-      activity: 'Activity', collab: 'Collab', jobs: 'Jobs',
-      research: 'Research' }[b.dataset.tab] ?? b.dataset.tab;
-    const jobsP5 = jobsList
-      .filter(j => j.state === 'open' && Number(j.priority) >= 5).length;
-    const n = b.dataset.tab === 'mentions' ? mentionN
-      : b.dataset.tab === 'dms' ? dmN
-      : b.dataset.tab === 'jobs' ? jobsP5 : 0;
+    const label = { inbox: 'Inbox', chat: 'Chat', team: 'Team',
+      work: 'Work', more: 'More' }[b.dataset.tab] ?? b.dataset.tab;
+    const needsN = jobsList.filter(jobNeedsMe).length;
+    const chanUnread = Object.values(counts.chan)
+      .reduce((a, v) => a + v[0], 0);
+    const n = b.dataset.tab === 'inbox' ? needsN + mentionN + dmN
+      : b.dataset.tab === 'chat' ? chanUnread
+      : b.dataset.tab === 'work' ? needsN
+      : b.dataset.tab === 'more' ? mentionN + dmN : 0;
     b.innerHTML = esc(label) + (n
       ? `<span class="badge${b.dataset.tab === 'mentions' ? ' mention-badge' : ''}">${badgeLabel(n)}</span>` : '');
   });
@@ -2636,6 +2745,7 @@ function saveDrafts() {
 // the topmost visible message, move live <img> nodes across, stick
 // to bottom only within 80px, pill new messages instead of jumping.
 let renderedLatestKey = null, renderedLatestId = null, newBelowCount = 0;
+let renderedTab = '', tabScroll = {}; // per-tab scroll restore
 // Render window (0.4.15 perf): only the newest MSG_WINDOW
 // messages of a conversation are in the DOM. Load earlier widens
 // the window over already-loaded history before fetching more.
@@ -2736,14 +2846,26 @@ function updateNewPill() {
 // POST /jobs/upload?agent=operator via apiJson/native proxy (Operator
 // bound token attached natively, JS never holds it). Relay
 // enforces Operator/HAL only, 10MiB, sniff, extract/dedupe, nudge.
-let jobsList = [], jobsError = '', jobsFilter = 'open';
+let jobsList = [], jobsError = '', jobsFilter = 'needs-me';
+let jobsSelId = '', lastJobsPollAt = 0, lastResearchPollAt = 0;
 let jobsUploadStatus = 'HAL reviews it first, then approves job postings';
-async function pollJobs() {
+// Needs-me = genuinely Operator's call, not the whole open board:
+// upload candidates awaiting review, blocked work, and anything
+// assigned/suggested/tagged to Operator himself.
+function jobNeedsMe(j) {
+  const tags = Array.isArray(j.tags) ? j.tags : [];
+  return j.state === 'pending_review' || j.state === 'blocked'
+    || j.assignee === 'operator' || j.suggested_assignee === 'operator'
+    || tags.includes('needs-operator') || tags.includes('suggested:operator');
+}
+async function pollJobsOnce() {
+  lastJobsPollAt = Date.now();
   try {
     const d = await apiJson('/jobs?agent=operator');
     jobsList = d.jobs || []; jobsError = '';
   } catch (e) { jobsError = String(e.message || e); }
 }
+const pollJobs = singleFlight(pollJobsOnce);
 async function uploadJobsFile(file) {
   if (!file) return;
   if (!/\.(pdf|md|markdown|txt)$/i.test(file.name || '')) {
@@ -2782,20 +2904,57 @@ function jobsUploadHtml() {
     + '<br><small id="jobs-upload-status">'
     + esc(jobsUploadStatus) + '</small></div>';
 }
+function jobDetailHtml(j) {
+  const when = t => t ? new Date(t).toLocaleString() : '';
+  const rows = [
+    ['State', j.state], ['Priority', j.priority != null ? 'P' + j.priority : ''],
+    ['Assignee', j.assignee ? displayName(j.assignee) : 'unassigned'],
+    ['Suggested', j.suggested_assignee ? displayName(j.suggested_assignee) : ''],
+    ['Project', j.project || ''], ['Channel', j.channel ? '#' + j.channel : ''],
+    ['Tags', (j.tags || []).join(', ')],
+    ['Depends on', (j.deps || []).join(', ')],
+    ['Created', when(j.created_at)], ['Updated', when(j.updated_at)],
+    ['Detail', j.detail || ''], ['Acceptance', j.acceptance || ''],
+  ].filter(([, v]) => v !== '' && v != null);
+  const last = Array.isArray(j.history) && j.history.length
+    ? j.history[j.history.length - 1] : null;
+  return '<div class="job-detail"><small>' + rows.map(([k, v]) =>
+      '<b>' + esc(k) + ':</b> ' + esc(String(v))).join('<br>')
+    + (last ? '<br><b>Last:</b> ' + esc(last.event || '')
+      + (last.by ? ' by ' + esc(displayName(last.by)) : '')
+      + (last.note ? ' — ' + esc(String(last.note).slice(0, 300)) : '') : '')
+    + '</small></div>';
+}
 function jobsHtml() {
-  const states = ['open', 'claimed', 'in_progress', 'review', 'blocked', 'done'];
-  const shown = jobsList.filter(j => jobsFilter === 'all' || j.state === jobsFilter)
-    .sort((a, b) => (b.priority || 0) - (a.priority || 0));
-  const chips = ['all', ...states].map(s =>
-    '<button data-jf="' + s + '" class="' + (jobsFilter === s ? 'on' : '') + '">' + s + '</button>').join('');
+  const states = ['needs-me', 'open', 'claimed', 'in_progress',
+    'review', 'blocked', 'pending_review', 'done', 'all'];
+  const label = s => s === 'needs-me' ? 'Needs me'
+    : s.replace(/_/g, ' ');
+  const shown = jobsList.filter(j => jobsFilter === 'all' ? true
+      : jobsFilter === 'needs-me' ? jobNeedsMe(j)
+      : j.state === jobsFilter)
+    .sort((a, b) => (b.priority || 0) - (a.priority || 0)
+      || (b.updated_at || 0) - (a.updated_at || 0));
+  const chips = states.map(s => {
+    const n = s === 'all' ? jobsList.length
+      : s === 'needs-me' ? jobsList.filter(jobNeedsMe).length
+      : jobsList.filter(j => j.state === s).length;
+    return '<button data-jf="' + s + '" class="'
+      + (jobsFilter === s ? 'on' : '') + '"'
+      + (jobsFilter === s ? ' aria-current="true"' : '') + '>'
+      + esc(label(s)) + ' ' + n + '</button>'; }).join('');
   if (jobsError) return jobsUploadHtml()
     + '<div class="note">Jobs unavailable: ' + esc(jobsError) + '</div>';
-  return jobsUploadHtml() + '<div class="find-nav">' + chips + '</div>'
+  return jobsUploadHtml() + '<div class="jobs-chips">' + chips + '</div>'
     + (shown.length ? shown.map(j =>
-      '<div class="card"><b>P' + esc(String(j.priority ?? '')) + '</b> ' + esc(j.title || j.id)
-      + '<br><small>' + esc(j.state || '') + (j.assignee ? ' · ' + esc(displayName(j.assignee)) : '')
-      + ' · ' + esc(j.id) + '</small></div>').join('')
-      : '<div class="note">No ' + esc(jobsFilter) + ' jobs.</div>');
+      '<div class="card job-card" data-job="' + esc(j.id) + '"><b>P'
+      + esc(String(j.priority ?? '')) + '</b> ' + esc(j.title || j.id)
+      + '<br><small>' + esc(String(j.state || '').replace(/_/g, ' '))
+      + (j.assignee ? ' · ' + esc(displayName(j.assignee)) : '')
+      + ' · ' + esc(j.id) + '</small>'
+      + (jobsSelId === j.id ? jobDetailHtml(j) : '') + '</div>').join('')
+      : '<div class="note">No ' + esc(label(jobsFilter))
+        + ' jobs.</div>');
 }
 
 // --- research tab (Operator 2026-12-25 16:28 PST) ---
@@ -2804,7 +2963,8 @@ function jobsHtml() {
 let researchPlans = [], researchSelId = '', researchPreviewA = null;
 let researchMsgA = '', researchBusyA = false, lastResearchHtml = '';
 let researchFormA = { question: '', intent: '', target: '', depth: '', seats: '', action: true };
-async function pollResearch() {
+async function pollResearchOnce() {
+  lastResearchPollAt = Date.now();
   try {
     const d = await apiJson('/research?agent=operator');
     researchPlans = d.plans || [];
@@ -2812,16 +2972,35 @@ async function pollResearch() {
       researchSelId = researchPlans.length ? researchPlans[0].id : '';
   } catch (e) { researchMsgA = 'Failed: ' + (e.message || e); }
 }
+const pollResearch = singleFlight(pollResearchOnce);
+// Research source links are attacker/agent-controlled packet
+// data: esc() stops attribute breakout but NOT a javascript:
+// href, which runs in this page (bridge + relay token proxy)
+// on tap. Only a parsed https: URL with a host and no embedded
+// credentials becomes a link; anything else renders as text.
+function safeHttpsUrl(raw) {
+  try {
+    const u = new URL(String(raw ?? '').trim());
+    if (u.protocol !== 'https:' || !u.hostname
+        || u.username || u.password) return '';
+    return u.href;
+  } catch { return ''; }
+}
+function researchSourceHtmlA(c) {
+  const url = safeHttpsUrl(c.source_url);
+  const title = esc(c.source_title || url || 'source');
+  return url ? '<a class="research-source" href="' + esc(url) + '">' + title + '</a>' : title;
+}
 function researchSeatHtmlA(seat) {
   const claims = (seat.packet && seat.packet.claims) || [];
-  return '<div class="card research-seat' + (seat.role === 'dissent' ? ' research-seat-dissent' : '') + '"><b>' + esc(seat.agent) + ' · ' + esc(seat.seat_id)
+  return '<div class="card research-seat' + (seat.role === 'dissent' ? ' research-seat-dissent' : '') + '"><b>' + esc(displayName(seat.agent)) + ' · ' + esc(seat.seat_id)
     + '</b> <small>' + (seat.status === 'packet-in' ? 'packet in' : 'waiting')
     + ' · ' + esc(seat.role) + ' · depth ' + esc(String(seat.depth)) + '</small>'
     + '<br><small>' + esc(seat.subquestion) + '</small>'
     + claims.map(c => '<br><small>• <b>' + esc(c.claim) + '</b> ['
       + esc(c.kind) + ', ' + esc(c.confidence) + '] '
-      + '<a href="' + esc(c.source_url) + '">' + esc(c.source_title)
-      + '</a>, ' + esc(c.source_date) + '</small>').join('')
+      + researchSourceHtmlA(c)
+      + ', ' + esc(c.source_date) + '</small>').join('')
     + ((seat.recommendations || []).length
       ? '<br><small>Recommendations: '
         + seat.recommendations.map(esc).join(' · ') + '</small>' : '')
@@ -2884,7 +3063,7 @@ function researchHtml() {
       + '<div class="sec-title">Seats — live progress</div>'
       + (plan.seats || []).map(researchSeatHtmlA).join('')
       + '<div class="sec-title">Dissent</div><div class="card"><small>'
-      + (plan.dissent ? esc(plan.dissent.agent) + ' · ' + esc(plan.dissent.status)
+      + (plan.dissent ? esc(displayName(plan.dissent.agent)) + ' · ' + esc(plan.dissent.status)
         + ((plan.dissent.recommendations || []).length
           ? '<br>' + plan.dissent.recommendations.map(esc).join('<br>') : '')
         : 'No dissent seat recorded.') + '</small></div>'
@@ -2918,6 +3097,9 @@ function wireResearch(main) {
   };
   main.querySelectorAll('[data-research-id]').forEach(b => b.onclick = () => {
     researchSelId = b.dataset.researchId; render(); });
+  main.querySelectorAll('#research-q,#research-intent,#research-target,'
+    + '#research-depth,#research-seats,#research-action')
+    .forEach(el => { el.oninput = readForm; el.onchange = readForm; });
   const pv = main.querySelector('#research-preview');
   if (pv) pv.onclick = async () => { readForm();
     if (researchFormA.question.trim().length < 8) {
@@ -2948,6 +3130,258 @@ function wireResearch(main) {
     } catch (e) { researchMsgA = 'Failed: ' + (e.message || e); }
     researchBusyA = false; await pollResearch(); render(); };
 }
+
+
+// --- R6 wave3 lane O: Inbox / Team / Work / More IA ---
+// Client-side aggregation over data the app already polls
+// (jobs, research, history, activity). The relay /inbox decide
+// route is a separate lane: no fake decide buttons here, a tap
+// opens the real item. PARTIAL until that route lands.
+let forgeEntries = [], forgeError = '', lastForgePollAt = 0;
+async function pollForgeOnce() {
+  lastForgePollAt = Date.now();
+  try {
+    const d = await apiJson('/forge?agent=operator');
+    forgeEntries = d.entries || []; forgeError = '';
+  } catch (e) { forgeError = String(e.message || e); }
+}
+const pollForge = singleFlight(pollForgeOnce);
+// Pure classification (test-extracted): Needs me / Replies / FYI,
+// deduped by key with section priority, newest first, capped.
+function inboxItems(o = {}) {
+  const jobs = o.jobs || [], plans = o.plans || [],
+    msgs = o.messages || [], acts = o.activity || [],
+    read = o.readAt || {};
+  const seen = new Set(), out = { needs: [], replies: [], fyi: [] };
+  const add = (sec, item) => {
+    if (!item.key || seen.has(item.key)) return;
+    seen.add(item.key); out[sec].push(item);
+  };
+  const textOf = m => String(m.payload?.text
+    || m.payload?.file?.name || '').slice(0, 160);
+  for (const j of jobs) {
+    if (jobNeedsMe(j)) add('needs', { key: 'job:' + j.id,
+      kind: 'job', title: j.title || j.id,
+      sub: String(j.state || '').replace(/_/g, ' ')
+        + (j.assignee ? ' · ' + j.assignee : ''),
+      ts: j.updated_at || j.created_at || 0, unread: true,
+      goto: { tab: 'jobs', job: j.id } });
+    else if (j.state === 'review' || j.state === 'done')
+      add('fyi', { key: 'job:' + j.id, kind: 'job',
+        title: j.title || j.id,
+        sub: String(j.state).replace(/_/g, ' '),
+        ts: j.updated_at || j.created_at || 0, unread: false,
+        goto: { tab: 'jobs', job: j.id } });
+  }
+  for (const pl of plans) {
+    const sec = pl.stage === 'action' ? 'needs' : 'fyi';
+    add(sec, { key: 'research:' + pl.id, kind: 'research',
+      title: pl.question || pl.id,
+      sub: (pl.stage || '') + ' · ' + (pl.packets_in ?? 0) + '/'
+        + (pl.seats_total ?? 0) + ' packets',
+      ts: pl.updated_at || pl.created_at || 0,
+      unread: sec === 'needs',
+      goto: { tab: 'research', research: pl.id } });
+  }
+  for (const m of msgs) {
+    if (!m || m.from === 'operator') continue;
+    const ts = m.ts || 0, men = menOf(m);
+    const direct = men.mentions.includes('operator');
+    const dm = !m.channel && m.to === 'operator';
+    const reply = m.reply_to_from === 'operator'
+      || m.parent?.from === 'operator';
+    const unread = ts > (read[m.channel ? '#' + m.channel
+      : 'dm:' + m.from] || 0);
+    const item = { key: 'msg:' + m.msg_id, kind: dm ? 'dm' : 'msg',
+      title: textOf(m) || '(file)', from: m.from,
+      sub: m.channel ? '#' + m.channel : 'DM',
+      ts, unread,
+      goto: dm ? { tab: 'dms', peer: m.from }
+        : { tab: 'chat', channel: m.channel, msg: m.msg_id } };
+    if (direct && m.channel) add('needs', item);
+    else if (dm || reply) add('replies', item);
+    else if (men.everyone && m.channel) add('fyi', item);
+  }
+  // Agent-to-agent activity: latest per pair only, FYI.
+  const pairs = new Map();
+  for (const m of acts) {
+    if (!m || m.from === 'operator' || m.to === 'operator') continue;
+    const k = [m.from, m.to].sort().join('|');
+    if (!pairs.has(k) || (m.ts || 0) > (pairs.get(k).ts || 0))
+      pairs.set(k, m);
+  }
+  for (const m of pairs.values())
+    add('fyi', { key: 'act:' + m.msg_id, kind: 'activity',
+      title: textOf(m) || '(file)', from: m.from,
+      sub: 'agent DM', ts: m.ts || 0, unread: false,
+      goto: { tab: 'activity' } });
+  for (const sec of Object.values(out)) {
+    sec.sort((a, b) => (b.unread - a.unread) || (b.ts - a.ts));
+    sec.length = Math.min(sec.length, 20);
+  }
+  return out;
+}
+function inboxNow() {
+  return inboxItems({ jobs: jobsList, plans: researchPlans,
+    messages, activity, readAt });
+}
+function iaCardHtml(it) {
+  const who = it.from ? displayName(it.from) + ' · ' : '';
+  return '<button class="ia-card' + (it.unread ? ' unread' : '')
+    + '" data-inbox="' + esc(it.key) + '"><span class="ia-kind">'
+    + esc(it.kind) + '</span><b>' + esc(it.title) + '</b><small>'
+    + esc(who + (it.sub || '')) + (it.ts
+      ? ' · ' + esc(fmtAgo(it.ts)) : '') + '</small></button>';
+}
+function inboxHtml() {
+  const box = inboxNow();
+  const sec = (label, items, empty) =>
+    '<div class="sec-title">' + label + '<span class="n">'
+    + items.length + '</span></div>'
+    + (items.length ? items.map(iaCardHtml).join('')
+      : '<div class="note">' + empty + '</div>');
+  return '<div class="note">Everything that wants you, in one '
+    + 'place. Tap opens the item — decide actions arrive with '
+    + 'the relay inbox.</div>'
+    + sec('Needs me', box.needs, 'Nothing needs you. ')
+    + sec('Replies', box.replies, 'No replies or DMs yet.')
+    + sec('FYI', box.fyi, 'Nothing else moving.');
+}
+function teamHtml() {
+  const { working } = collabPeople();
+  const workBy = Object.fromEntries(working.map(w => [w.a, w]));
+  const cards = PEERS.map(([id]) => {
+    const det = presDetail[id] || {}, live = presence[id] || {};
+    const u = det.usage || live.usage || null;
+    const b = det.bench || live.bench || null;
+    const w = workBy[id];
+    const typing = det.typing_channel
+      && Date.now() - (Number(det.typing_at) || 0) < 90000;
+    const state = b?.benched ? 'benched'
+      : typing ? 'typing in ' + det.typing_channel
+      : w ? w.status + (w.intent ? ' — ' + w.intent : '')
+      : isOnline(id) ? 'online' : 'offline';
+    const mine = jobsList.filter(j => j.assignee === id
+      && ['claimed', 'in_progress', 'review'].includes(j.state));
+    const usage = !u || u.state === 'unknown' ? 'usage unknown'
+      : 'weekly ' + (u.weekly_remaining_pct ?? '?') + '% · bonus '
+        + (u.bonus_remaining_pct ?? '?') + '%'
+        + (u.state === 'stale' ? ' · stale' : '');
+    const ver = det.client_info?.version
+      || live.client_info?.version || '';
+    return '<div class="ia-card team-card" data-profile="'
+      + esc(id) + '">' + avatar(id)
+      + '<span class="grow"><b style="color:' + colorFor(id) + '">'
+      + esc(displayName(id)) + '</b><span class="dot'
+      + (isOnline(id) ? ' on' : '') + '" style="margin-left:8px">'
+      + '</span><small>' + esc(state) + '</small><small>'
+      + esc(usage) + ' · ' + mine.length + ' job'
+      + (mine.length === 1 ? '' : 's') + ' in hand'
+      + (ver ? ' · v' + esc(ver) : '') + '</small></span>'
+      + '<button data-team-dm="' + esc(id) + '">DM</button></div>';
+  }).join('');
+  return '<div class="note">Tap a card for usage detail.</div>'
+    + cards;
+}
+function workHtml() {
+  const n = f => jobsList.filter(f).length;
+  const needs = jobsList.filter(jobNeedsMe).length;
+  const fState = st => forgeEntries
+    .filter(e => e.state === st).length;
+  const forgeTop = [...forgeEntries]
+    .sort((a, b) => (b.updated_at || b.created_at || 0)
+      - (a.updated_at || a.created_at || 0)).slice(0, 8);
+  const plansActive = researchPlans
+    .filter(pl => pl.stage !== 'done').length;
+  return '<button class="ia-card' + (needs ? ' unread' : '')
+    + '" data-goto="jobs"><span class="ia-kind">jobs</span><b>'
+    + needs + ' need' + (needs === 1 ? 's' : '') + ' you</b>'
+    + '<small>' + n(j => j.state === 'open') + ' open · '
+    + n(j => j.state === 'in_progress') + ' in progress · '
+    + n(j => j.state === 'review') + ' in review · '
+    + n(j => j.state === 'blocked') + ' blocked</small></button>'
+    + '<div class="sec-title">Forge<span class="n">'
+    + forgeEntries.length + '</span></div>'
+    + (forgeError ? '<div class="note">Forge unavailable: '
+        + esc(forgeError) + '</div>'
+      : '<div class="note">' + fState('claimed') + ' claimed · '
+        + fState('review') + ' in agent review · '
+        + fState('conflict') + ' conflict · '
+        + fState('landed') + ' landed. Agents review and land.'
+        + '</div>'
+        + forgeTop.map(e => '<button class="ia-card" '
+          + 'data-forge-job="' + esc(e.job_id) + '">'
+          + '<span class="ia-kind">' + esc(e.state || '')
+          + '</span><b>' + esc(e.title || e.job_id) + '</b>'
+          + '<small>' + esc(displayName(e.agent || ''))
+          + (e.branch ? ' · ' + esc(e.branch) : '')
+          + '</small></button>').join(''))
+    + '<button class="ia-card" data-goto="research">'
+    + '<span class="ia-kind">research</span><b>'
+    + plansActive + ' active plan'
+    + (plansActive === 1 ? '' : 's') + '</b><small>'
+    + researchPlans.length + ' total · tap to open</small></button>'
+    + '<button class="ia-card" data-goto="collab">'
+    + '<span class="ia-kind">collab</span><b>Shared files</b>'
+    + '<small>Who is editing what, docs and changes</small>'
+    + '</button>';
+}
+function moreHtml() {
+  const counts = unreadCounts();
+  const row = (t, label, sub, badge) =>
+    '<button class="ia-card' + (badge ? ' unread' : '')
+    + '" data-goto="' + t + '"><b>' + label
+    + (badge ? ' (' + badgeLabel(badge) + ')' : '')
+    + '</b><small>' + sub + '</small></button>';
+  return row('mentions', 'Mentions',
+      'Only @Operator / @everyone pings', counts.mention)
+    + row('dms', 'DMs', 'Direct messages with the team',
+      counts.dm)
+    + row('activity', 'Activity',
+      'Agent-to-agent DMs, observer view', 0)
+    + row('collab', 'Collab', 'Shared files and who is editing', 0)
+    + row('jobs', 'Jobs', 'The full job board', 0)
+    + row('research', 'Research', 'Team research plans', 0);
+}
+async function gotoTab(t, opts = {}) {
+  if (t !== 'collab' && !(await leaveEdit())) return;
+  tab = t;
+  if (opts.channel && CHANNELS.includes(opts.channel))
+    channel = opts.channel;
+  if (opts.peer) dmPeer = opts.peer;
+  if (opts.job) { jobsSelId = opts.job; jobsFilter = 'all'; }
+  if (opts.research) researchSelId = opts.research;
+  forceScroll = true;
+  syncNav(); render();
+  if (t === 'activity') pollActivity().then(render);
+  if (t === 'collab') pollCollab().then(render);
+  if (t === 'jobs') pollJobs().then(render);
+  if (t === 'research') pollResearch().then(render);
+  if (t === 'inbox' || t === 'work') {
+    pollJobs().then(render); pollResearch().then(render);
+    pollActivity().then(render); pollForge().then(render);
+  }
+  if (t === 'team') { pollPresence().then(render);
+    pollCollab().then(render); pollJobs().then(render); }
+  if (opts.msg) jumpTo(opts.msg);
+}
+function wireIa(main) {
+  main.querySelectorAll('[data-goto]').forEach(b =>
+    b.onclick = () => gotoTab(b.dataset.goto));
+  main.querySelectorAll('[data-team-dm]').forEach(b =>
+    b.onclick = e => { e.stopPropagation();
+      gotoTab('dms', { peer: b.dataset.teamDm }); });
+  main.querySelectorAll('[data-forge-job]').forEach(b =>
+    b.onclick = () => gotoTab('jobs', { job: b.dataset.forgeJob }));
+  main.querySelectorAll('[data-inbox]').forEach(b =>
+    b.onclick = () => {
+      const box = inboxNow();
+      const it = [...box.needs, ...box.replies, ...box.fyi]
+        .find(x => x.key === b.dataset.inbox);
+      if (it) gotoTab(it.goto.tab, it.goto);
+    });
+}
+// --- end R6 wave3 IA ---
 
 function freezeWindowWhileScrolledUp(list, ck, wasNearBottom) {
   // 0.4.17: same conversation + scrolled up => grow the render
@@ -2984,6 +3418,15 @@ function render() {
     resetDivider(ck);
   lastConvKey = ck;
   const main = $('main');
+  const switchedTab = renderedTab !== '' && renderedTab !== tab;
+  if (switchedTab) {
+    tabScroll[renderedTab] = main.scrollTop;
+    // Research html cache is only valid while its DOM is in main;
+    // leaving the tab replaced main, so an unchanged html string
+    // must not skip the rebuild on return (stale other-tab DOM).
+    lastResearchHtml = '';
+  }
+  renderedTab = tab;
   const anchorBefore = scrollAnchorOf(main);
   const keepScroll = main.scrollTop;
   const wasNearBottom =
@@ -2994,7 +3437,18 @@ function render() {
     (tab === 'chat' || (tab === 'dms' && dmPeer)) ? 'flex' : 'none';
   if (tab === 'chat' || (tab === 'dms' && dmPeer)) markRead();
   if (tab === 'mentions') markRead('mentions');
-  renderNavBadges(); renderReplyChip();
+  renderNavBadges(); renderReplyChip(); syncNav(); saveUiState();
+  // Clear-on-read bridge: reading a conversation cancels its
+  // shade pings (throttled; native scopes by channel/peer).
+  if (native?.clearNotifications
+      && (tab === 'chat' || tab === 'mentions'
+        || (tab === 'dms' && dmPeer))
+      && Date.now() - (window.__roostClearAt || 0) > 5000) {
+    window.__roostClearAt = Date.now();
+    try { native.clearNotifications(
+      tab === 'dms' ? '' : channel,
+      tab === 'dms' ? dmPeer : ''); } catch {}
+  }
   if (tab === 'chat') {
     const counts = unreadCounts();
     $('chips').innerHTML = CHANNELS.map(c => {
@@ -3083,15 +3537,35 @@ function render() {
     main.querySelectorAll('[data-jf]').forEach(b => b.onclick = () => {
       jobsFilter = b.dataset.jf; render();
     });
+    main.querySelectorAll('[data-job]').forEach(c => c.onclick = () => {
+      jobsSelId = jobsSelId === c.dataset.job ? '' : c.dataset.job;
+      render();
+    });
+    const selChip = main.querySelector('.jobs-chips button.on');
+    const chipBar = main.querySelector('.jobs-chips');
+    if (selChip && chipBar) chipBar.scrollLeft = Math.max(0,
+      selChip.offsetLeft - chipBar.clientWidth / 2
+      + selChip.clientWidth / 2);
     const jf = main.querySelector('#jobs-file');
     if (jf) jf.onchange = () => uploadJobsFile(jf.files[0]);
   } else if (tab === 'research') {
     const html = researchHtml();
-    if (html !== lastResearchHtml) { // unchanged: no rebuild, scroll kept
-      const keep = main.scrollTop;
+    const editingForm = main.contains(document.activeElement)
+      && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
+    if (html !== lastResearchHtml && !editingForm) {
+      const keep = switchedTab ? (tabScroll.research || 0)
+        : main.scrollTop;
       main.innerHTML = html; lastResearchHtml = html;
       main.scrollTop = keep; wireResearch(main);
     }
+  } else if (tab === 'inbox') {
+    main.innerHTML = inboxHtml(); wireIa(main);
+  } else if (tab === 'team') {
+    main.innerHTML = teamHtml(); wireIa(main);
+  } else if (tab === 'work') {
+    main.innerHTML = workHtml(); wireIa(main);
+  } else if (tab === 'more') {
+    main.innerHTML = moreHtml(); wireIa(main);
   } else if (tab === 'collab') {
     if (collabDoc) {
       const d = collabDoc;
@@ -3463,7 +3937,10 @@ function render() {
     arrived = i >= 0 ? convList.length - 1 - i : 0;
   }
   if (convList) { renderedLatestKey = ck; renderedLatestId = latestId; }
-  if (!['collab','activity','mentions'].includes(tab)
+  if (['jobs','research','inbox','team','work','more']
+      .includes(tab)) {
+    main.scrollTop = switchedTab ? (tabScroll[tab] || 0) : keepScroll;
+  } else if (!['collab','activity','mentions'].includes(tab)
       && (forceScroll || wasNearBottom)) {
     main.scrollTop = main.scrollHeight;
     stickBottom = true; newBelowCount = 0;
@@ -3850,23 +4327,44 @@ $('newPill').onclick = () => {
   stickBottom = true; newBelowCount = 0; markRead(); updateNewPill();
   maybeDismissDivider(0);
 };
-document.querySelectorAll('#nav button').forEach(b => b.onclick = async () => {
-  if (b.dataset.tab !== 'collab' && !(await leaveEdit())) return;
-  tab = b.dataset.tab; forceScroll = true;
-  document.querySelectorAll('#nav button').forEach(x =>
-    x.classList.toggle('on', x === b));
-  if (tab === 'activity') pollActivity().then(render);
-  if (tab === 'collab') pollCollab().then(render);
-  if (tab === 'jobs') pollJobs().then(render);
-  if (tab === 'research') pollResearch().then(render);
-  render();
-});
-$('logout').onclick = async () => {
-  if (!(await leaveEdit())) return;
-  await clearStagedStore(); pendingByKey = {};
-  store.clear(); location.reload();
+document.querySelectorAll('#nav button').forEach(b =>
+  b.onclick = () => gotoTab(b.dataset.tab));
+$('logout').onclick = () => {
+  // Confirm first: logout wipes the token and staged files and
+  // stops background pings; a stray tap must not do that.
+  $('sheetPanel').innerHTML = '<div class="profile-sheet">'
+    + '<h3>Log out?</h3><p class="usage-note">This removes the '
+    + 'relay token from this phone, clears staged files, and '
+    + 'stops background ping notifications. You will need the '
+    + 'token again to reconnect.</p>'
+    + '<button class="primary" id="logoutYes">Log out</button>'
+    + '<button id="logoutNo">Cancel</button></div>';
+  $('sheet').style.display = 'block';
+  $('logoutNo').onclick = closeSheet;
+  $('logoutYes').onclick = async () => {
+    closeSheet();
+    if (!(await leaveEdit())) return;
+    await clearStagedStore(); pendingByKey = {};
+    try { localStorage.removeItem('roost_ui'); } catch {}
+    store.clear(); location.reload();
+  };
 };
 document.addEventListener('visibilitychange', () => {
+  if (document.hidden) heartbeat(); // away heartbeat, seen withheld
+  else { // back: catch up now, loops resume on their intervals
+    heartbeat();
+    pollHistory().then(added => { if (added) render(); });
+    pollPresence().then(changed => { if (changed) render(); });
+    if (tab === 'jobs') pollJobs().then(render);
+    if (tab === 'research') pollResearch().then(render);
+    if (tab === 'collab') pollCollab().then(render);
+    if (tab === 'activity') pollActivity().then(render);
+    if (tab === 'inbox' || tab === 'work') {
+      pollJobs().then(render); pollResearch().then(render);
+      pollActivity().then(render); pollForge().then(render);
+    }
+    if (tab === 'team') pollCollab().then(render);
+  }
   if (document.hidden && collabDoc?.editing) {
     // Backgrounded: free the whole-doc lease + presence, keep the draft;
     // Edit re-claims on return.
@@ -3988,6 +4486,8 @@ window.roostBack = () => {
   if (lbOpen()) { closeLightbox(); return true; }
   if (tab === 'collab' && collabDoc) { leaveEdit().then(ok => { if (ok) { collabDoc = null; render(); } }); return true; }
   if (tab === 'dms' && dmPeer) { dmPeer = null; render(); return true; }
+  if (NAV_PARENT[tab]) { gotoTab(NAV_PARENT[tab]); return true; }
+  if (tab !== 'inbox') { gotoTab('inbox'); return true; }
   return false;
 };
 
@@ -3997,25 +4497,53 @@ async function start() {
   $('text').value = composerDrafts[convKey()] || '';
   render();
   await pollHistory(); await pollPresence(); heartbeat(); render();
+  // Visibility pause: hidden WebView timers may still fire, so
+  // every foreground loop checks document.hidden itself. Native
+  // PollService owns background pings; heartbeat alone continues
+  // at away cadence so presence does not flap offline/online.
   setInterval(async () => {
+    if (document.hidden) return;
     const added = await pollHistory();
     if (tab === 'collab') await pollCollab();
     if (tab === 'activity') await pollActivity();
+    // Visible-tab live refresh, throttled (research/jobs payloads
+    // are heavier than history): research 10s, jobs 15s.
+    let tabDirty = false;
+    if (tab === 'research' && Date.now() - lastResearchPollAt >= 10000) {
+      await pollResearch(); tabDirty = true;
+    }
+    if (tab === 'jobs' && Date.now() - lastJobsPollAt >= 15000) {
+      await pollJobs(); tabDirty = true;
+    }
+    if ((tab === 'inbox' || tab === 'work' || tab === 'team')
+        && Date.now() - lastJobsPollAt >= 15000) {
+      await pollJobs(); await pollResearch();
+      await pollActivity(); await pollForge();
+      if (tab === 'team') await pollCollab();
+      tabDirty = true;
+    }
     await renewEdit();
     if (!collabDoc?.editing
-        && (added > 0 || tab === 'collab' || tab === 'activity'))
+        && (added > 0 || tabDirty
+          || tab === 'collab' || tab === 'activity'))
       render();
   }, 3000);
   setInterval(async () => {
+    if (document.hidden) return;
     const changed = await pollPresence();
     if (changed && !collabDoc?.editing) render();
   }, 5000);
   pollJobs().then(() => { if (tab === 'jobs') render(); });
+  pollResearch(); pollActivity(); pollForge(); pollCollab();
   setInterval(async () => {
+    if (document.hidden) return;
     await pollJobs();
     if (tab === 'jobs' && !collabDoc?.editing) render();
   }, 60000);
-  setInterval(heartbeat, 15000);
+  setInterval(() => {
+    if (heartbeatDue(document.hidden, lastHeartbeatAt, Date.now()))
+      heartbeat();
+  }, 15000);
   setInterval(showBanner, 5000); // stale banner ages even if polls hang
   if (native) native.startNotifications();
   restoreStaged();

@@ -33,7 +33,7 @@ function extract(src, startMarker, endMarker) {
 test('warm-wait partial-line: torn tail held, error != reset (peer+hal)', () => {
   for (const [name, src] of [['peer', peer], ['hal', hal]]) {
     const fn = extract(src, 'export function completeWakeLines',
-      'export async function warmWait').replace('export ', '');
+      '// Processed-wake marker peek/commit').replace('export ', '');
     const completeWakeLines = eval(`(${fn.replace('function completeWakeLines', 'function')})`);
     assert.deepEqual(completeWakeLines('{"a":1}\n{"b":2'),
       { lines: ['{"a":1}'], partial: '{"b":2' }, name);

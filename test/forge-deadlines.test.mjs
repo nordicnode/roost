@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { createForge, FORGE_DEADLINES, forgeSummary }
+import { createForge, FORGE_DEADLINES, forgeSummary, pickForgeReviewer, FORGE_REVIEWER_POOL }
   from '../pc-relay/forge-lite.mjs';
 import { forgeLedgerView, planForgeSync, convergedState }
   from '../pc-relay/forge-jobs-convergence.mjs';
@@ -438,4 +438,68 @@ test('relay: sweep route HAL-only, expiry reopens job, reassign claims fresh', a
     job = (await call('HAL', 'GET', `/jobs/${seed.id}`)).json.job;
     assert.equal(job.assignee, NORD);
   } finally { await relay.close(); }
+});
+
+test('submit auto-assigns least-loaded non-author agent, never Operator; HAL only if no peer', () => {
+  assert.ok(!FORGE_REVIEWER_POOL.includes('Operator'));
+  assert.equal(pickForgeReviewer({ pool: ['Operator', 'Bond', 'HAL'],
+    author: 'Bond', entries: [] }), 'HAL');
+  assert.equal(pickForgeReviewer({ pool: ['Operator', 'HAL', 'Nord'],
+    author: 'Bond', entries: [] }), 'Nord');
+  const { forge } = setup();
+  const mk = (id, agent) => {
+    const c = forge.claim({ jobId: id, agent, scopes: ['src/**'], epoch: 1 });
+    forge.pushPatch({ jobId: id, agent, epoch: 1,
+      fenceToken: c.json.fence_token,
+      patch: patchFor(`src/${id}.txt`, id), message: id });
+    return forge.submit({ jobId: id, agent, epoch: 1,
+      fenceToken: c.json.fence_token,
+      reviewers: ['Operator', 'Bond', 'Nord', 'Nine', 'HAL'] });
+  };
+  const a = mk('job-assign-a', 'Bond');
+  assert.equal(a.json.entry.assigned_reviewer, 'Nord');
+  assert.equal(a.json.reviewer_notify, true);
+  const b = mk('job-assign-b', 'Bond');
+  assert.equal(b.json.entry.assigned_reviewer, 'Nine',
+    'least-loaded spreads sequential submits');
+  const sum = forge.status().json.summary;
+  assert.equal(sum.review, 2);
+  assert.equal(sum.review_assigned, 2);
+  assert.equal(sum.review_unassigned, 0);
+  // Explicit Operator reviewer is refused as a pool choice and replaced;
+  // Operator cannot verdict either.
+  const c2 = forge.claim({ jobId: 'job-assign-c', agent: 'Nord',
+    scopes: ['src/**'], epoch: 1 });
+  forge.pushPatch({ jobId: 'job-assign-c', agent: 'Nord', epoch: 1,
+    fenceToken: c2.json.fence_token,
+    patch: patchFor('src/c.txt', 'c'), message: 'c' });
+  const sub = forge.submit({ jobId: 'job-assign-c', agent: 'Nord',
+    epoch: 1, fenceToken: c2.json.fence_token, reviewer: 'Operator',
+    reviewers: ['Operator', 'Bond', 'Nord', 'HAL'] });
+  assert.equal(sub.json.entry.assigned_reviewer, 'Bond');
+  assert.equal(forge.review({ jobId: 'job-assign-c', reviewer: 'Operator',
+    verdict: 'approve' }).status, 403);
+});
+
+test('sweep backfills unassigned review immediately (not only overdue)', () => {
+  const { forge } = setup();
+  const c = forge.claim({ jobId: 'job-backfill', agent: 'Lark',
+    scopes: ['src/**'], epoch: 1 });
+  forge.pushPatch({ jobId: 'job-backfill', agent: 'Lark', epoch: 1,
+    fenceToken: c.json.fence_token,
+    patch: patchFor('src/b.txt', 'b'), message: 'b' });
+  // Legacy/author-only pool leaves it unassigned (pre-fix state).
+  const sub = forge.submit({ jobId: 'job-backfill', agent: 'Lark',
+    epoch: 1, fenceToken: c.json.fence_token, reviewers: ['Lark', 'Operator'] });
+  assert.equal(sub.json.entry.assigned_reviewer, null);
+  assert.equal(forge.status().json.summary.review_unassigned, 1);
+  const sweep = forge.sweepDeadlines(
+    { reviewers: ['Operator', 'Bond', 'Lark', 'HAL'] }).json;
+  const act = sweep.actions.find(a => a.type === 'review_assigned');
+  assert.equal(act.to_reviewer, 'Bond');
+  assert.ok(sweep.escalations.some(e => e.agent === 'Bond'
+    && e.kind === 'forge_review_assigned'
+    && /verdict due/.test(e.text)));
+  assert.equal(entryOf(forge, 'job-backfill').assigned_reviewer, 'Bond');
+  assert.equal(forge.status().json.summary.review_unassigned, 0);
 });

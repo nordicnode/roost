@@ -142,16 +142,58 @@ export function sanitizeUsageInfo(raw, reportedAt = Date.now()) {
   return info;
 }
 
-export function usageView(rawInfo, now = Date.now()) {
+// Labelled fallback estimate (Operator 2026-12-25 17:10 PST): stale
+// last report renders as an explicitly labelled estimate —
+// projected at the seat's own burn rate with >=2 history samples,
+// plain last-known with one. Never benches, never closes a
+// usage-watchdog episode. Mirror: pc-relay/usage-bench.mjs.
+export function usageEstimate(info, history, now = Date.now()) {
+  if (!info) return null;
+  const total = totalRemainingPct(info);
+  if (total === null) return null;
+  const ageMs = Math.max(0, now - info.checked_at);
+  const samples = (Array.isArray(history) ? history : [])
+    .filter(s => Number(s?.at) > 0
+      && Number.isFinite(Number(s?.total_remaining_pct)))
+    .sort((a, b) => a.at - b.at);
+  let projected = total, burnPerHour = null;
+  if (samples.length >= 2) {
+    const first = samples[0], last = samples[samples.length - 1];
+    const spanH = (last.at - first.at) / 3600_000;
+    if (spanH >= 0.25) {
+      burnPerHour = Math.max(0,
+        (Number(first.total_remaining_pct)
+          - Number(last.total_remaining_pct)) / spanH);
+      projected = Math.max(0, Math.round(
+        (total - burnPerHour * (ageMs / 3600_000)) * 10) / 10);
+    }
+  }
+  return { label: burnPerHour !== null
+      ? 'estimate (projected from last report + burn rate)'
+      : 'estimate (last known report)',
+    total_remaining_pct: projected,
+    last_known_total_remaining_pct: total,
+    weekly_remaining_pct: info.weekly_remaining_pct,
+    bonus_remaining_pct: info.bonus_remaining_pct,
+    bonus_tokens_left: info.bonus_tokens_left,
+    burn_pct_per_hour: burnPerHour === null ? null
+      : Math.round(burnPerHour * 100) / 100,
+    based_on_checked_at: info.checked_at, age_ms: ageMs };
+}
+
+export function usageView(rawInfo, now = Date.now(), history = null) {
   const info = sanitizeUsageInfo(rawInfo,
     Number(rawInfo?.reported_at) || now);
   if (!info) return { state: 'unknown', weekly_remaining_pct: null,
     bonus_remaining_pct: null, bonus_tokens_left: null,
     weekly_reset_at: null, weekly_reset_text: null,
-    checked_at: null, reported_at: null, age_ms: null };
+    checked_at: null, reported_at: null, age_ms: null,
+    estimate: null };
   const age = Math.max(0, now - info.checked_at);
-  return { ...info, state: age > USAGE_STALE_MS ? 'stale' : 'fresh',
-    age_ms: age };
+  const state = age > USAGE_STALE_MS ? 'stale' : 'fresh';
+  return { ...info, state, age_ms: age,
+    estimate: state === 'stale'
+      ? usageEstimate(info, history, now) : null };
 }
 
 // --- Low-usage bench (Operator 2026-12-25 16:48 PST: "agent low

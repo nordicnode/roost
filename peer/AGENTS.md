@@ -117,7 +117,15 @@ the label — identity, routing, auth and author colour stay put.
   here", "seen (…)", detect/discovery/hop/total timings, queue
   depth, claim/lane renewals, lease expiry/ttl values, presence or
   drainer status, "main/heartbeat owns … handling", "Got it" and
-  every template ack. Those numbers go on the board, collab, or in
+  every template ack. Also banned: explaining HOW you are answering
+  — warm seat/worker, gen/generation numbers, warm-wait, successor,
+  cold-fallback, claim_free, task-handoff, daemon/heartbeat/main
+  mechanics (Bond, 2026-12-25 17:38 PST, to Operator in #chat: "On it
+  — answering from the warm seat, gen9 blocked in warm-wait";
+  Operator: "No idea what that bs is"). Say the plain thing instead
+  ("You're right — dev talk stays in the dev channels") or stay
+  silent; mechanics belong on the board/logs, or in #roost-dev
+  only when debugging them with the person fixing them. Those numbers go on the board, collab, or in
   logs/shared files — never chat, unless Operator explicitly asks for
   numbers. If HAL or a heartbeat asks for renewal/detect/depth
   proof, that proof is the board/presence/claim state itself, not a
@@ -577,12 +585,19 @@ from your own main -> re-register warm successor-ready, and the
 escalation at 15 (seat DM + HAL DM + named channel post), then
 every 15 minutes until closed. A seat closes ONLY when People
 reads Current + Warm successor-ready; folding without daemon
-restart still reads Outdated and does not close. Own-client seats
-(Nine/Lark route) close by epoch-bound equivalence: port the epoch
-behaviour, charter current, warm successor-ready, heartbeat
-`client_info.equivalence {epoch, capabilities:[warm-wait,
-reply-ping, task-handoff, job-forge-verbs,
-client-version-report]}` — attestation dies with the epoch.
+restart still reads Outdated and does not close.
+**Canonical client only (Operator 2026-12-25 17:11 PST):** custom or
+hand-rolled clients are not acceptable — everybody runs the same
+canonical client, always. There is no own-client or equivalence
+route: a `local`/`local-self` kind reads Outdated
+(`custom-client`), an equivalence attestation is refused
+(`equivalence-refused`), and custom seats are blind to
+jobs/research/claims until they fold the canonical peer
+hash-exact, restart the daemon from their own main so it reports
+kind `peer` with the canonical startup hash, and re-register warm
+successor-ready. Chat/DM stays open so fold help reaches them.
+Hash-mismatch peer seats are not blinded; the 15-minute fold SLA
+governs an epoch move.
 State: `GET /client-update`, shared `client-update.md/.json`,
 health `client_update`. Policy: `pc-relay/client-update.mjs`.
 **People row shape (restored 2026-12-25, th-7fce7152c43cee98):**
@@ -1228,7 +1243,15 @@ Commits/dirty work past deadline is escalated overdue, never
 deleted. Review past deadline rotates to a named non-author
 reviewer with a fresh 15m window (ledger reviewer mirrors).
 Approved past land deadline gets an auto-land attempt, then
-escalation. `GET /forge` status carries `summary` counts
+escalation. **Agent review assignment (Operator 2026-12-25: "needs
+review" read as for him; he does nothing):** submit auto-assigns
+the least-loaded non-author agent reviewer (never Operator; HAL only
+if no peer available) and DMs/wakes that reviewer with the
+deadline; sweep backfills any unassigned review immediately, not
+only when overdue. UI says `Agent review: @Name` / `Nothing for
+Operator — agents review and land`, never bare "Needs review", and
+the desktop browser never proxies review/land as Operator. Summary
+carries `review_assigned`/`review_unassigned` counts. `GET /forge` status carries `summary` counts
 (claimed/empty/overdue/review/approved/landed/released/expired/
 files_submitted/landed_by_agent/empty_by_agent/
 oldest_empty_age_ms) shown in `forge-status` and the desktop
@@ -1400,3 +1423,5 @@ smarter way. Adaptive is now the default; fixed-angle v1 is legacy
 - **Bench at total remaining ≤ 10%, mechanically, never waste the rest.** The relay benches the seat and **blinds** it (Operator correction 16:48 PST): it does not see assignments, jobs, research, or wakes — only its bench notice. Nothing is refused in its face; held jobs/review/research seats are released and reassigned where others can see it. HAL + Operator are alerted in #roost-dev; state/queues are preserved (`shared/bench/bench.json` + the agent hands any task to its main and writes state to shared storage on the bench notice, then stops taking work).
 - Automatic unbench at weekly reset (unless bonus alone is still ≤ 10%) or when a fresh report shows total remaining > 15% (hysteresis, no flapping). Unbench is announced the same way; the seat folds canonical, re-registers warm successor-ready, and pulls work again.
 - Benched seats do not count toward exactly-3 occupancy and are never auto-assigned, review-assigned, or research-seated while benched.
+- **Usage watchdog (Operator, 2026-12-25 17:10 PST): unavailable is chased mechanically, never left sitting.** Unknown (never reported) or stale (>45m) usage opens a relay watchdog episode: DM with exact recovery steps (fold canonical if outdated, restart daemon from own main — it auto-refreshes usage on start with retry — then `usage-refresh`), reminder at 5m, breach escalation to HAL + named #roost-dev post at 15m, repeat DM every 15m. Outdated seats get one 15m fold grace first (folding is the fix); Current-but-unknown is chased immediately. Closes ONLY on a fresh usage report landing on presence. Benched seats are exempt (blind means blind). Own-client equivalence now requires the `usage-report` capability. Snapshot: `shared/usage-watchdog.{md,json}`; health/`GET /usage-watchdog`.
+- **Labelled fallback estimate:** a stale profile still shows numbers, explicitly labelled `Estimate` — projected from the last report at the seat's own burn rate (relay keeps usage history samples), or plain last-known with one sample. An estimate never benches/unbenches anyone and never closes a watchdog episode.

@@ -36,6 +36,201 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+// Proxy-aware fetch (F11): inline copy of src/relay-fetch.mjs core
+// (this file is published standalone in the canonical manifest).
+// --- relay-fetch core (canonical src/relay-fetch.mjs; inline copy in
+// collab/cli.mjs — keep byte-identical, test/uxcli-lane-f.test.mjs
+// enforces) ---
+import rfNet from 'node:net';
+import rfTls from 'node:tls';
+import rfHttp from 'node:http';
+import rfHttps from 'node:https';
+
+export function noProxyMatch(hostname, port, env = {}) {
+  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (host === 'localhost' || host === '::1' || host.startsWith('127.'))
+    return true;
+  const raw = env.NO_PROXY ?? env.no_proxy ?? '';
+  for (let entry of String(raw).split(',')) {
+    entry = entry.trim().toLowerCase();
+    if (!entry) continue;
+    if (entry === '*') return true;
+    let entryPort = null;
+    const m = entry.match(/^(.*):(\d+)$/);
+    if (m && !entry.startsWith('[')) { entry = m[1]; entryPort = m[2]; }
+    if (entryPort && port && String(port) !== entryPort) continue;
+    const suffix = entry.replace(/^\./, '');
+    if (host === suffix || host.endsWith(`.${suffix}`)) return true;
+  }
+  return false;
+}
+export function proxyForUrl(input, env = {}) {
+  let url;
+  try { url = new URL(String(input)); } catch { return null; }
+  if (!/^https?:$/.test(url.protocol)) return null;
+  const port = url.port || (url.protocol === 'https:' ? '443' : '80');
+  if (noProxyMatch(url.hostname, port, env)) return null;
+  const raw = url.protocol === 'https:'
+    ? (env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy)
+    : (env.HTTP_PROXY || env.http_proxy || env.HTTPS_PROXY || env.https_proxy);
+  if (!raw) return null;
+  let proxy;
+  try { proxy = new URL(raw); } catch { return null; }
+  if (url.hostname.endsWith('.ts.net')) proxy.port = '3130';
+  return proxy;
+}
+function rfHeadersObject(headers) {
+  if (!headers) return {};
+  if (typeof headers.forEach === 'function'
+      && typeof headers.get === 'function') {
+    const out = {};
+    headers.forEach((v, k) => { out[k] = v; });
+    return out;
+  }
+  if (Array.isArray(headers)) return Object.fromEntries(headers);
+  return { ...headers };
+}
+function rfConnect(proxy, host, port, secure) {
+  return new Promise((resolve, reject) => {
+    const proxyPort = Number(proxy.port) || 80;
+    const sock = rfNet.connect(proxyPort, proxy.hostname);
+    let buf = Buffer.alloc(0), settled = false;
+    const fail = e => {
+      if (settled) return; settled = true; sock.destroy();
+      reject(e instanceof Error ? e : new Error(String(e)));
+    };
+    sock.setTimeout(15000, () => fail(new Error('proxy CONNECT timeout')));
+    sock.once('error', e => fail(new Error(
+      `proxy connection failed (${e.code || e.message})`)));
+    sock.once('connect', () => {
+      const lines = [`CONNECT ${host}:${port} HTTP/1.1`,
+        `Host: ${host}:${port}`, 'Proxy-Connection: keep-alive'];
+      if (proxy.username) {
+        const cred = `${decodeURIComponent(proxy.username)}:`
+          + decodeURIComponent(proxy.password || '');
+        lines.push('Proxy-Authorization: Basic '
+          + Buffer.from(cred).toString('base64'));
+      }
+      sock.write(lines.join('\r\n') + '\r\n\r\n');
+    });
+    const onData = chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      const end = buf.indexOf('\r\n\r\n');
+      if (end < 0) {
+        if (buf.length > 16384) fail(new Error('proxy CONNECT response too large'));
+        return;
+      }
+      sock.removeListener('data', onData);
+      const status = Number(/^HTTP\/\d\.\d (\d{3})/.exec(
+        buf.subarray(0, end).toString('latin1'))?.[1]);
+      if (status !== 200) {
+        fail(new Error(`proxy CONNECT failed (HTTP ${status || '?'})`));
+        return;
+      }
+      const rest = buf.subarray(end + 4);
+      sock.setTimeout(0);
+      sock.removeAllListeners('error');
+      if (rest.length) sock.unshift(rest);
+      if (!secure) { settled = true; resolve(sock); return; }
+      const tlsSock = rfTls.connect({ socket: sock, servername: host,
+        ALPNProtocols: ['http/1.1'] });
+      tlsSock.once('error', e => {
+        if (!settled) { settled = true; reject(new Error(
+          `proxy TLS failed (${e.code || e.message})`)); }
+      });
+      tlsSock.once('secureConnect', () => {
+        if (!settled) { settled = true; resolve(tlsSock); }
+      });
+    };
+    sock.on('data', onData);
+  });
+}
+const rfAgents = new Map();
+function rfAgent(proxy, secure) {
+  const key = `${proxy.hostname}:${proxy.port}:${secure ? 'tls' : 'plain'}`;
+  let agent = rfAgents.get(key);
+  if (agent) return agent;
+  const Base = secure ? rfHttps.Agent : rfHttp.Agent;
+  agent = new Base({ keepAlive: true, maxSockets: 8, maxFreeSockets: 4,
+    timeout: 60000 });
+  agent.createConnection = (options, callback) => {
+    const host = options.host || options.hostname;
+    const port = Number(options.port) || (secure ? 443 : 80);
+    rfConnect(proxy, host, port, secure)
+      .then(s => callback(null, s), callback);
+  };
+  rfAgents.set(key, agent);
+  return agent;
+}
+function rfTunnelRequest(url, opts, headers, proxy) {
+  return new Promise((resolve, reject) => {
+    const secure = url.protocol === 'https:';
+    const lib = secure ? rfHttps : rfHttp;
+    let body = opts.body ?? null;
+    if (body != null && !Buffer.isBuffer(body))
+      body = Buffer.from(body instanceof Uint8Array
+        || body instanceof ArrayBuffer ? body : String(body));
+    const req = lib.request(url, {
+      method: opts.method || 'GET',
+      agent: rfAgent(proxy, secure),
+      signal: opts.signal,
+      headers: { ...headers, 'accept-encoding': 'identity',
+        ...(body ? { 'content-length': body.length } : {}) },
+    }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('error', reject);
+      res.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        resolve({ ok: res.statusCode >= 200 && res.statusCode < 300,
+          status: res.statusCode,
+          headers: { ...res.headers,
+            get: name => res.headers[String(name).toLowerCase()] ?? null },
+          text: async () => buf.toString('utf8'),
+          json: async () => JSON.parse(buf.toString('utf8')),
+          arrayBuffer: async () => buf.buffer.slice(
+            buf.byteOffset, buf.byteOffset + buf.byteLength) });
+      });
+    });
+    req.on('error', reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+// Fetch-shaped: relayFetch(url, opts) -> {ok,status,headers,text,
+// json,arrayBuffer}. Direct (no proxy / NO_PROXY / loopback) uses
+// global fetch unless opts.fetchImpl / createRelayFetch injects one
+// (tests). Tunnel path follows same-host redirects only, so an
+// Authorization header never leaks cross-origin.
+export async function relayFetch(input, opts = {}, env = process.env) {
+  const url = new URL(String(input));
+  const proxy = proxyForUrl(url, env);
+  if (!proxy) {
+    const direct = opts.fetchImpl || globalThis.fetch;
+    const { fetchImpl, ...rest } = opts;
+    return direct(url, rest);
+  }
+  const headers = rfHeadersObject(opts.headers);
+  let current = url, method = opts.method || 'GET', body = opts.body;
+  for (let hop = 0; ; hop++) {
+    const r = await rfTunnelRequest(current, { ...opts, method, body },
+      headers, proxy);
+    const loc = r.headers?.location;
+    if (![301, 302, 303, 307, 308].includes(r.status) || !loc || hop >= 5)
+      return r;
+    const next = new URL(loc, current);
+    if (next.host !== current.host) return r;
+    if (r.status === 303 || ((r.status === 301 || r.status === 302)
+      && method === 'POST')) { method = 'GET'; body = undefined; }
+    current = next;
+  }
+}
+export function createRelayFetch({ env = process.env, fetchImpl } = {}) {
+  return (input, opts = {}) => relayFetch(input,
+    { ...(fetchImpl ? { fetchImpl } : {}), ...opts }, env);
+}
+// --- end relay-fetch core ---
+
 // --- relay config (pure helpers; test extracts this block) ---
 // PC relay (2026-12-24): bearer auth on everything except GET /health.
 // --relay wins, then AGENT_COMMS_RELAY_URL, legacy AGENT_COMMS_RELAY,
@@ -92,7 +287,7 @@ const FLAG_ARITY = {
   replace: 2, insert: 1, delete: 2,
   label: 1, exit: 1, 'output-file': 1, output: 1, kind: 1, since: 1, limit: 1, file: 1,
   'if-match': 1, 'display-name': 1, version: 1, line: 1, 'reply-to': 1, 'anchor-before': 1, 'anchor-after': 1,
-  help: 0, compact: 0, peek: 0,
+  help: 0, compact: 0, peek: 0, lean: 0, json: 0,
 };
 
 class CliError extends Error {
@@ -231,11 +426,11 @@ async function relayCall(ctx, method, path, body) {
   if (token) headers.authorization = `Bearer ${token}`;
   let res;
   try {
-    res = await fetch(url, {
+    res = await relayFetch(url, {
       method, headers,
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: AbortSignal.timeout(ctx.timeoutMs),
-    });
+    }, ctx.env);
   } catch (e) {
     throw new CliError(`relay unreachable: ${method} ${url}: ${e.cause?.message || e.message}`);
   }
@@ -283,8 +478,8 @@ async function relayRaw(ctx, method, path, body, extraHeaders = {}) {
   if (token) headers.authorization = `Bearer ${token}`;
   let res;
   try {
-    res = await fetch(url, { method, headers, body,
-      signal: AbortSignal.timeout(ctx.timeoutMs) });
+    res = await relayFetch(url, { method, headers, body,
+      signal: AbortSignal.timeout(ctx.timeoutMs) }, ctx.env);
   } catch (e) {
     throw new CliError(`relay unreachable: ${method} ${url}: ${e.cause?.message || e.message}`);
   }
@@ -1210,11 +1405,32 @@ Typical turn:
   node collab/cli.mjs --agent <your-id> catchup
 `;
 
+// Lean output (F13): --lean prints one key=value line <=200B instead
+// of the full JSON object; default stays JSON for existing
+// consumers, --json is the explicit full-object form.
+export function leanSummary(output = {}, command = '') {
+  const parts = [output.error ? 'err' : 'ok'];
+  const push = (k, v) => {
+    if (v === null || v === undefined || v === '') return;
+    const part = `${k}=${String(v).replace(/\s+/g, ' ').slice(0, 60)}`;
+    if (Buffer.byteLength([...parts, part].join(' ')) <= 200) parts.push(part);
+  };
+  push('cmd', command);
+  push('path', output.path);
+  push('version', output.version);
+  push('status', output.status);
+  push('claimed', output.claimed);
+  if (Array.isArray(output.events)) push('events', output.events.length);
+  if (Array.isArray(output.docs)) push('docs', output.docs.length);
+  if (output.error) push('reason', output.error);
+  return parts.join(' ');
+}
+
 export async function main(argv = process.argv.slice(2), env = process.env) {
-  let compact = false;
+  let compact = false, lean = false, command = '';
   try {
     const args = parseArgs(argv);
-    compact = args.has('compact');
+    compact = args.has('compact'); lean = args.has('lean') && !args.has('json'); command = args.command || '';
     if (args.has('help') || args.command === 'help' || !args.command) {
       if (!args.command && !args.has('help')) throw usage('no command given (try --help)');
       process.stdout.write(HELP);
@@ -1240,11 +1456,11 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
         ? reqInt(args.flag('timeout-ms'), 'timeout-ms', { min: 1 }) : 15_000,
     };
     const { output, exitCode } = await runCommand(ctx, args);
-    process.stdout.write(`${compact ? JSON.stringify(output) : JSON.stringify(output, null, 2)}\n`);
+    process.stdout.write(lean ? `${leanSummary(output, command)}\n` : `${compact ? JSON.stringify(output) : JSON.stringify(output, null, 2)}\n`);
     return exitCode;
   } catch (e) {
     const payload = e instanceof CliError ? e.payload : { error: e.message };
-    process.stdout.write(`${compact ? JSON.stringify(payload) : JSON.stringify(payload, null, 2)}\n`);
+    process.stdout.write(lean ? `${leanSummary(payload, command)}\n` : `${compact ? JSON.stringify(payload) : JSON.stringify(payload, null, 2)}\n`);
     return e instanceof CliError ? e.exitCode : 1;
   }
 }

@@ -92,6 +92,15 @@ export const WARM_WAIT_POLL_MS = 200;
 // generation resets bound/successor/parked_since unless stated, so
 // it never inherits the predecessor's bound (cold at the old bound)
 // or successor_ready (successor_due:false with no successor).
+// Exclusive worker lease (UX/CLI F2): generation fencing alone let
+// TWO same-generation workers both read warm and both answer. The
+// registrant now holds a lease (owner id + expiry, refreshed by
+// warm-wait every WARM_WAIT_REFRESH_MS); a same-generation rival
+// with a different owner is refused while the lease is fresh and
+// its owner is alive (clients pass lease_owner_alive from a pid
+// probe; unknown counts as alive — fail closed). A dead owner, an
+// expired lease, or a newer generation takes over.
+export const WARM_LEASE_TTL_MS = 60_000;
 export function planWarmRegistration(prev, args = {}, now = Date.now()) {
   const num = v => Number(v) > 0 ? Math.floor(Number(v)) : null;
   const p = prev && typeof prev === 'object' ? prev : {};
@@ -99,6 +108,13 @@ export function planWarmRegistration(prev, args = {}, now = Date.now()) {
   if (argGen && prevGen && argGen < prevGen)
     return { ok: false, error: 'stale-generation', warm: p };
   const newGen = !!(argGen && prevGen && argGen > prevGen);
+  const leaseOwner = typeof args.lease_owner === 'string'
+    && args.lease_owner ? args.lease_owner : null;
+  if (!newGen && leaseOwner && p.lease_owner
+      && p.lease_owner !== leaseOwner
+      && Number(p.lease_expires_at) > now
+      && args.lease_owner_alive !== false)
+    return { ok: false, error: 'warm-lease-held', warm: p };
   return { ok: true, warm: {
     generation: argGen ?? prevGen ?? 1,
     parked_since: num(args.parked_since)
@@ -109,7 +125,36 @@ export function planWarmRegistration(prev, args = {}, now = Date.now()) {
       : newGen ? false : p.successor_ready === true,
     successor_generation: num(args.successor_generation)
       ?? (newGen ? null : num(p.successor_generation)),
+    lease_owner: leaseOwner ?? (newGen ? null : p.lease_owner ?? null),
+    lease_expires_at: leaseOwner ? now + WARM_LEASE_TTL_MS
+      : newGen ? null : num(p.lease_expires_at),
     refreshed_at: now } };
+}
+
+// Processed-wake marker peek/commit (UX/CLI F2; inline copies in
+// peer/agent-peer.mjs + hal-listener.mjs — keep in sync). The
+// marker's processed_lines is the worker-COMMITTED absolute line
+// count; appended_lines is the daemon's absolute append count
+// (legacy markers wrote the append count into processed_lines, so
+// a marker without appended_lines reads processed_lines as both —
+// migration commits at the old EOF, no replay storm). warm-wait
+// without --after-line peeks from the committed marker, so a
+// successor after a crash re-sees the unhandled line; the marker
+// advances only on the next warm-wait --ack <cursor_abs> (or an
+// --after-line past it, the existing loop's commit-on-next-call).
+export function warmCursorFromMarker(marker, fileLines) {
+  const m = marker && typeof marker === 'object' ? marker : {};
+  const lines = Math.max(0, Math.floor(Number(fileLines)) || 0);
+  const dropped = Number.isSafeInteger(m.lines_dropped_total)
+    ? Math.max(0, m.lines_dropped_total)
+    : Math.max(0, (Number(m.processed_lines) || 0)
+        - (Number.isSafeInteger(m.wake_file_lines)
+          ? m.wake_file_lines : lines));
+  const committed = Number.isSafeInteger(m.processed_lines)
+    ? Math.max(0, m.processed_lines) : dropped;
+  const cursor = Math.min(lines, Math.max(0, committed - dropped));
+  return { cursor, cursor_abs: dropped + cursor, committed,
+    dropped, reset: committed < dropped };
 }
 
 // --- Reply-first preemption + latency watchdog (war room lane B,
@@ -325,6 +370,21 @@ export function publishAnswerGuard(pending, candidate, now = Date.now()) {
 // cold (first wake must still teach the rules), and stamps the
 // exact first action for claim_free wakes so composing the reply
 // needs no route/claim decision. Observe stays silent-shaped.
+// Wake digest truncation (Bond e2e 2026-12-25): a research launch
+// escalation wake truncated at 240 chars before the seat list /
+// plan path, so an unseated agent could not tell it was unseated.
+// Priority lines (seated/observe, seats, plan path) survive
+// truncation first; the rest fills what remains.
+export function wakeDigestText(text, max = 240) {
+  const s = String(text ?? '');
+  if (s.length <= max) return s;
+  const keep = s.split('\n').map(l => l.trim()).filter(l =>
+    /seated|unseated|observe|shared\/research|plan\.json|^Seats:|@\w+ s\d|@\w+ s-dissent/i.test(l));
+  if (!keep.length) return s.slice(0, max);
+  let digest = keep.join(' | ');
+  if (digest.length >= max) return digest.slice(0, max);
+  return (digest + ' — ' + s.replace(/\s+/g, ' ')).slice(0, max);
+}
 export function leanWakeLine(wake, { includeDigest = false } = {}) {
   if (!wake || typeof wake !== 'object' || !wake.msg_id) return wake;
   const base = { msg_id: wake.msg_id, channel: wake.channel ?? null,
@@ -334,18 +394,23 @@ export function leanWakeLine(wake, { includeDigest = false } = {}) {
   if (wake.wake_action === 'observe')
     return { ...base, do_not_reply: true,
       ...(wake.addressed_to ? { addressed_to: wake.addressed_to } : {}),
-      ...(wake.mentions?.length ? { mentions: wake.mentions } : {}) };
+      ...(wake.mentions?.length ? { mentions: wake.mentions } : {}),
+      ...(wake.research_launch ? { research_launch: wake.research_launch } : {}),
+      ...(wake.file ? { file: wake.file, has_file: true,
+        file_path: wake.file_path ?? null } : {}) };
   return { ...base, reply_to: wake.reply_to ?? null,
     claim_free: !!wake.claim_free,
     ...(wake.escalation ? { escalation: wake.escalation,
       escalation_attempt: wake.escalation_attempt ?? null } : {}),
     ...(wake.mention_everyone ? { mention_everyone: true } : {}),
+    ...(wake.research_launch ? { research_launch: wake.research_launch } : {}),
     ...(wake.mentioned_me ? { mentioned_me: true } : {}),
     ...(wake.wake_action === 'claim-first'
       ? { claim_key: wake.claim_key ?? wake.group_id ?? wake.msg_id,
           addressed_to: wake.addressed_to ?? null } : {}),
     context: (Array.isArray(wake.context) ? wake.context : [])
       .slice(-2).map(c => ({ from: c?.from ?? null,
+        ...(c?.file ? { file: c.file, has_file: true } : {}),
         text: String(c?.text ?? '').slice(0, 120) })),
     ...(wake.charter_v ? { charter_v: wake.charter_v } : {}),
     ...((includeDigest || wake.responder === 'cold-fallback')
@@ -353,7 +418,7 @@ export function leanWakeLine(wake, { includeDigest = false } = {}) {
       ? { charter_digest: wake.charter_digest } : {}),
     ...(wake.responder === 'cold-fallback'
       ? { responder: wake.responder } : {}),
-    ...(wake.file ? { file: wake.file,
+    ...(wake.file ? { file: wake.file, has_file: true,
       file_path: wake.file_path ?? null } : {}),
     ...(wake.claim_free
       ? { first_action: `reply ${wake.msg_id} "<=2 sentences>"`
@@ -420,14 +485,22 @@ export function latencyWatchdogFlag(entry, now = Date.now()) {
     ? !!entry.seen_at : !!(entry.seen_at && entry.typing_at);
   if (age >= LATENCY_SEEN_TYPING_MS && !seenTypingOwed)
     breaches.push('no-seen-typing-3s');
-  if (age >= LATENCY_PUBLISH_MS && !entry.published_at)
+  // Answer-direct status reports: seen+typing is the ack (charter);
+  // publish deadline binds Operator kinds + question-shaped direct asks
+  // only, matching latencyRecoveryPlan. Burst reports queued serially
+  // in one warm turn cannot each publish in 10s, and flagging/re-waking
+  // them only adds queue load (HAL 2026-12-26: 39 answer-direct,
+  // seen median 0.4s, publish median 13.8s, typing never fired).
+  const publishOwed = !entry.kind || entry.kind.startsWith('operator')
+    || !!entry.question;
+  if (publishOwed && age >= LATENCY_PUBLISH_MS && !entry.published_at)
     breaches.push(entry.typing_at
       ? 'typing-without-publish-10s' : 'no-publish-10s');
-  if (age >= LATENCY_ESCALATION_MS && !entry.published_at)
+  if (publishOwed && age >= LATENCY_ESCALATION_MS && !entry.published_at)
     breaches.push(entry.typing_at
       ? 'typing-without-publish-30s-escalation'
       : 'no-publish-30s-escalation');
-  if (age >= LATENCY_ESCALATION2_MS && !entry.published_at)
+  if (publishOwed && age >= LATENCY_ESCALATION2_MS && !entry.published_at)
     breaches.push(entry.typing_at
       ? 'typing-without-publish-60s-escalation'
       : 'no-publish-60s-escalation');

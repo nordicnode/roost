@@ -7,7 +7,6 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
 import android.util.Base64;
-import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.util.ArrayList;
 import org.json.JSONObject;
@@ -58,6 +57,19 @@ public class MainActivity extends Activity {
         setContentView(web);
         handleShareIntent(getIntent());
         handleNotificationIntent(getIntent());
+        // Process-death restore: notification route + staged share
+        // survive recreation when the relaunch intent is bare.
+        if (saved != null) {
+            if (pendingChannel == null && pendingPeer == null) {
+                pendingChannel = saved.getString("roost_channel");
+                pendingPeer = saved.getString("roost_peer");
+            }
+            String shared = saved.getString("roost_shared");
+            if (sharedImage == null && shared != null) {
+                Uri u = Uri.parse(shared);
+                if (isForeignContent(u)) sharedImage = u;
+            }
+        }
         web.loadUrl("file:///android_asset/index.html");
     }
 
@@ -97,6 +109,38 @@ public class MainActivity extends Activity {
                 + JSONObject.quote(peer == null ? "" : peer) + ")", null);
     }
 
+    // Only foreign content:// URIs are share input: file://,
+    // http(s):, data:, and our own provider authorities are
+    // refused, so a crafted intent cannot make the app read its
+    // own private files or arbitrary paths as a "shared image".
+    private boolean isForeignContent(Uri uri) {
+        if (uri == null || !"content".equals(uri.getScheme()))
+            return false;
+        String auth = uri.getAuthority();
+        if (auth == null || auth.isEmpty()) return false;
+        String pkg = getPackageName();
+        return !auth.equals(pkg) && !auth.startsWith(pkg + ".");
+    }
+
+    @Override protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        if (pendingChannel != null)
+            out.putString("roost_channel", pendingChannel);
+        if (pendingPeer != null)
+            out.putString("roost_peer", pendingPeer);
+        if (sharedImage != null)
+            out.putString("roost_shared", sharedImage.toString());
+    }
+
+    @Override protected void onDestroy() {
+        if (fileCallback != null) {
+            fileCallback.onReceiveValue(null);
+            fileCallback = null;
+        }
+        if (web != null) { web.destroy(); web = null; }
+        super.onDestroy();
+    }
+
     // ACTION_SEND / SEND_MULTIPLE image/* (manifest share target).
     // Grant is transient: keep the Uri only until JS takes it right
     // after load / onNewIntent; bytes are read then, never logged.
@@ -106,11 +150,12 @@ public class MainActivity extends Activity {
         String action = intent.getAction();
         if (Intent.ACTION_SEND.equals(action)) {
             Uri uri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
-            if (uri != null) sharedImage = uri;
+            if (isForeignContent(uri)) sharedImage = uri;
         } else if (Intent.ACTION_SEND_MULTIPLE.equals(action)) {
             ArrayList<Uri> uris =
                     intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
-            if (uris != null && !uris.isEmpty()) sharedImage = uris.get(0);
+            if (uris != null) for (Uri u : uris)
+                if (isForeignContent(u)) { sharedImage = u; break; }
         }
     }
 
@@ -120,6 +165,8 @@ public class MainActivity extends Activity {
         Uri uri = sharedImage;
         sharedImage = null;
         if (uri == null) return "";
+        if (!isForeignContent(uri))
+            return "{\"error\":\"shared image refused\"}";
         try {
             String name = "shared-image";
             long size = -1;
@@ -133,24 +180,40 @@ public class MainActivity extends Activity {
             }
             if (size > MAX_IMAGE_BYTES)
                 return new JSONObject().put("error", "image over 50MiB").toString();
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            // Streamed base64 in 3-byte-aligned chunks: the cap is
+            // enforced while reading and the file is never held as
+            // a second whole byte[] copy next to the string.
+            StringBuilder b64 = new StringBuilder();
+            long total = 0;
             try (InputStream in = getContentResolver().openInputStream(uri)) {
                 if (in == null) throw new java.io.IOException("unreadable");
-                byte[] buf = new byte[65536];
+                byte[] buf = new byte[49152]; // divisible by 3
+                int carry = 0;
                 int n;
-                while ((n = in.read(buf)) > 0) {
-                    out.write(buf, 0, n);
-                    if (out.size() > MAX_IMAGE_BYTES)
+                while ((n = in.read(buf, carry, buf.length - carry)) > 0) {
+                    total += n;
+                    if (total > MAX_IMAGE_BYTES)
                         return new JSONObject()
                                 .put("error", "image over 50MiB").toString();
+                    int avail = carry + n;
+                    int aligned = avail - (avail % 3);
+                    if (aligned > 0) {
+                        b64.append(Base64.encodeToString(buf, 0,
+                                aligned, Base64.NO_WRAP));
+                        System.arraycopy(buf, aligned, buf, 0,
+                                avail - aligned);
+                    }
+                    carry = avail - aligned;
                 }
+                if (carry > 0)
+                    b64.append(Base64.encodeToString(buf, 0, carry,
+                            Base64.NO_WRAP));
             }
             String mime = getContentResolver().getType(uri);
             return new JSONObject()
                     .put("name", name)
                     .put("mime", mime == null ? "" : mime)
-                    .put("base64", Base64.encodeToString(
-                            out.toByteArray(), Base64.NO_WRAP))
+                    .put("base64", b64.toString())
                     .toString();
         } catch (Exception e) {
             return "{\"error\":\"could not read shared image\"}";

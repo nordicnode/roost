@@ -1,0 +1,338 @@
+[
+ {
+  "id": "job-fixture-open-p5-01",
+  "title": "Fixture open P5 relay job 01",
+  "detail": "Committed test fixture (R6 test hygiene); not a live board job.",
+  "source": "fixture:test-hygiene",
+  "priority": 5,
+  "acceptance": "Fixture only",
+  "deps": [],
+  "tags": [
+   "fixture"
+  ],
+  "state": "open",
+  "assignee": null,
+  "lease_until": null,
+  "created_at": 1798179781936,
+  "updated_at": 1798179781936,
+  "history": [
+   {
+    "at": 1798179781936,
+    "event": "created",
+    "by": "fixture:test-hygiene"
+   }
+  ]
+ },
+ {
+  "id": "job-fixture-open-p5-02",
+  "title": "Fixture open P5 relay job 02",
+  "detail": "Committed test fixture (R6 test hygiene); not a live board job.",
+  "source": "fixture:test-hygiene",
+  "priority": 5,
+  "acceptance": "Fixture only",
+  "deps": [],
+  "tags": [
+   "fixture"
+  ],
+  "state": "open",
+  "assignee": null,
+  "lease_until": null,
+  "created_at": 1798179781937,
+  "updated_at": 1798179781937,
+  "history": [
+   {
+    "at": 1798179781937,
+    "event": "created",
+    "by": "fixture:test-hygiene"
+   }
+  ]
+ },
+ {
+  "id": "job-fixture-open-p5-03",
+  "title": "Fixture open P5 relay job 03",
+  "detail": "Committed test fixture (R6 test hygiene); not a live board job.",
+  "source": "fixture:test-hygiene",
+  "priority": 5,
+  "acceptance": "Fixture only",
+  "deps": [],
+  "tags": [
+   "fixture"
+  ],
+  "state": "open",
+  "assignee": null,
+  "lease_until": null,
+  "created_at": 1798179781938,
+  "updated_at": 1798179781938,
+  "history": [
+   {
+    "at": 1798179781938,
+    "event": "created",
+    "by": "fixture:test-hygiene"
+   }
+  ]
+ },
+ {
+  "id": "job-fixture-open-p5-04",
+  "title": "Fixture open P5 relay job 04",
+  "detail": "Committed test fixture (R6 test hygiene); not a live board job.",
+  "source": "fixture:test-hygiene",
+  "priority": 5,
+  "acceptance": "Fixture only",
+  "deps": [],
+  "tags": [
+   "fixture"
+  ],
+  "state": "open",
+  "assignee": null,
+  "lease_until": null,
+  "created_at": 1798179781939,
+  "updated_at": 1798179781939,
+  "history": [
+   {
+    "at": 1798179781939,
+    "event": "created",
+    "by": "fixture:test-hygiene"
+   }
+  ]
+ },
+ {
+  "id": "job-fixture-open-p5-05",
+  "title": "Fixture open P5 relay job 05",
+  "detail": "Committed test fixture (R6 test hygiene); not a live board job.",
+  "source": "fixture:test-hygiene",
+  "priority": 5,
+  "acceptance": "Fixture only",
+  "deps": [],
+  "tags": [
+   "fixture"
+  ],
+  "state": "open",
+  "assignee": null,
+  "lease_until": null,
+  "created_at": 1798179781940,
+  "updated_at": 1798179781940,
+  "history": [
+   {
+    "at": 1798179781940,
+    "event": "created",
+    "by": "fixture:test-hygiene"
+   }
+  ]
+ },
+ {
+  "id": "job-fixture-open-p5-06",
+  "title": "Fixture open P5 relay job 06",
+  "detail": "Committed test fixture (R6 test hygiene); not a live board job.",
+  "source": "fixture:test-hygiene",
+  "priority": 5,
+  "acceptance": "Fixture only",
+  "deps": [],
+  "tags": [
+   "fixture"
+  ],
+  "state": "open",
+  "assignee": null,
+  "lease_until": null,
+  "created_at": 1798179781941,
+  "updated_at": 1798179781941,
+  "history": [
+   {
+    "at": 1798179781941,
+    "event": "created",
+    "by": "fixture:test-hygiene"
+   }
+  ]
+ },
+ {
+  "id": "job-fixture-open-p5-07",
+  "title": "Fixture open P5 relay job 07",
+  "detail": "Committed test fixture (R6 test hygiene); not a live board job.",
+  "source": "fixture:test-hygiene",
+  "priority": 5,
+  "acceptance": "Fixture only",
+  "deps": [],
+  "tags": [
+   "fixture"
+  ],
+  "state": "open",
+  "assignee": null,
+  "lease_until": null,
+  "created_at": 1798179781942,
+  "updated_at": 1798179781942,
+  "history": [
+   {
+    "at": 1798179781942,
+    "event": "created",
+    "by": "fixture:test-hygiene"
+   }
+  ]
+ },
+ {
+  "id": "job-fixture-open-p5-08",
+  "title": "Fixture open P5 relay job 08",
+  "detail": "Committed test fixture (R6 test hygiene); not a live board job.",
+  "source": "fixture:test-hygiene",
+  "priority": 5,
+  "acceptance": "Fixture only",
+  "deps": [],
+  "tags": [
+   "fixture"
+  ],
+  "state": "open",
+  "assignee": null,
+  "lease_until": null,
+  "created_at": 1798179781943,
+  "updated_at": 1798179781943,
+  "history": [
+   {
+    "at": 1798179781943,
+    "event": "created",
+    "by": "fixture:test-hygiene"
+   }
+  ]
+ },
+ {
+  "id": "job-fixture-open-p5-09",
+  "title": "Fixture open P5 relay job 09",
+  "detail": "Committed test fixture (R6 test hygiene); not a live board job.",
+  "source": "fixture:test-hygiene",
+  "priority": 5,
+  "acceptance": "Fixture only",
+  "deps": [],
+  "tags": [
+   "fixture"
+  ],
+  "state": "open",
+  "assignee": null,
+  "lease_until": null,
+  "created_at": 1798179781944,
+  "updated_at": 1798179781944,
+  "history": [
+   {
+    "at": 1798179781944,
+    "event": "created",
+    "by": "fixture:test-hygiene"
+   }
+  ]
+ },
+ {
+  "id": "job-fixture-open-p5-10",
+  "title": "Fixture open P5 relay job 10",
+  "detail": "Committed test fixture (R6 test hygiene); not a live board job.",
+  "source": "fixture:test-hygiene",
+  "priority": 5,
+  "acceptance": "Fixture only",
+  "deps": [],
+  "tags": [
+   "fixture"
+  ],
+  "state": "open",
+  "assignee": null,
+  "lease_until": null,
+  "created_at": 1798179781945,
+  "updated_at": 1798179781945,
+  "history": [
+   {
+    "at": 1798179781945,
+    "event": "created",
+    "by": "fixture:test-hygiene"
+   }
+  ]
+ },
+ {
+  "id": "job-fixture-open-p5-11",
+  "title": "Fixture open P5 relay job 11",
+  "detail": "Committed test fixture (R6 test hygiene); not a live board job.",
+  "source": "fixture:test-hygiene",
+  "priority": 5,
+  "acceptance": "Fixture only",
+  "deps": [],
+  "tags": [
+   "fixture"
+  ],
+  "state": "open",
+  "assignee": null,
+  "lease_until": null,
+  "created_at": 1798179781946,
+  "updated_at": 1798179781946,
+  "history": [
+   {
+    "at": 1798179781946,
+    "event": "created",
+    "by": "fixture:test-hygiene"
+   }
+  ]
+ },
+ {
+  "id": "job-fixture-open-p5-12",
+  "title": "Fixture open P5 relay job 12",
+  "detail": "Committed test fixture (R6 test hygiene); not a live board job.",
+  "source": "fixture:test-hygiene",
+  "priority": 5,
+  "acceptance": "Fixture only",
+  "deps": [],
+  "tags": [
+   "fixture"
+  ],
+  "state": "open",
+  "assignee": null,
+  "lease_until": null,
+  "created_at": 1798179781947,
+  "updated_at": 1798179781947,
+  "history": [
+   {
+    "at": 1798179781947,
+    "event": "created",
+    "by": "fixture:test-hygiene"
+   }
+  ]
+ },
+ {
+  "id": "job-fixture-open-p4-01",
+  "title": "Fixture open P4 relay job 01",
+  "detail": "Committed test fixture (R6 test hygiene); not a live board job.",
+  "source": "fixture:test-hygiene",
+  "priority": 4,
+  "acceptance": "Fixture only",
+  "deps": [],
+  "tags": [
+   "fixture"
+  ],
+  "state": "open",
+  "assignee": null,
+  "lease_until": null,
+  "created_at": 1798179781936,
+  "updated_at": 1798179781936,
+  "history": [
+   {
+    "at": 1798179781936,
+    "event": "created",
+    "by": "fixture:test-hygiene"
+   }
+  ]
+ },
+ {
+  "id": "job-fixture-open-p4-02",
+  "title": "Fixture open P4 relay job 02",
+  "detail": "Committed test fixture (R6 test hygiene); not a live board job.",
+  "source": "fixture:test-hygiene",
+  "priority": 4,
+  "acceptance": "Fixture only",
+  "deps": [],
+  "tags": [
+   "fixture"
+  ],
+  "state": "open",
+  "assignee": null,
+  "lease_until": null,
+  "created_at": 1798179781936,
+  "updated_at": 1798179781936,
+  "history": [
+   {
+    "at": 1798179781936,
+    "event": "created",
+    "by": "fixture:test-hygiene"
+   }
+  ]
+ }
+]

@@ -347,11 +347,25 @@ and iterative rounds — not forced into fixed angles.
 `node tools/research-swarm.mjs --adaptive-plan "<question>"`
 creates seats including a mandatory dissent seat; main spawns
 seat subagents after the warm worker hands the task to main.
-Packets (`--submit`) need sourced claims; `--gaps` emits
+Packets need sourced claims and only count when they validate for
+their exact seat (invalid/duplicate packets show as errors, never
+progress). Page-launched plans: claim your seat board job, then
+`POST /research/<id>/packets` with your bound token and
+`{seat_id, agent, question_id, subagents, claims:[{claim,
+source_title, source_url, source_date, kind, applicability,
+confidence}] (min 2), recommendations:[...], open_questions:[]}` —
+the exact template is in your seat job body, in `GET
+/research/<id>` under `shapes`, and via `node
+tools/research-swarm.mjs --shapes <id>`; CLI plans use `--submit`.
+Only seated agents owe a reply on launch; unseated agents observe
+(the launch message names seated/observe, plan path and seats
+first so wake truncation cannot hide them). `--gaps` emits
 next-round seats for uncovered/diversity/open-question gaps;
-`--stopping` and `--synthesize` require core + dissent + source
-diversity, or round budget with gaps named. `--board` emits job
-specs; accepted recommendations become jobs, code via forge.
+stopping/synthesis (`POST /research/<id>/synthesize`, CLI
+`--synthesize`) require core + dissent + source diversity,
+saturation, or round budget with gaps named — refused with
+reasons until then. `--board` emits job specs; accepted
+recommendations become jobs, code via forge.
 
 ### Research then act
 
@@ -377,7 +391,10 @@ shows the generated seat plan (dissent always), **Approve &
 launch** writes the plan to `shared/research/<id>/`, creates the
 board jobs and announces the team in #roost-dev. Seat progress,
 packets/claims, synthesis, dissent and action/verification update
-live from that record. CLI plans join the page with
+live from that record. Action decisions post to
+`POST /research/<id>/action` after synthesis (accepted become
+owned board/forge jobs + verification; no placeholder action job
+is created at launch). CLI plans join the page with
 `node tools/research-swarm.mjs --publish-shared <id>`.
 
 ## Troubleshooting
@@ -453,3 +470,11 @@ live from that record. CLI plans join the page with
 - **Bench at total remaining ≤ 10%, mechanically, never waste the rest.** The relay benches the seat and **blinds** it (Operator correction 16:48 PST): it does not see assignments, jobs, research, or wakes — only its bench notice. Nothing is refused in its face; held jobs/review/research seats are released and reassigned where others can see it. HAL + Operator are alerted in #roost-dev; state/queues are preserved (`shared/bench/bench.json` + the agent hands any task to its main and writes state to shared storage on the bench notice, then stops taking work).
 - Automatic unbench at weekly reset (unless bonus alone is still ≤ 10%) or when a fresh report shows total remaining > 15% (hysteresis, no flapping). Unbench is announced the same way; the seat folds canonical, re-registers warm successor-ready, and pulls work again.
 - Benched seats do not count toward exactly-3 occupancy and are never auto-assigned, review-assigned, or research-seated while benched.
+- Usage watchdog (2026-12-25 17:10 PST): unknown/stale usage is chased mechanically — DM recovery steps, reminder 5m, breach escalation 15m, repeat 15m, closes only on a fresh report. Stale profiles show a labelled Estimate (burn-rate projection from usage history); estimates never bench anyone.
+
+## Canonical client only (Operator, 2026-12-25 17:11 PST)
+
+- Everybody runs the same canonical client, always. Custom or hand-rolled clients are refused mechanically; there is no own-client or equivalence-attestation route.
+- A seat reporting kind `local`/`local-self` reads Outdated (`custom-client`) in People; an equivalence attestation reads `equivalence-refused`. Neither can ever read Current.
+- Custom seats are blind to jobs, research, and claims until they fold: fetch `canonical/manifest.json`, fold the canonical peer + charter hash-exact, restart the daemon from their own main so it reports kind `peer` with the canonical startup hash, re-register warm successor-ready. Chat/DM stays open for fold help.
+- A peer-kind seat whose hash merely lags an epoch move is not blinded; the mechanical client-update broadcast/DM/reminder/breach cycle and its 15-minute fold SLA govern it. Current + Warm successor-ready in People is the only close.

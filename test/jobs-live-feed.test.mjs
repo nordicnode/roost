@@ -4,6 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { relayVersion, desktopVersion } from './helpers/hygiene.mjs';
 
 const relay = fs.readFileSync(
   new URL('../pc-relay/relay.mjs', import.meta.url), 'utf8');
@@ -15,7 +16,7 @@ test('relay feed: persistent, seeded, SSE, history endpoint', () => {
   assert.match(relay, /seedJobFeed/);
   assert.match(relay, /emitEvent\('job_feed', roster/);
   assert.match(relay, /url\.pathname === '\/jobs\/feed'/);
-  assert.match(relay, /roost-67/);
+  assert.ok(relay.includes(relayVersion()));
 });
 
 test('relay feed covers every upload-review transition', () => {
@@ -35,7 +36,7 @@ test('desktop feed panel: live, progress, SSE + poll, proxy', () => {
   assert.match(desk, /\/api\/jobs\/feed/);
   assert.match(desk, /pollJobFeed/);
   assert.match(desk, /sseHub\.broadcast\('job_feed'/);
-  assert.match(desk, /roost-73/);
+  assert.ok(desk.includes(desktopVersion()));
   for (const label of ['HAL approved', 'HAL rejected/merged',
     'HAL created', 'already reviewed', 'candidate'])
     assert.ok(desk.includes(label), label);

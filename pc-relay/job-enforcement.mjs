@@ -42,7 +42,82 @@ export const ENFORCEMENT_POLICY = Object.freeze({
   // escalates to HAL for split/wontfix/re-scope.
   maxAutoExpiries: 3,
   cooldownMins: 120, // same agent does not get a job they just lost
+  // F10: auto-assign only to a seat that is warm or was seen
+  // strictly inside this window; otherwise the job stays open.
+  presenceWindowMs: 5 * 60_000,
 });
+
+// Work spine v0 (R6 lane J): explicit kind is authoritative when
+// set at create/triage — no title regex for new jobs. Legacy jobs
+// (kind null, or the old 'non-code' marker) keep the classifyJob
+// heuristic until triaged. Only 'code' needs a forge diff/landing;
+// every other explicit kind clears on substantive progress/evidence.
+export const JOB_KINDS = Object.freeze(['code', 'doc', 'research',
+  'decision', 'ops', 'proof', 'help', 'task']);
+export const explicitKind = job =>
+  JOB_KINDS.includes(job?.kind) ? job.kind : null;
+export function isCodeJob(job = {}) {
+  const kind = explicitKind(job);
+  if (kind) return kind === 'code';
+  if (job.kind === 'non-code') return false;
+  return classifyJob(job) === 'code';
+}
+// Binding {agent, reason, until}: enforcement assigns a bound job
+// only to its bound agent, unless the binding expired (until <= t)
+// or the bound agent is usage-benched / custom-client blind — then
+// anyone may take it and the caller logs the override. Bound agent
+// merely at target, offline (F10 presence), or outside the
+// enforcement pool (HAL/operator) is NOT an override: the job waits
+// for its bound agent.
+export function bindingState(job, t = Date.now(), benched = new Set(),
+    blind = new Set()) {
+  const b = job?.binding;
+  if (!b || typeof b.agent !== 'string' || !b.agent) return null;
+  const until = Number(b.until) || null;
+  const expired = until != null && t >= until;
+  const isBenched = benched.has(b.agent);
+  const isBlind = blind.has(b.agent);
+  return { agent: b.agent, reason: b.reason || '', until,
+    expired, benched: isBenched, blind: isBlind,
+    active: !expired && !isBenched && !isBlind,
+    override_reason: expired ? 'binding_expired'
+      : isBenched ? 'binding_benched'
+      : isBlind ? 'binding_blind' : null };
+}
+
+// F10 presence eligibility: warm, or seen strictly <5m ago.
+// Accepts the relay presenceView shape ({warm:{state}, last_seen_at,
+// custom_client, bench:{benched}}), a raw presence row ({at,
+// warm_info}), or a bare boolean. Blindness (usage bench / custom
+// client) outranks warmth: a blind seat gets no assignments even
+// if it heartbeat a second ago. No presence at all (never sent a
+// heartbeat — the seed/research jobs case) is ineligible.
+export function presenceEligibility(presence, t = Date.now(),
+    windowMs = ENFORCEMENT_POLICY.presenceWindowMs) {
+  if (presence === true) return { eligible: true, reason: 'present' };
+  if (!presence || typeof presence !== 'object')
+    return { eligible: false, reason: 'no_presence' };
+  if (presence.custom_client === true || presence.customClient === true
+      || presence.blind === true || presence.custom_blind === true)
+    return { eligible: false, reason: 'custom_client_blind' };
+  if (presence.benched === true || presence.bench?.benched === true)
+    return { eligible: false, reason: 'usage_benched' };
+  if (presence.warm === true || presence.warm?.state === 'warm'
+      || presence.warm_state === 'warm' || presence.state === 'warm')
+    return { eligible: true, reason: 'warm' };
+  const seen = [presence.last_seen_at, presence.lastSeenAt,
+    presence.seen_at, presence.last_poll_at, presence.at,
+    presence.ts, presence.warm_info?.refreshed_at]
+    .map(Number).filter(v => Number.isFinite(v) && v > 0);
+  if (!seen.length) return { eligible: false, reason: 'no_presence' };
+  const lastSeenAt = Math.max(...seen);
+  const ageMs = t - lastSeenAt;
+  return ageMs < windowMs
+    ? { eligible: true, reason: 'seen_recently',
+        last_seen_at: lastSeenAt, age_ms: Math.max(0, ageMs) }
+    : { eligible: false, reason: 'stale_presence',
+        last_seen_at: lastSeenAt, age_ms: ageMs };
+}
 
 const pri = j => Math.min(5, Math.max(1, Number(j?.priority) || 3));
 export const firstDiffMs = j =>
@@ -103,7 +178,7 @@ export function expiryDecision(job, t, forgeEntry = null) {
     return { action: 'release', reason: 'blocked_no_next_check',
       detail: 'blocked without a next-check time' };
   }
-  const kind = classifyJob(job);
+  const kind = isCodeJob(job) ? 'code' : 'non-code';
   const diff = hasDiff(job, forgeEntry);
   const progAt = lastProgressAt(job);
   const showedWork = kind === 'code' ? diff
@@ -165,6 +240,26 @@ export function assignmentScore(job, agent, ctx = {}) {
     score += 60; reasons.push(`named lane (${nameOf(agent)})`);
   }
   if (job.suggested_assignee === agent) { score += 30; reasons.push('board suggestion'); }
+  // Bench queue first-diff priority (R6 wave5): work a usage bench
+  // released, and code work with no diff yet, jumps the assignment
+  // queue so a benched owner's half-started job gets a new owner
+  // (and a first diff) before fresh lower-risk work.
+  if ((job.history || []).some(h => h.event === 'usage_bench_released')) {
+    score += 180; reasons.push('bench-released: reassignment priority');
+  }
+  if (isCodeJob(job) && !hasDiff(job)) {
+    score += 120; reasons.push('first-diff priority: code, no diff yet');
+  }
+  // Binding: bound-to-me outranks ordinary queue score so the bound
+  // agent's slots fill with their bound work first; bound-to-other
+  // is excluded in planAssignments, never merely discounted here.
+  const bound = bindingState(job, t, new Set(ctx.benchedAgents || []),
+    new Set(ctx.blindAgents || []));
+  if (bound?.active && bound.agent === agent) {
+    score += 500; reasons.push(`bound to you (${bound.reason || 'binding'})`);
+  } else if (bound && !bound.active && bound.agent !== agent) {
+    reasons.push(`${bound.override_reason}: bound agent ${bound.agent} unavailable`);
+  }
   // Expertise: token overlap with jobs this agent actually finished.
   const jt = tokens(text);
   let overlap = 0;
@@ -194,9 +289,26 @@ export function assignmentScore(job, agent, ctx = {}) {
   return { score, reasons };
 }
 
-// Plan auto-assignments to bring every agent to exactly target.
-// Pure: caller executes claims. Jobs needing HAL triage (repeated
-// expiries) and unready jobs are excluded and reported.
+// Plan auto-assignments to bring every eligible agent to exactly
+// target. Pure: caller executes claims. Jobs needing HAL triage
+// (repeated expiries) and unready jobs are excluded and reported.
+//
+// F10 presence: opts.presence (Map | {agent: presenceView} |
+// Set/array of present agent ids | [{agent, ...presence}]) and/or
+// opts.warmAgents gate assignment to warm / seen-<5m seats only;
+// everyone else gets nothing new and the job stays open (named in
+// ineligible_agents, never in `under`, so nudges do not pester
+// offline seats). Usage-benched (opts.benchedAgents) and
+// custom-client-blind (opts.blindAgents / customBlindAgents, or
+// custom_client on the presence row) seats are likewise excluded,
+// and a job bound to a blind/benched seat re-enters the pool with
+// a logged override, while a job bound to a merely-offline seat
+// waits (bound_not_present). Exactly-target still holds for every
+// eligible seat. When no presence is supplied at all the filter
+// cannot run: legacy behaviour is kept so unwired callers do not
+// stall the board, and the plan says presence_filter:
+// 'not_supplied' — the relay/jobs-api wiring must pass presence
+// for F10 to bite in production.
 export function planAssignments(jobs, agentsIn, t, opts = {}) {
   let agents = agentsIn;
   const target = opts.target ?? ENFORCEMENT_POLICY.target;
@@ -219,9 +331,63 @@ export function planAssignments(jobs, agentsIn, t, opts = {}) {
     else pool.push(j);
   }
   const assignments = [];
-  // Usage-benched seats get NO assignments (blind, reassigned).
+  // Usage-benched and custom-client-blind seats get NO
+  // assignments (blind, reassigned); F10 adds warm/seen-<5m.
   const benched = new Set(opts.benchedAgents || []);
-  agents = agents.filter(a => !benched.has(a));
+  const blind = new Set([...(opts.blindAgents || []),
+    ...(opts.customBlindAgents || [])]);
+  const presenceSupplied = opts.presence !== undefined
+    || opts.warmAgents !== undefined;
+  const warmAgents = new Set(opts.warmAgents || []);
+  const presenceMap = new Map();
+  if (opts.presence instanceof Map) {
+    for (const [a, p] of opts.presence) presenceMap.set(a, p);
+  } else if (opts.presence instanceof Set
+      || Array.isArray(opts.presence)) {
+    for (const x of opts.presence) {
+      if (typeof x === 'string') presenceMap.set(x, true);
+      else if (x && typeof x === 'object')
+        presenceMap.set(x.agent ?? x.id, x);
+    }
+  } else if (opts.presence && typeof opts.presence === 'object') {
+    for (const [a, p] of Object.entries(opts.presence))
+      presenceMap.set(a, p);
+  }
+  // Blindness carried on the presence row itself (custom_client /
+  // bench.benched from presenceView) counts exactly like the
+  // explicit lists, including for binding overrides below.
+  for (const [a, p] of presenceMap) {
+    if (!p || typeof p !== 'object') continue;
+    if (p.custom_client === true || p.customClient === true
+        || p.blind === true || p.custom_blind === true) blind.add(a);
+    if (p.benched === true || p.bench?.benched === true)
+      benched.add(a);
+  }
+  const ineligible = [];
+  agents = agents.filter(a => {
+    const held = heldBy.get(a)?.length || 0;
+    if (benched.has(a)) {
+      ineligible.push({ agent: a, reason: 'usage_benched', held });
+      return false;
+    }
+    if (blind.has(a)) {
+      ineligible.push({ agent: a, reason: 'custom_client_blind', held });
+      return false;
+    }
+    if (!presenceSupplied) return true;
+    const p = warmAgents.has(a) ? { warm: true }
+      : presenceMap.get(a);
+    const e = presenceEligibility(p, t,
+      opts.presenceWindowMs ?? ENFORCEMENT_POLICY.presenceWindowMs);
+    if (!e.eligible) {
+      ineligible.push({ agent: a, reason: e.reason, held,
+        ...(e.last_seen_at ? { last_seen_at: e.last_seen_at,
+          age_ms: e.age_ms } : {}) });
+      return false;
+    }
+    return true;
+  });
+  const ineligibleBy = new Map(ineligible.map(x => [x.agent, x]));
   // Round-robin by need so one agent never eats the whole queue:
   // each pass gives every under-target agent its best remaining job.
   let progress = true;
@@ -235,30 +401,65 @@ export function planAssignments(jobs, agentsIn, t, opts = {}) {
       if (!pool.length) break;
       let best = null;
       for (const j of pool) {
+        // Binding is exclusion, not a discount: an actively bound
+        // job is only ever offered to its bound agent. Expired or
+        // benched-bound jobs re-enter the general pool and the
+        // override is reported so the caller logs it on the job.
+        const bound = bindingState(j, t, benched, blind);
+        if (bound?.active && bound.agent !== agent) continue;
         const s = assignmentScore(j, agent, { t,
           held: heldBy.get(agent), reviewLoad: reviewLoad(agent),
           doneJobs: doneBy(agent), nameOf: opts.nameOf,
-          focusProject: opts.focusProject });
+          focusProject: opts.focusProject,
+          benchedAgents: [...benched], blindAgents: [...blind] });
+        if (s.cooldown) continue; // cooldown is exclusion too
         if (!best || s.score > best.score
             || (s.score === best.score
               && String(j.id).localeCompare(String(best.job.id)) < 0))
-          best = { job: j, ...s };
+          best = { job: j, bound, ...s };
       }
-      if (!best || best.cooldown) continue; // cooldown is exclusion, not a discount
+      if (!best) continue;
       pool.splice(pool.indexOf(best.job), 1);
       heldBy.get(agent).push(best.job);
       assignments.push({ job_id: best.job.id, agent,
-        score: best.score, reasons: best.reasons });
+        score: best.score, reasons: best.reasons,
+        ...(best.bound && !best.bound.active
+            && best.bound.agent !== agent
+          ? { binding_override: { bound_agent: best.bound.agent,
+              reason: best.bound.override_reason } } : {}) });
       progress = true;
     }
   }
   const occupancy = Object.fromEntries(agents.map(a =>
     [a, heldBy.get(a).length]));
+  // Actively bound jobs still in the pool are waiting on their
+  // bound agent (offline, at target, or outside the enforcement
+  // pool like HAL/operator) — named, never silently handed to
+  // someone else. Offline is not a binding override.
+  const boundWaiting = pool
+    .map(j => ({ job: j, bound: bindingState(j, t, benched, blind) }))
+    .filter(x => x.bound?.active)
+    .map(x => ({ job_id: x.job.id, agent: x.bound.agent,
+      reason: !agentsIn.includes(x.bound.agent)
+        ? 'bound_outside_pool'
+        : ineligibleBy.has(x.bound.agent)
+          ? 'bound_not_present'
+          : (heldBy.get(x.bound.agent)?.length || 0) >= target
+            ? 'bound_at_target' : 'bound_waiting',
+      until: x.bound.until }));
   return { assignments, triage, occupancy,
+    presence_filter: presenceSupplied ? 'applied' : 'not_supplied',
+    eligible_agents: [...agents],
+    ineligible_agents: ineligible,
     under: agents.filter(a => occupancy[a] < target)
       .map(a => ({ agent: a, held: occupancy[a],
         need: target - occupancy[a] })),
-    ready_unassigned: pool.length };
+    ready_unassigned: pool.length,
+    bound_waiting: boundWaiting,
+    binding_overrides: assignments
+      .filter(a => a.binding_override)
+      .map(a => ({ job_id: a.job_id, agent: a.agent,
+        ...a.binding_override })) };
 }
 
 // Landing queue: approved entries ordered oldest-first, aged past

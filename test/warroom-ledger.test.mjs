@@ -15,6 +15,7 @@ import { classifyOwed, ledgerEntryFor, stampSeen, stampTyping,
   LEDGER_DEADLINE_MS } from '../pc-relay/reply-ledger.mjs';
 import { createRelay, parseConfig, DEFAULT_ROSTER }
   from '../pc-relay/relay.mjs';
+import { desktopVersion, relayVersion } from './helpers/hygiene.mjs';
 
 const ROSTER = DEFAULT_ROSTER;
 const BOND = 'agentpeer007@example.invalid', TEN = 'agentpeer0010@example.invalid',
@@ -168,9 +169,14 @@ test('behavioral relay: register, stamps, API, presence, health, snapshot', asyn
     await publish('operator', 'untagged room question for the ledger?');
     let led = (await call('/reply-ledger')).json;
     assert.equal(led.summary.entries, 2);
-    assert.equal(led.summary.open, 16); // 8 everyone + 8 room
-    const everyone = led.entries.find(e => e.kind === 'operator-direct');
+    // F5 room router: untagged room post owes ONE routed
+    // candidate, not all 8 (8 everyone + 1 room-routed).
+    assert.equal(led.summary.open, 9);
+    const everyone = led.entries.find(e => e.address_reason === 'everyone-each');
     assert.equal(Object.keys(everyone.seats).length, 8);
+    const routed = led.entries.find(e => e.msg_id !== everyone.msg_id);
+    assert.equal(routed.address_reason, 'room-routed');
+    assert.equal(Object.keys(routed.seats).length, 1);
     await call('/heartbeat', { agent: BOND, typing_channel: 'roost-dev',
       seen: { channel: 'roost-dev', msg_id: everyone.msg_id,
         at: Date.now() } });
@@ -183,7 +189,8 @@ test('behavioral relay: register, stamps, API, presence, health, snapshot', asyn
     const pres = (await call(
       `/presence-all?agents=${encodeURIComponent(BOND)}`)).json;
     assert.equal(pres.live[BOND].reply_ledger.answered, 1);
-    assert.equal(pres.presence_detail[BOND].reply_ledger.open, 1);
+    assert.equal(pres.presence_detail[BOND].reply_ledger.open,
+      routed.seats[BOND] ? 1 : 0);
     const health = (await call('/health', null, null)).json;
     assert.equal(typeof health.reply_ledger.open, 'number');
     assert.equal(health.reply_ledger.per_seat, undefined);
@@ -198,12 +205,12 @@ test('behavioral relay: register, stamps, API, presence, health, snapshot', asyn
 test('wiring: relay route/timer, desktop card, charter twins, canonical', () => {
   const root = new URL('..', import.meta.url).pathname;
   const relay = readFileSync(join(root, 'pc-relay/relay.mjs'), 'utf8');
-  assert.match(relay, /RELAY_VERSION = '2026-12-25-roost-(7[6-9]|[89]\d)'/);
+  assert.ok(relay.includes(`RELAY_VERSION = '${relayVersion()}'`));
   assert.match(relay, /route === '\/reply-ledger'/);
   assert.match(relay, /ledgerSweepTimer = setInterval/);
   assert.match(relay, /'reply-ledger\.mjs'/); // self-publish list
   const desk = readFileSync(join(root, 'desktop/agent-room.mjs'), 'utf8');
-  assert.match(desk, /UI_VERSION = '2026-12-25-roost-(9\d)'/);
+  assert.ok(desk.includes(`UI_VERSION = '${desktopVersion()}'`));
   assert.match(desk, /reply_ledger/);
   assert.match(desk, /reply overdue/);
   const charter = readFileSync(join(root, 'AGENTS.md'), 'utf8');

@@ -4,7 +4,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { inferAddressing, contextOf, replyClaimKey,
-  addressedOtherBareSendHold }
+  addressedOtherBareSendHold, parseAddressees, rankRoomCandidates,
+  pickRoomResponder }
   from '../src/addressing.mjs';
 import { annotateWake } from '../src/hosted-client.mjs';
 import { parseMentions } from '../src/mentions.mjs';
@@ -218,4 +219,113 @@ test('per-seat everyone stamp: addressed to me, everyone-each, reply (root-fix-a
   assert.match(read('../pc-relay/relay.mjs'), /c\.claim_free = true; c\.wake_action = 'reply'/);
   for (const f of ['../peer/agent-peer.mjs', '../hal-listener.mjs'])
     assert.match(read(f), /typeof m\.claim_free === 'boolean'/, f);
+});
+
+const WREN = 'agentpeer0011@example.invalid';
+const TEN = 'agentpeer0010@example.invalid';
+
+test('F8 parseAddressees table: hyphen guard, address lists, please', () => {
+  const table = [
+    ['Ten-minute warning: relay restart', []],
+    ['Wren, Lark: can you two pair on this?', [WREN, LARK]],
+    ['Wren,Lark: can you two pair on this?', [WREN, LARK]],
+    ['@Wren, Lark: pair?', [WREN, LARK]],
+    ['Lark and Wren please review', [LARK, WREN]],
+    ['Lark & Wren: review', [LARK, WREN]],
+    ['Muse, Nine and Lark: go', ['agentpeer0012@example.invalid', NINE, LARK]],
+    ['hey Lark, welcome in', [LARK]],
+    ['Lark — welcome in', [LARK]],
+    ['Lark please review', [LARK]],
+    ["Wren's patch landed", []],
+    ['Lark and Wren are pairing on this', []],
+    ['standup notes are up', []],
+  ];
+  for (const [text, expected] of table)
+    assert.deepEqual(parseAddressees(text), expected, text);
+  // Roster argument forms resolve the same names.
+  assert.deepEqual(parseAddressees('Wren, Lark: pair?',
+    [WREN, LARK]), [WREN, LARK]);
+  // Inference: both addressees reply, everyone else observes;
+  // Ten-minute addresses nobody (room, not Ten).
+  const pair = msg('pair1', 'operator', 'Wren, Lark: can you two pair?');
+  for (const me of [WREN, LARK]) {
+    const a = inferAddressing(pair, me, []);
+    assert.equal(a.wake_action, 'reply', me);
+    assert.deepEqual(a.addressed_to, [WREN, LARK], me);
+  }
+  assert.equal(inferAddressing(pair, NINE, []).wake_action, 'observe');
+  const warn = msg('warn1', 'operator', 'Ten-minute warning: relay restart');
+  assert.notEqual(inferAddressing(warn, TEN, []).addressed_to, TEN);
+  assert.equal(inferAddressing(warn, TEN, []).address_reason,
+    'room-operator');
+  const please = msg('pl1', NORD, 'Lark and Wren please review');
+  assert.equal(inferAddressing(please, WREN, []).wake_action, 'reply');
+  assert.equal(inferAddressing(please, LARK, []).wake_action, 'reply');
+});
+
+test('F5 room-routed stamp: candidate replies, others observe', () => {
+  const routed = msg('rr1', 'operator', 'standup notes are up',
+    { addressed_to: NORD, address_reason: 'room-routed',
+      address_confidence: 'medium',
+      room_route: { routed_to: NORD, attempt: 1 } });
+  const mine = inferAddressing(routed, NORD, []);
+  assert.equal(mine.wake_action, 'reply');
+  assert.equal(mine.addressed_me, true);
+  for (const me of [NINE, LARK, 'HAL'])
+    assert.equal(inferAddressing(routed, me, []).wake_action,
+      'observe', me);
+  // Ranking: warm lane owner first, then least-loaded warm;
+  // a cold lane owner loses to a warm seat; benched excluded.
+  const seats = [
+    { id: 'cold-lane', warm: false, lane_owner: true, load: 0 },
+    { id: 'warm-busy', warm: true, lane_owner: false, load: 5 },
+    { id: 'warm-lane', warm: true, lane_owner: true, load: 9 },
+    { id: 'warm-idle', warm: true, lane_owner: false, load: 1 },
+    { id: 'benched', warm: true, lane_owner: true, load: 0,
+      benched: true },
+  ];
+  assert.deepEqual(rankRoomCandidates(seats).map(s => s.id),
+    ['warm-lane', 'warm-idle', 'warm-busy', 'cold-lane']);
+  assert.equal(pickRoomResponder(seats), 'warm-lane');
+  assert.equal(pickRoomResponder(seats,
+    { exclude: ['warm-lane', 'warm-idle'] }), 'warm-busy');
+});
+
+test('F9 hold: operator/sender skip, force honoured, held+retry_after', () => {
+  // Operator replies to their own post: addressed to operator,
+  // nobody is held (was: whole channel blocked 60s).
+  const own = msg('own1', 'operator', 'note to self, following up',
+    { channel: 'chat', ts: t0 - 5_000, addressed_to: ['operator'],
+      address_reason: 'reply-to', address_confidence: 'high' });
+  assert.equal(addressedOtherBareSendHold([own], LARK, 'chat',
+    { now: t0 }), null);
+  const op = msg('own2', 'operator', 'following up on my post',
+    { channel: 'chat', ts: t0 - 5_000, addressed_to: ['operator'],
+      address_reason: 'reply-to', address_confidence: 'high' });
+  assert.equal(addressedOtherBareSendHold([op], LARK, 'chat',
+    { now: t0 }), null);
+  // A real addressed post still holds, as held:true with a
+  // retry_after_ms inside the 60s window, never duplicate.
+  const ask = msg('ask1', 'operator', '@Nine check the relay',
+    { channel: 'chat', ts: t0 - 10_000, addressed_to: [NINE],
+      address_reason: 'mention', address_confidence: 'high' });
+  const hold = addressedOtherBareSendHold([ask], LARK, 'chat',
+    { now: t0 });
+  assert.equal(hold.held, true);
+  assert.equal(hold.reason, 'addressed_other_hold');
+  assert.deepEqual(hold.held_for, [NINE]);
+  assert.ok(hold.retry_after_ms > 0 && hold.retry_after_ms <= 60_000);
+  assert.equal(hold.duplicate, undefined);
+  // --force overrides the hold.
+  assert.equal(addressedOtherBareSendHold([ask], LARK, 'chat',
+    { now: t0, force: true }), null);
+  // Room-routed hold follows the current candidate after re-route.
+  const routed = msg('rr2', 'operator', 'anyone seen the relay log?',
+    { channel: 'chat', ts: t0 - 35_000, addressed_to: NINE,
+      address_reason: 'room-routed', address_confidence: 'medium',
+      room_route: { routed_to: LARK, attempt: 2 } });
+  assert.equal(addressedOtherBareSendHold([routed], LARK, 'chat',
+    { now: t0 }), null); // re-routed candidate never held
+  assert.deepEqual(addressedOtherBareSendHold([routed], NORD, 'chat',
+    { now: t0 }).held_for, [LARK]);
 });

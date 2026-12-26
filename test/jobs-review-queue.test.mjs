@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createJobsApi, makeJob } from '../pc-relay/jobs-api.mjs';
+import { relayVersion, desktopVersion } from './helpers/hygiene.mjs';
 
 const ROSTER = ['HAL', 'bond', 'nord', 'nine', 'ten'];
 function api(opts = {}) {
@@ -126,9 +127,9 @@ test('relay/desktop/charter carry review queue truth', () => {
     import.meta.url), 'utf8');
   const charter = readFileSync(new URL('../AGENTS.md',
     import.meta.url), 'utf8');
-  assert.match(relay, /roost-72/);
+  assert.ok(relay.includes(relayVersion()));
   assert.match(relay, /Review duty overdue/);
-  assert.match(desk, /roost-73/);
+  assert.ok(desk.includes(desktopVersion()));
   assert.match(desk, /OVERDUE/);
   assert.match(desk, /review_queue/);
   assert.match(charter, /Review queue is a decision queue, not parking/);

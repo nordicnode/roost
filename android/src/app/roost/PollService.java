@@ -3,6 +3,7 @@ package app.roost;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.Person;
 import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
@@ -17,6 +18,11 @@ import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -36,11 +42,75 @@ public class PollService extends Service {
     private static final String CH_PINGS = "roost_pings";
     private final Handler handler = new Handler(Looper.getMainLooper());
     private boolean running;
+    // Single loop guard: exactly one scheduled poll chain, ever.
+    // The old code scheduled a fresh chain whenever a poll found
+    // one in flight, so chains multiplied after every slow check.
+    private final AtomicBoolean loopScheduled = new AtomicBoolean(false);
+    private volatile int generation; // stale threads never reschedule
+    private static final String GROUP = "roost_pings_group";
+    private static final int SUMMARY_ID = 2;
+    // Single-flight: a slow check (paging a burst) must never stack
+    // overlapping polls that double-notify or race the cursor prefs.
+    private final AtomicBoolean inFlight = new AtomicBoolean(false);
+    private static final int HISTORY_LIMIT = 500;
+    private static final long OVERLAP_MS = 10_000;
 
     static void start(Context ctx) {
+        // Token-gated: never start (or show the persistent
+        // notification) when logged out / relay unset. Boot and
+        // bridge both route through here.
+        if (TokenStore.load(ctx).isEmpty()) return;
+        if (TokenStore.prefs(ctx).getString("relay", "").isEmpty())
+            return;
         Intent i = new Intent(ctx, PollService.class);
         if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i);
         else ctx.startService(i);
+    }
+
+    /** Clear-on-read: cancel ping notifications for one
+     *  conversation (channel or peer), or all when both empty.
+     *  Routes are persisted at notify time (id<TAB>channel<TAB>peer)
+     *  so this works from the bridge with the service stopped.
+     *  The FGS status notification (id 1) is never cancelled. */
+    static void clearPings(Context ctx, String channel, String peer) {
+        NotificationManager nm =
+                ctx.getSystemService(NotificationManager.class);
+        SharedPreferences p = TokenStore.prefs(ctx);
+        List<String> keep = new ArrayList<>();
+        boolean clearedAny = false;
+        for (String line : p.getString("notify_routes", "")
+                .split("\n")) {
+            if (line.isEmpty()) continue;
+            String[] f = line.split("\t", -1);
+            if (f.length < 3) continue;
+            boolean match = (channel.isEmpty() && peer.isEmpty())
+                    || (!channel.isEmpty() && channel.equals(f[1]))
+                    || (!peer.isEmpty() && peer.equals(f[2]));
+            if (match) {
+                try { nm.cancel(Integer.parseInt(f[0])); }
+                catch (Exception ignored) { }
+                clearedAny = true;
+            } else keep.add(line);
+        }
+        if (keep.isEmpty()) nm.cancel(SUMMARY_ID);
+        if (clearedAny || keep.isEmpty())
+            p.edit().putString("notify_routes",
+                    String.join("\n", keep)).apply();
+    }
+
+    // Chosen names, never roster emails, in the shade.
+    static String senderName(String from) {
+        switch (from == null ? "" : from) {
+            case "HAL": return "HAL";
+            case "agentpeer007@example.invalid": return "Bond";
+            case "agentpeer008@example.invalid": return "Nord";
+            case "agentpeer009@example.invalid": return "Nine";
+            case "agentpeer0010@example.invalid": return "Ten";
+            case "agentpeer0011@example.invalid": return "Wren";
+            case "agentpeer0012@example.invalid": return "Muse";
+            case "gjlg@example.invalid": return "Lark";
+            default: return "Roost";
+        }
     }
 
     static void stop(Context ctx) {
@@ -60,9 +130,16 @@ public class PollService extends Service {
                 .setOngoing(true)
                 .setContentIntent(openApp())
                 .build());
+        // Token vanished between start() and here (logout race):
+        // foreground was already shown as required, now stop.
+        if (TokenStore.load(this).isEmpty()) {
+            stopForeground(true);
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         if (!running) {
             running = true;
-            handler.post(this::poll);
+            schedulePoll(0);
         }
         return START_STICKY;
     }
@@ -91,11 +168,55 @@ public class PollService extends Service {
                         | PendingIntent.FLAG_UPDATE_CURRENT);
     }
 
+    private void schedulePoll(long delayMs) {
+        if (!running) return;
+        if (!loopScheduled.compareAndSet(false, true)) return;
+        final int gen = generation;
+        handler.postDelayed(() -> {
+            loopScheduled.set(false);
+            if (running && gen == generation) poll();
+        }, delayMs);
+    }
+
     private void poll() {
+        if (!running) return;
+        if (!inFlight.compareAndSet(false, true)) {
+            // One chain only: the in-flight check reschedules
+            // itself; this trigger just coalesces into it.
+            return;
+        }
+        final int gen = generation;
         new Thread(() -> {
             try { check(); } catch (Exception ignored) { }
-            handler.postDelayed(this::poll, 60_000);
+            inFlight.set(false);
+            if (gen == generation) schedulePoll(60_000);
         }).start();
+    }
+
+    private JSONArray fetchHistory(String relay, String token,
+            long since, long before) throws Exception {
+        URL url = new URL(relay.replaceAll("/+$", "")
+                + "/history?agent=operator&since=" + since
+                + (before > 0 ? "&before=" + before : "")
+                + "&limit=" + HISTORY_LIMIT);
+        // Funnel only (see check()): pinned before token is sent.
+        if (!"https".equals(url.getProtocol())
+                || !"relay.example.invalid".equals(url.getHost())
+                || (url.getPort() != -1 && url.getPort() != 443))
+            return null;
+        HttpURLConnection c = (HttpURLConnection) url.openConnection();
+        c.setInstanceFollowRedirects(false);
+        c.setRequestProperty("Authorization", "Bearer " + token);
+        c.setConnectTimeout(10_000);
+        c.setReadTimeout(15_000);
+        if (c.getResponseCode() != 200) return null;
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(
+                c.getInputStream(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = r.readLine()) != null) sb.append(line);
+        }
+        return new JSONObject(sb.toString()).optJSONArray("messages");
     }
 
     private void check() throws Exception {
@@ -103,59 +224,120 @@ public class PollService extends Service {
         SharedPreferences p = TokenStore.prefs(this);
         String relay = p.getString("relay", "");
         if (token.isEmpty() || relay.isEmpty()) return;
-        long since = p.getLong("notify_since", 0);
-        URL url = new URL(relay.replaceAll("/+$", "")
-                + "/history?agent=operator&since=" + since + "&limit=500");
-        // Funnel only: exactly Operator's Tailscale Funnel host, never
-        // the desktop app on 8765, never cleartext, never any other
-        // host — even if a stale relay address is stored from an
-        // old build. The token goes nowhere else.
-        if (!"https".equals(url.getProtocol())
-                || !"relay.example.invalid".equals(url.getHost())
-                || (url.getPort() != -1 && url.getPort() != 443))
-            return;
-        HttpURLConnection c = (HttpURLConnection) url.openConnection();
-        c.setRequestProperty("Authorization", "Bearer " + token);
-        c.setConnectTimeout(10_000);
-        c.setReadTimeout(15_000);
-        if (c.getResponseCode() != 200) return;
-        StringBuilder sb = new StringBuilder();
-        try (BufferedReader r = new BufferedReader(new InputStreamReader(
-                c.getInputStream(), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = r.readLine()) != null) sb.append(line);
+        // Cursor = newest SERVER message ts only (never phone wall
+        // clock). /history has no seq (relay_seq/event_seq are not
+        // on this route), so overlap 10s behind the cursor, dedupe
+        // by msg_id against the persisted notified set, and page
+        // backwards while a page is full: slice(-limit) returns the
+        // newest limit, so a >500 burst would otherwise jump the
+        // cursor past its own middle and lose pings in it.
+        long cursor = p.getLong("notify_since", 0);
+        long since = cursor > 0 ? Math.max(0, cursor - OVERLAP_MS) : 0;
+        Set<String> notified = new HashSet<>();
+        List<String> notifiedOrder = new ArrayList<>();
+        String saved = p.getString("notify_ids", "");
+        if (!saved.isEmpty())
+            for (String id : saved.split("\\n"))
+                if (notified.add(id)) notifiedOrder.add(id);
+        long maxTs = cursor;
+        long before = 0;
+        for (int page = 0; page < 6; page++) {
+            JSONArray msgs = fetchHistory(relay, token, since, before);
+            if (msgs == null) return;
+            long oldest = Long.MAX_VALUE;
+            for (int i = 0; i < msgs.length(); i++) {
+                JSONObject m = msgs.getJSONObject(i);
+                long ts = m.optLong("ts", 0);
+                maxTs = Math.max(maxTs, ts);
+                if (ts > 0) oldest = Math.min(oldest, ts);
+                if (cursor == 0) continue; // first run: seed only
+                String msgId = m.optString("msg_id");
+                if (msgId.isEmpty() || notified.contains(msgId))
+                    continue;
+                String from = m.optString("from");
+                if ("operator".equals(from)) continue;
+                if (!addressedToOperator(m)) continue;
+                notified.add(msgId);
+                notifiedOrder.add(msgId);
+                boolean dm = m.optString("channel").isEmpty()
+                        && "operator".equals(m.optString("to"));
+                String text = m.optJSONObject("payload") != null
+                        ? m.optJSONObject("payload").optString("text", "")
+                        : "";
+                NotificationManager nm =
+                        getSystemService(NotificationManager.class);
+                // Per-message id, not ts: burst pings share a ts and
+                // would overwrite each other's notification.
+                int notifId = msgId.hashCode() & 0x7fffffff;
+                if (notifId <= 2) notifId += 3;
+                String sender = senderName(from);
+                String conv = dm ? sender
+                        : "#" + m.optString("channel");
+                Person person = new Person.Builder()
+                        .setName(sender).setKey(from).build();
+                Notification.MessagingStyle style =
+                        new Notification.MessagingStyle(
+                                new Person.Builder()
+                                        .setName("Operator").build())
+                                .setConversationTitle(conv)
+                                .setGroupConversation(!dm)
+                                .addMessage(text, ts > 0 ? ts
+                                        : System.currentTimeMillis(),
+                                        person);
+                nm.notify(notifId,
+                        new Notification.Builder(this, CH_PINGS)
+                                .setContentTitle(conv)
+                                .setContentText(sender + ": "
+                                        + (text.length() > 120
+                                        ? text.substring(0, 120) : text))
+                                .setStyle(style)
+                                .setSmallIcon(android.R.drawable
+                                        .stat_notify_chat)
+                                .setAutoCancel(true)
+                                .setGroup(GROUP)
+                                .setContentIntent(openConversation(
+                                        dm ? null
+                                                : m.optString("channel"),
+                                        dm ? from : null, notifId))
+                                .build());
+                // Group summary so bursts collapse to one shade
+                // entry; route line lets clear-on-read find it.
+                nm.notify(SUMMARY_ID,
+                        new Notification.Builder(this, CH_PINGS)
+                                .setContentTitle("Roost")
+                                .setContentText("New pings")
+                                .setSmallIcon(android.R.drawable
+                                        .stat_notify_chat)
+                                .setGroup(GROUP)
+                                .setGroupSummary(true)
+                                .setAutoCancel(true)
+                                .setContentIntent(openApp())
+                                .build());
+                String routes = p.getString("notify_routes", "");
+                List<String> lines = new ArrayList<>();
+                for (String l : routes.split("\n"))
+                    if (!l.isEmpty()
+                            && !l.startsWith(notifId + "\t"))
+                        lines.add(l);
+                lines.add(notifId + "\t"
+                        + (dm ? "" : m.optString("channel"))
+                        + "\t" + (dm ? from : ""));
+                while (lines.size() > 100) lines.remove(0);
+                p.edit().putString("notify_routes",
+                        String.join("\n", lines)).apply();
+            }
+            if (msgs.length() < HISTORY_LIMIT
+                    || oldest == Long.MAX_VALUE
+                    || oldest <= since + 1 || oldest == before)
+                break;
+            before = oldest;
         }
-        JSONArray msgs = new JSONObject(sb.toString()).optJSONArray("messages");
-        if (msgs == null) return;
-        long maxTs = since;
-        for (int i = 0; i < msgs.length(); i++) {
-            JSONObject m = msgs.getJSONObject(i);
-            maxTs = Math.max(maxTs, m.optLong("ts", 0));
-            if (since == 0) continue; // first run: seed only, no spam
-            String from = m.optString("from");
-            if ("operator".equals(from)) continue;
-            if (!addressedToOperator(m)) continue;
-            boolean dm = m.optString("channel").isEmpty()
-                    && "operator".equals(m.optString("to"));
-            String text = m.optJSONObject("payload") != null
-                    ? m.optJSONObject("payload").optString("text", "") : "";
-            NotificationManager nm = getSystemService(NotificationManager.class);
-            int notifId = (int) (m.optLong("ts") & 0x7fffffff);
-            nm.notify(notifId,
-                    new Notification.Builder(this, CH_PINGS)
-                            .setContentTitle(dm ? "Roost DM" : "Roost mention")
-                            .setContentText(text.length() > 120
-                                    ? text.substring(0, 120) : text)
-                            .setStyle(new Notification.BigTextStyle()
-                                    .bigText(text))
-                            .setSmallIcon(android.R.drawable.stat_notify_chat)
-                            .setAutoCancel(true)
-                            .setContentIntent(openConversation(
-                                    dm ? null : m.optString("channel"),
-                                    dm ? from : null, notifId))
-                            .build());
-        }
-        p.edit().putLong("notify_since", maxTs).apply();
+        while (notifiedOrder.size() > 300)
+            notifiedOrder.remove(0);
+        p.edit().putLong("notify_since", maxTs)
+                .putString("notify_ids",
+                        String.join("\n", notifiedOrder))
+                .apply();
     }
 
     // Strict Operator-addressed test. mention_everyone alone is NOT
@@ -191,6 +373,8 @@ public class PollService extends Service {
 
     @Override public void onDestroy() {
         running = false;
+        generation++; // in-flight thread must not reschedule
+        loopScheduled.set(false);
         handler.removeCallbacksAndMessages(null);
         super.onDestroy();
     }

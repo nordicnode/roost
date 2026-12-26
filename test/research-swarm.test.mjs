@@ -160,3 +160,54 @@ test('action phase: owned forge jobs + verification + kill criteria; pure resear
   assert.equal(pap.action_required, false); assert.equal(pap.jobs.length, 0);
   assert.match(pap.note, /synthesis is the deliverable/);
 });
+
+test('e2e regressions: when!=historical, blank rec, dup packets, diversity gap seats, saturation', async () => {
+  const { classifyQuestion: cq, gapAnalysis: ga, stoppingDecision: sd,
+    adaptiveCoverage: ac, synthesizeAdaptive: sa, researchShapes } =
+    await import('../src/research-swarm.mjs');
+  assert.notEqual(cq('What breaks first when a research mission launches?'), 'historical');
+  assert.equal(cq('When did Roman concrete first appear in history?'), 'historical');
+  const plan = adaptivePlan('How to learn a language as an adult well?', { id: 'e2e-lang', seats: 3 });
+  const pkt = s => ({ agent: s.agent, seat_id: s.seat_id, question_id: plan.id, subagents: 1,
+    claims: [0, 1].map(j => ({ claim: 'c' + j, source_title: 'S',
+      source_url: 'https://same.example.org/' + j, source_date: '2025',
+      kind: 'spec', applicability: 'a', confidence: 'high' })),
+    recommendations: ['r'], open_questions: [] });
+  const all = plan.seats.map(pkt);
+  assert.equal(ac(plan, [...all, ...all]).claims, 6, 'duplicates do not inflate');
+  const gaps = ga(plan, all);
+  assert.ok(gaps.nextSeats.length >= 2, 'diversity gaps generate seats');
+  assert.ok(gaps.gaps.every(g => g.subquestion));
+  const sat = sd(plan, all, { round: 2, previousClaims: 6 });
+  assert.equal(sat.stop, true);
+  assert.match(sat.reason, /saturated.*gaps named/);
+  const md = sa(plan, all, { round: 3 });
+  assert.match(md, /- Gap: domains 1\/3/);
+  const blank = pkt(plan.seats[0]); blank.recommendations = ['  '];
+  assert.ok(validateAdaptivePacket(blank, plan).length > 0);
+  const shapes = researchShapes(plan);
+  assert.match(shapes.submit_packet, /POST \/research\/e2e-lang\/packets/);
+  assert.match(shapes.claim_seat, /Only seated agents owe a reply/);
+  assert.ok(boardJobsAdaptive(plan).seats[0].body.includes('packet_template')
+    || boardJobsAdaptive(plan).seats[0].body.includes('Packet template'));
+});
+
+test('wake digest: seated/observe + seats + plan path survive truncation', async () => {
+  const { wakeDigestText, leanWakeLine } = await import('../src/warm-responder.mjs');
+  const old = 'Research launched: "a very long question ' + 'x'.repeat(300) + '"\n'
+    + '@Nine s1-sources (investigator): sources\n@Ten s2-mechanism: mechanism\n'
+    + 'Plan: shared/research/ten-e2e/plan.json';
+  const d = wakeDigestText(old, 240);
+  assert.ok(d.length <= 240);
+  assert.match(d, /@Nine s1-sources/);
+  assert.match(d, /shared\/research\/ten-e2e\/plan\.json/);
+  const fresh = 'Research abc — seated (reply owed): Nine, Ten; unseated observe, '
+    + 'no reply owed. Plan: shared/research/abc/plan.json. Seats: Nine s1, Ten s-dissent.\n'
+    + 'detail '.repeat(80);
+  assert.match(wakeDigestText(fresh, 240), /unseated observe/);
+  assert.equal(wakeDigestText('short', 240), 'short');
+  const lean = leanWakeLine({ msg_id: 'm1', channel: 'roost-dev', from: 'HAL',
+    text: fresh, wake_action: 'observe', do_not_reply: true,
+    research_launch: { id: 'abc', seated: ['Nine', 'Ten'] } });
+  assert.deepEqual(lean.research_launch.seated, ['Nine', 'Ten']);
+});

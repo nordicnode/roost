@@ -70,7 +70,20 @@ final class TokenStore {
     }
 
     static void clear(Context ctx) {
-        prefs(ctx).edit().remove("iv").remove("ct").apply();
+        // Logout also resets the notification cursor: the next
+        // login (possibly a different token) reseeds from now
+        // instead of bursting stale pings or leaking the old
+        // account's notified-id set.
+        prefs(ctx).edit().remove("iv").remove("ct")
+                .remove("notify_since").remove("notify_ids")
+                .remove("notify_routes").apply();
+    }
+
+    /** Token replaced (not first save): reset notify cursor. */
+    static void resetNotify(Context ctx) {
+        prefs(ctx).edit().remove("notify_since")
+                .remove("notify_ids").remove("notify_routes")
+                .apply();
     }
 
     static SharedPreferences prefs(Context ctx) {

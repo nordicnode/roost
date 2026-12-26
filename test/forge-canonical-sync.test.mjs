@@ -18,6 +18,9 @@ import { execFileSync } from 'node:child_process';
 import { createForge, CANONICAL_SURFACES } from '../pc-relay/forge-lite.mjs';
 import { SURFACES } from '../tools/publish-canonical.mjs';
 import { createRelay, parseConfig } from '../pc-relay/relay.mjs';
+import { signCanonicalManifest, canonicalTreeHash }
+  from '../pc-relay/operator-signing.mjs';
+import { sshKeygenSkip } from './helpers/hygiene.mjs';
 
 const git = (args, cwd) =>
   execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
@@ -59,7 +62,7 @@ test('CANONICAL_SURFACES mirrors publish-canonical SURFACES', () => {
   assert.deepEqual(CANONICAL_SURFACES, SURFACES.map(([repo]) => repo));
 });
 
-test('seed sync migrates the 5 live empty branches, skips commits/review', () => {
+test('seed sync migrates the 5 live empty branches, skips commits/review', { skip: sshKeygenSkip }, () => {
   const { forge, key } = setup();
   const seedMain = forge.status().json.main_sha;
   // The 5 live entries from the screenshot (agent, scopes, epoch).
@@ -198,7 +201,7 @@ test('seed sync migrates the 5 live empty branches, skips commits/review', () =>
   assert.equal(entryOf(forge, live[1][0]).epoch, 6);
 });
 
-test('re-claim self-heals an empty branch stranded by a later landing', () => {
+test('re-claim self-heals an empty branch stranded by a later landing', { skip: sshKeygenSkip }, () => {
   const { forge } = setup();
   const a = forge.claim({ jobId: 'job-a', agent: 'Wren',
     scopes: ['peer/**'], epoch: 1 });
@@ -234,7 +237,7 @@ test('re-claim self-heals an empty branch stranded by a later landing', () => {
   assert.ok(a.json.fence_token !== re.json.fence_token);
 });
 
-test('relay route: HAL only, manifest-verified, dry-run then sync', async () => {
+test('relay route: HAL only, manifest-verified, dry-run then sync', { skip: sshKeygenSkip }, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'relay-forge-sync-'));
   dirs.push(dir);
   const dataDir = path.join(dir, 'data');
@@ -253,9 +256,16 @@ test('relay route: HAL only, manifest-verified, dry-run then sync', async () => 
       sha256: crypto.createHash('sha256').update(buf).digest('hex') });
   }
   fs.mkdirSync(path.join(shared, 'canonical'), { recursive: true });
+  // R6 C2: sync-canonical verifies the operator signature first;
+  // ephemeral keypair injected as the operator roster.
+  const opKeys = crypto.generateKeyPairSync('ed25519');
+  const opPub = opKeys.publicKey.export({ type: 'spki', format: 'pem' });
+  const opPriv = opKeys.privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const unsignedManifest = { kind: 'roost-canonical-manifest/1',
+    epoch: 3, tree_sha256: canonicalTreeHash(manifestFiles),
+    published_at: '2026-12-25T00:00:00.000Z', files: manifestFiles };
   fs.writeFileSync(path.join(shared, 'canonical', 'manifest.json'),
-    JSON.stringify({ epoch: 3, tree_sha256: 'tree-test',
-      published_at: '2026-12-25T00:00:00.000Z', files: manifestFiles }));
+    JSON.stringify(signCanonicalManifest(opPriv, unsignedManifest)));
   const HAL = 'hal-token-0123456789abcdef0001';
   const BOND = 'bond-token-0123456789abcdef002';
   const tokensFile = path.join(dir, 'agent-tokens.json');
@@ -266,7 +276,8 @@ test('relay route: HAL only, manifest-verified, dry-run then sync', async () => 
     token: 'shared-token-0123456789abcdef',
     agentTokensFile: tokensFile, requireAgentTokens: true,
     roster: ['operator', 'HAL', 'bond'],
-    desktopHealthUrl: 'off', log: () => {} });
+    desktopHealthUrl: 'off', log: () => {},
+    operatorPublicKeyPem: opPub });
   const relay = createRelay(cfg);
   const addr = await relay.listen();
   const base = `http://127.0.0.1:${addr.port}`;
@@ -302,6 +313,24 @@ test('relay route: HAL only, manifest-verified, dry-run then sync', async () => 
     const drift = await call('HAL', HAL, {});
     assert.equal(drift.status, 409);
     assert.deepEqual(drift.json.mismatch, ['peer/agent-peer.mjs']);
+    assert.equal((await forgeStatus()).main_sha, r.json.main_sha);
+    // R6 C2 tamper drill: unsigned and tampered manifests refuse
+    // sync before any byte moves, main untouched.
+    fs.writeFileSync(path.join(shared, 'canonical', 'manifest.json'),
+      JSON.stringify(unsignedManifest));
+    const unsigned = await call('HAL', HAL, {});
+    assert.equal(unsigned.status, 403);
+    assert.equal(unsigned.json.manifest_signature.code, 'unsigned');
+    const tampered = signCanonicalManifest(opPriv, unsignedManifest);
+    tampered.files = tampered.files.map(f =>
+      f.path === 'peer/agent-peer.mjs'
+        ? { ...f, sha256: '0'.repeat(64) } : f);
+    tampered.tree_sha256 = canonicalTreeHash(tampered.files);
+    fs.writeFileSync(path.join(shared, 'canonical', 'manifest.json'),
+      JSON.stringify(tampered));
+    const bad = await call('HAL', HAL, {});
+    assert.equal(bad.status, 403);
+    assert.equal(bad.json.manifest_signature.code, 'bad-signature');
     assert.equal((await forgeStatus()).main_sha, r.json.main_sha);
   } finally { await relay.close(); }
 });

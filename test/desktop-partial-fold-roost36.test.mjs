@@ -6,6 +6,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { desktopVersion } from './helpers/hygiene.mjs';
 const desktop = readFileSync(
   new URL('../desktop/agent-room.mjs', import.meta.url), 'utf8');
 function renderUi() {
@@ -46,7 +47,7 @@ test('served UI compiles, roost-36, both folds wired', () => {
   const html = renderUi();
   const m = html.match(/<script>([\s\S]*)<\/script>/);
   assert.doesNotThrow(() => new Function(m[1]));
-  assert.match(desktop, /UI_VERSION = '2026-12-24-roost-3[678]'/);
+  assert.ok(desktop.includes(`UI_VERSION = '${desktopVersion()}'`));
   for (const needle of ['desktopPerAgentDiff', 'data-per-agent-index',
     'diffAgentFilter', 'commentResolveLive.begin',
     'commentResolveLive.ack', 'commentResolveLive.applyRemote',

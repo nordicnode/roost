@@ -18,12 +18,35 @@
 // breach reason. A late answer still lands on the entry and flips
 // missed -> answered_late; the breach reason is preserved, never
 // erased by eventually answering.
+//
+// Clock rule (R6): deadlines/escalations/latencies run from the
+// RELAY RECEIVE time (`now` at registration, stamped as ts /
+// received_at / registered_at), never the client-supplied e.ts —
+// a future client clock used to defer breach forever and a stale
+// one made a fresh ask instantly missed. Client ts is kept only
+// as clamped diagnostics (client_ts, +/- skew bound). Open debts
+// are capped per sender (excess newest dropped at prune, existing
+// debts never evicted by a flood) and summary/view work is
+// bounded regardless of legacy/corrupt state size.
 
 export const LEDGER_DEADLINE_MS = 10_000;
 export const LEDGER_ESCALATIONS_MS = [15_000, 30_000, 60_000];
 export const LEDGER_MISSED_MS = 10 * 60_000; // daemon pending TTL
 export const LEDGER_BARE_LINK_MS = 120_000; // daemon answerLinkFor window
 export const LEDGER_MAX_ENTRIES = 500;
+export const LEDGER_MAX_OPEN_PER_SENDER = 64;
+export const LEDGER_CLIENT_TS_SKEW_MS = 5 * 60_000;
+export const LEDGER_SUMMARY_MAX_ENTRIES = 500;
+export const LEDGER_SUMMARY_MAX_LATENCIES = 256;
+
+// Clamp a client-supplied timestamp to a sane window around the
+// relay receive time; non-finite/absent -> null (never trusted).
+export function clampClientTs(clientTs, receivedAt) {
+  const n = Number(clientTs);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return Math.min(receivedAt + LEDGER_CLIENT_TS_SKEW_MS,
+    Math.max(receivedAt - LEDGER_CLIENT_TS_SKEW_MS, n));
+}
 
 const AGENTS = roster => (roster ?? []).filter(a => a !== 'operator');
 const wordCount = t => String(t ?? '').trim().split(/\s+/)
@@ -104,15 +127,21 @@ const seatRecord = seat => ({ seat, status: 'owed',
 export function ledgerEntryFor(e, roster, now = Date.now()) {
   const owed = classifyOwed(e, roster);
   if (!owed || !owed.seats.length) return null;
-  const ts = Number(e.ts) > 0 ? Number(e.ts) : now;
+  // Relay receive time is the only deadline clock (see header).
+  const ts = now;
+  const clientTs = clampClientTs(e.ts, now);
   return { msg_id: e.msg_id, group_id: e.group_id ?? null,
+    relay_seq: Number.isInteger(e.relay_seq) ? e.relay_seq : null,
+    dedupe_key: e.dedupe_key ?? `${e.from}:${e.msg_id}`,
     channel: e.channel ?? null, to: e.to ?? null, from: e.from,
     kind: owed.kind, collective: owed.collective,
     address_reason: e.address_reason ?? null,
     addressed_hint: owed.addressed_hint ?? null,
     question: questionShape(e.payload?.text),
     text: String(e.payload?.text ?? '').slice(0, 160),
-    ts, registered_at: now,
+    ts, received_at: now, registered_at: now,
+    client_ts: clientTs,
+    client_ts_clamped: clientTs != null && clientTs !== Number(e.ts),
     deadline_at: ts + LEDGER_DEADLINE_MS,
     deadline_ms: LEDGER_DEADLINE_MS,
     status: 'open', answered_by: null, answered_at: null,
@@ -299,14 +328,26 @@ export function sweepLedger(entries, now = Date.now()) {
   return events;
 }
 
-export function pruneLedger(entries, now = Date.now()) {
+export function pruneLedger(entries, now = Date.now(),
+    { maxOpenPerSender = LEDGER_MAX_OPEN_PER_SENDER,
+      maxEntries = LEDGER_MAX_ENTRIES } = {}) {
   const list = [...(entries ?? [])];
-  // Keep every open/breached entry; cap closed history.
-  const open = list.filter(e => Object.values(e.seats ?? {})
-    .some(seatOpen));
-  const closed = list.filter(e => !open.includes(e))
+  const isOpen = e => Object.values(e.seats ?? {}).some(seatOpen);
+  // Per-sender open cap: keep the EARLIEST open debts per sender,
+  // drop excess newest — a flood from one sender cannot grow the
+  // ledger unbounded or evict debts already owed. Total open is
+  // likewise bounded by maxEntries (earliest first).
+  const openBySender = new Map();
+  const open = [];
+  for (const e of list.filter(isOpen).sort((a, b) => a.ts - b.ts)) {
+    const n = openBySender.get(e.from) ?? 0;
+    if (n >= maxOpenPerSender || open.length >= maxEntries) continue;
+    openBySender.set(e.from, n + 1);
+    open.push(e);
+  }
+  const closed = list.filter(e => !isOpen(e))
     .sort((a, b) => b.ts - a.ts)
-    .slice(0, Math.max(0, LEDGER_MAX_ENTRIES - open.length));
+    .slice(0, Math.max(0, maxEntries - open.length));
   return [...open, ...closed].sort((a, b) => a.ts - b.ts);
 }
 
@@ -315,8 +356,17 @@ const latency = (entry, seat) => seat.published_at
 
 export function ledgerView(entries, { now = Date.now(), seat = null,
     status = null, limit = 100 } = {}) {
-  const rows = [...(entries ?? [])].sort((a, b) => b.ts - a.ts)
-    .filter(e => !seat || e.seats?.[seat])
+  const cap = Math.min(500, Math.max(1, Number(limit) || 100));
+  // Bounded work: select at most `cap` rows before mapping seat
+  // detail, however large legacy state is.
+  const selected = [];
+  for (const e of [...(entries ?? [])].sort((a, b) => b.ts - a.ts)) {
+    if (seat && !e.seats?.[seat]) continue;
+    if (status && entryStatus(e, now) !== status) continue;
+    selected.push(e);
+    if (selected.length >= cap) break;
+  }
+  const rows = selected
     .map(e => ({ ...e, status: entryStatus(e, now),
       seats: Object.fromEntries(Object.entries(e.seats ?? {})
         .map(([id, s]) => [id, { ...s,
@@ -324,9 +374,7 @@ export function ledgerView(entries, { now = Date.now(), seat = null,
           seen_latency_ms: s.seen_at ? s.seen_at - e.ts : null,
           typing_latency_ms: s.typing_at ? s.typing_at - e.ts : null,
           breached: seatOpen(s) && now > e.deadline_at
-            || s.status === 'answered_late' || s.status === 'missed' }])) }))
-    .filter(e => !status || e.status === status)
-    .slice(0, Math.min(500, Math.max(1, Number(limit) || 100)));
+            || s.status === 'answered_late' || s.status === 'missed' }])) }));
   return rows;
 }
 
@@ -339,7 +387,12 @@ export function ledgerSummary(entries, roster, now = Date.now()) {
       oldest_open_age_ms: null, last_breach_reason: null,
       last_breach_at: null, publish_latencies_ms: [] };
   let open = 0, breachedOpen = 0, missed = 0;
-  for (const entry of entries ?? []) {
+  // Bounded summary: scan only the most recent entries and keep a
+  // capped latency sample per seat, whatever legacy state holds.
+  // `truncated` says so honestly when older entries were skipped.
+  const all = [...(entries ?? [])].sort((a, b) => b.ts - a.ts);
+  const scanned = all.slice(0, LEDGER_SUMMARY_MAX_ENTRIES);
+  for (const entry of scanned) {
     for (const seat of Object.values(entry.seats ?? {})) {
       const row = perSeat[seat.seat];
       if (!row) continue;
@@ -354,7 +407,10 @@ export function ledgerSummary(entries, roster, now = Date.now()) {
       } else if (row[seat.status] != null) row[seat.status]++;
       if (seat.status === 'missed') missed++;
       const lat = latency(entry, seat);
-      if (lat != null) row.publish_latencies_ms.push(lat);
+      if (lat != null
+          && row.publish_latencies_ms.length
+            < LEDGER_SUMMARY_MAX_LATENCIES)
+        row.publish_latencies_ms.push(lat);
       if (seat.breach_reason
           && (row.last_breach_at == null
             || entry.ts > row.last_breach_at)) {
@@ -373,7 +429,10 @@ export function ledgerSummary(entries, roster, now = Date.now()) {
     delete row.publish_latencies_ms;
   }
   return { open, breached_open: breachedOpen, missed,
-    entries: (entries ?? []).length, per_seat: perSeat,
+    entries: all.length, scanned_entries: scanned.length,
+    truncated: all.length > scanned.length,
+    max_open_per_sender: LEDGER_MAX_OPEN_PER_SENDER,
+    per_seat: perSeat,
     deadline_ms: LEDGER_DEADLINE_MS,
     escalations_ms: LEDGER_ESCALATIONS_MS, server_time: now };
 }

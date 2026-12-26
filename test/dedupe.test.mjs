@@ -136,17 +136,19 @@ test('group_id reuse: distinct replies sharing a group both wake', () => {
   assert.equal(r.duplicates.length, 0);
 });
 
-test('legacy direct + room copies collapse regardless of channel/to', () => {
+test('legacy direct + room copies collapse on group_id; text key is channel-scoped (F8)', () => {
   const d = new MessageDeduper();
   const r = classifyBatch([
     msg({ msg_id: 'l1', group_id: 'lg1', to: 'HAL', channel: null, payload: { text: 'Mobile test — sending from the phone route works.' } }),
     msg({ msg_id: 'l2', group_id: 'lg1', to: null, channel: 'room', payload: { text: 'Mobile test — sending from the phone route works.' }, ts: NOW + 1 }),
-    // No group_id at all, and legacy to:'room' with channel:null.
+    // No group_id: DM copy and room copy are different scopes, so
+    // the channel-scoped text key (F8) lets both wake — fanout
+    // copies that must collapse share a group_id (l1/l2 above).
     msg({ msg_id: 'l3', from: 'agentpeer0010@example.invalid', to: 'HAL', channel: null, payload: { text: 'landed twice?' }, ts: NOW + 5000 }),
     msg({ msg_id: 'l4', from: 'agentpeer0010@example.invalid', to: 'room', channel: null, payload: { text: 'landed twice?' }, ts: NOW + 5001 }),
   ], { deduper: d, now: NOW + 6000 });
-  assert.deepEqual(r.wake.map(m => m.msg_id), ['l1', 'l3']);
-  assert.equal(r.duplicates.length, 2);
+  assert.deepEqual(r.wake.map(m => m.msg_id), ['l1', 'l3', 'l4']);
+  assert.equal(r.duplicates.length, 1);
 });
 
 test('same text legitimately repeated later wakes again (text + group windows)', () => {
@@ -196,9 +198,10 @@ test('inline clients use content-scoped dedupe keys, never channel-scoped group'
 });
 
 // 0010's dedupe-fix acceptance (2026-12-24, 18 checks), run against the
-// canonical module. Two deliberate canonical differences from 0010's local
-// copy: the no-group text window is 15s (not 60s) and channel is out of
-// the text key too (legacy direct+room copies without a group collapse).
+// canonical module. Canonical differences from 0010's local copy: the
+// no-group text window is 15s (not 60s), and since F8 (UX/CLI PR-3)
+// the text key is channel-scoped while the group key stays
+// channel-agnostic (fanout copies share a group_id).
 test('0010 acceptance: channel out, tray lifecycle in, windows anchored (18 checks)', () => {
   const T = NOW;
   const m = (id, over = {}) => msg({ msg_id: id, from: 'HAL', channel: 'chat', to: null,
@@ -229,7 +232,8 @@ test('0010 acceptance: channel out, tray lifecycle in, windows anchored (18 chec
     got.push(d.accept(m('c2', { group_id: 'tr1', ts: T + 2_000, payload: chunk(2) })));
     got.push(d.accept(m('c3', { group_id: 'tr1', channel: null, to: 'HAL', ts: T + 3_000, payload: chunk(1) })));
   }
-  { // 4. No-group text path: 15s anchored window, channel out, decided_seq in.
+  { // 4. No-group text path: 15s anchored window, channel-scoped
+    // since F8 (d3 in another channel wakes), decided_seq in.
     const d = new MessageDeduper();
     got.push(d.accept(m('d1')));
     got.push(d.accept(m('d2', { ts: T + 10_000 })));
@@ -241,7 +245,7 @@ test('0010 acceptance: channel out, tray lifecycle in, windows anchored (18 chec
     true, false, false, false,
     true, true, false, true, true,
     true, true, true, false,
-    true, false, false, true, true,
+    true, false, true, true, true,
   ]);
   assert.equal(got.length, 18);
   // Inline copies carry the lifecycle fingerprint too.
@@ -607,4 +611,39 @@ test('outbound suppression scopes to same question (root-fix-all)', async () => 
     const src = readFileSync(new URL(f, import.meta.url), 'utf8');
     assert.match(src, /candidate\.reply_to && r\.reply_to !== candidate\.reply_to/, f);
   }
+});
+
+test('F8 channel-scoped text dedupe: yes in #chat, yes in #roost-dev', async () => {
+  const { textDedupeScope, dedupeKeys, outboundDuplicate } =
+    await import('../src/dedupe.mjs');
+  const d = new MessageDeduper();
+  const yes = (id, channel, ts, group_id) => msg({ msg_id: id,
+    from: 'agentpeer008@example.invalid', to: null, channel, ts,
+    group_id, payload: { text: 'yes' } });
+  // Same sender, same text, distinct groups, 2s apart, different
+  // channels: both wake (was: second deduped away).
+  assert.equal(d.accept(yes('y1', 'chat', NOW, 'yg1')), true);
+  assert.equal(d.accept(yes('y2', 'roost-dev', NOW + 2000, 'yg2')), true);
+  // Same channel repeat inside the window still dedupes.
+  assert.equal(d.accept(yes('y3', 'chat', NOW + 3000, 'yg3')), false);
+  // Fanout copies across channels still collapse on group_id.
+  assert.equal(d.accept(yes('y4', 'osdf-dev', NOW + 100, 'yg1')), false);
+  assert.equal(textDedupeScope({ channel: 'room' }), 'channel:chat');
+  assert.equal(textDedupeScope({ channel: null, to: 'HAL' }), 'dm:HAL');
+  assert.match(dedupeKeys(yes('y5', 'chat', NOW, null))
+    .find(k => k.key.startsWith('t:')).key,
+    /^t:agentpeer008@example\.invalid:channel:chat:yes$/);
+  // F20: outbound addressed set reads mentions metadata, so the
+  // same bare vocative text to disjoint peers is not a duplicate
+  // even though the text itself was never rewritten with @tags.
+  const rec = [{ scope: 'channel:chat', reply_to: null, msg_id: 'o1',
+    at: NOW, text: 'Wren, Lark: can you pair on the relay?',
+    mentions: ['agentpeer0011@example.invalid', 'gjlg@example.invalid'] }];
+  assert.equal(outboundDuplicate(rec, { scope: 'channel:chat',
+    reply_to: null, text: rec[0].text,
+    mentions: ['agentpeer008@example.invalid'] }, { now: NOW + 1000 }), null);
+  assert.equal(outboundDuplicate(rec, { scope: 'channel:chat',
+    reply_to: null, text: rec[0].text,
+    mentions: ['gjlg@example.invalid'] }, { now: NOW + 1000 })?.reason,
+    'duplicate_content');
 });

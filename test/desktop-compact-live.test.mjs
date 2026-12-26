@@ -7,6 +7,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { desktopVersion } from './helpers/hygiene.mjs';
 
 const desktop = readFileSync(
   new URL('../desktop/agent-room.mjs', import.meta.url), 'utf8');
@@ -347,7 +348,7 @@ test('wiring: WS subscription, shared ingest, seen-on-view, live presence', () =
   assert.doesNotMatch(desktop, /max-width:150px/);
   assert.match(desktop, /\.mem \.who\{flex:1;min-width:0\}/);
   assert.match(desktop, /title="'\+esc\(status\)\+'"/);
-  assert.match(desktop, /UI_VERSION = '\d{4}-\d{2}-\d{2}-roost-\d+'/);
+  assert.ok(desktop.includes(`UI_VERSION = '${desktopVersion()}'`));
   // Build stamp: full ui_version visible in a tiny fixed corner pill,
   // click-through, lifted above the mobile nav on small screens.
   assert.match(desktop, /<div id=buildstamp aria-label="Roost build \$\{UI_VERSION\}">\$\{UI_VERSION\}<\/div>/);
@@ -442,7 +443,7 @@ test('claim keys literal-only (HAL pin): desktop variants pass unfolded', () => 
   assert.deepEqual(claims.map(c => c.key), ['slice-foo']);
 });
 
-test('room switch restores per-room scroll (never top); no Show more clamp', () => {
+test('room switch restores per-room scroll (never top); D11 clamp only', () => {
   assert.match(desktop, /const scrollPos=\{\}/);
   // roost-20: switched restore is bottom-aware + reload-pending aware,
   // still per-room saved scroll, never top. roost-34: anchor first,
@@ -451,7 +452,8 @@ test('room switch restores per-room scroll (never top); no Show more clamp', () 
   assert.match(desktop, /if\(scrollBottom\[target\]\|\|scrollPos\[target\]==null\)/);
   assert.match(desktop, /else if\(!alignScrollAnchor\(d,scrollAnchor\[target\]\)\)/);
   assert.match(desktop, /d\.scrollTop=scrollPos\[target\];\}/);
-  assert.doesNotMatch(desktop, /Show more|Show less|body\.long|class=more/);
+  assert.match(desktop, /data-showmore/); // D11 long-message clamp
+  assert.doesNotMatch(desktop, /body\.long|class=more/);
 });
 
 test('served UI script parses (template escapes intact)', async () => {

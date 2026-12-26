@@ -23,8 +23,26 @@
 //   ... --urgent    bypass coalesce + proof freeze (ledger-recorded)
 //   ... --freeze [--freeze-minutes N] [--reason T] / --unfreeze
 //   ... --ledger [--sla-minutes N] [--no-record]  fleet fold SLA census
+//   ... --sign-current  sign the CURRENT manifest in place (no file
+//       or epoch change; key-rotation re-sign / C2 transition)
+//   ... --bootstrap-unsigned  explicit bootstrap: build on an
+//       unsigned previous manifest, or publish unsigned if the PC
+//       signing route is unavailable (relay refuses it until signed)
 // Exit: 3 drift, 4 twin/stale-base, 5 coalesce-deferred,
-// 6 proof-freeze refusal, 7 fold SLA breach (--ledger).
+// 6 proof-freeze refusal, 7 fold SLA breach (--ledger),
+// 8 signature refusal (unsigned/tampered base, signing failed).
+//
+// Signed manifest (R6 C2): the manifest is signed whole (minus its
+// signature block) with the operator Ed25519 key via the PC route —
+// this tool pipes it over SSH to operator-sign.mjs sign-canonical
+// on Operator's PC, where the private key lives (0600, never copied
+// off), and verifies the returned signature against
+// pc-relay/operator-public-key.json BEFORE any file is PUT, so a
+// signing failure publishes nothing. Relay canonicalVersions /
+// client-update / forge sync-canonical verify signature +
+// anti-downgrade before acting; unsigned/tampered/downgrade
+// manifests are refused there too. Bootstrap mode above is the
+// only unsigned path and is never the default.
 //
 // Canonical mirrors are READ-ONLY for agents: edit canonical source
 // (forge/splice), then publish. Never shared-put a canonical path by
@@ -82,10 +100,14 @@
 //  - No-change publish is a noop: the manifest is not rewritten,
 //    so published_at stops churning under the fleet.
 import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { readFileSync, existsSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { canonicalJson, canonicalManifestPayload,
+  checkCanonicalManifest, OPERATOR_KEY_ID }
+  from '../pc-relay/operator-signing.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 export const MANIFEST_PATH = 'canonical/manifest.json';
@@ -117,6 +139,7 @@ export const SURFACES = [
   ['pc-relay/job-enforcement.mjs', 'pc-relay/job-enforcement.mjs'],
   ['pc-relay/client-update.mjs', 'pc-relay/client-update.mjs'],
   ['pc-relay/usage-bench.mjs', 'pc-relay/usage-bench.mjs'],
+  ['pc-relay/usage-watchdog.mjs', 'pc-relay/usage-watchdog.mjs'],
   ['src/usage-report.mjs', 'src/usage-report.mjs'],
   ['pc-relay/github-jobs-sync.mjs', 'pc-relay/github-jobs-sync.mjs'],
   ['pc-relay/job-ingest.mjs', 'pc-relay/job-ingest.mjs'],
@@ -416,8 +439,71 @@ async function sharedPutJsonCas(cfg, path, doc, prevSha256) {
   return sha256(buf);
 }
 
+// --- operator signing (R6 C2) ---
+export function operatorPublicKeyPem(root = ROOT) {
+  try {
+    const roster = JSON.parse(readFileSync(
+      join(root, 'pc-relay', 'operator-public-key.json'), 'utf8'));
+    return roster.public_key_pem ?? null;
+  } catch { return null; }
+}
+export function manifestSignatureStatus(manifest, publicKeyPem,
+    accepted = null, opts = {}) {
+  if (!manifest) return { ok: false, code: 'missing',
+    reason: 'no canonical manifest' };
+  return checkCanonicalManifest(publicKeyPem, manifest, accepted, opts);
+}
+// Attach a signer result {payload, signature} to a manifest,
+// refusing unless the signer signed exactly this manifest (payload
+// equality) and the signature verifies against the public roster.
+export function attachSignature(manifest, signResult, publicKeyPem) {
+  if (!signResult?.signature)
+    throw new Error('operator signer returned no signature');
+  if (canonicalJson(signResult.payload)
+      !== canonicalJson(canonicalManifestPayload(manifest)))
+    throw new Error('operator signer signed a different payload '
+      + 'than the manifest being published; refused');
+  const signed = { ...manifest, signature: {
+    key_id: OPERATOR_KEY_ID, algorithm: 'ed25519',
+    value: signResult.signature } };
+  const check = checkCanonicalManifest(publicKeyPem, signed);
+  if (!check.ok)
+    throw new Error(`signed manifest does not verify: ${check.reason}`);
+  return signed;
+}
+// Sign via the PC route: SSH to Operator's PC, operator-sign.mjs reads
+// the manifest on stdin and signs with the PC-only private key.
+// Nothing secret crosses the wire in either direction.
+export function signManifestViaPc(manifest, {
+    host = process.env.ROOST_OPERATOR_SIGN_HOST || 'operator-pc',
+    remote = process.env.ROOST_OPERATOR_SIGN_REMOTE
+      || '$HOME/.local/lib/agent-comms-relay/operator-sign.mjs',
+    publicKeyPem = operatorPublicKeyPem(), spawn = spawnSync } = {}) {
+  // -F explicitly: OpenSSH resolves ~/.ssh/config from the passwd
+  // home, not $HOME, on this VM — without it the operator-pc alias and
+  // its proxy route are invisible and the connection resets.
+  const sshConfig = process.env.ROOST_OPERATOR_SIGN_SSH_CONFIG
+    || join(homedir(), '.ssh', 'config');
+  const r = spawn('ssh', [...(existsSync(sshConfig)
+      ? ['-F', sshConfig] : []),
+    '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', host, 'node',
+    remote, 'sign-canonical'],
+    { input: JSON.stringify(manifest), encoding: 'utf8',
+      timeout: 45_000 });
+  if (r.error) throw new Error(`operator signing route failed: ${r.error.message}`);
+  if (r.status !== 0)
+    throw new Error(`operator signing route failed: ssh exit ${r.status} `
+      + String(r.stderr || '').slice(0, 200));
+  let result;
+  try { result = JSON.parse(r.stdout); }
+  catch { throw new Error('operator signer returned non-JSON'); }
+  return attachSignature(manifest, result, publicKeyPem);
+}
+
 export async function main(argv = process.argv.slice(2)) {
   const check = argv.includes('--check');
+  const bootstrapUnsigned = argv.includes('--bootstrap-unsigned');
+  const signCurrent = argv.includes('--sign-current');
   const force = argv.includes('--force');
   const urgent = argv.includes('--urgent');
   const release = argv.includes('--release');
@@ -484,10 +570,83 @@ export async function main(argv = process.argv.slice(2)) {
   const plan = planRelease({ changedPaths: changed, prevManifest,
     localCharter: local.find(e => e.path === 'AGENTS.md')?.sha256 ?? null,
     urgent, release, coalesceMinutes, freeze: freezeDoc });
+  // R6 C2: verify the previous manifest before trusting its epoch
+  // as the base for anything. Signed-but-invalid is tamper evidence
+  // and is never blessed or built on; unsigned needs the explicit
+  // bootstrap flag (one pre-C2 transition / key-loss recovery).
+  const publicKeyPem = operatorPublicKeyPem();
+  const prevSig = manifestSignatureStatus(prevManifest, publicKeyPem);
+  const putManifest = async doc => {
+    const buf = Buffer.from(JSON.stringify(doc, null, 2) + '\n', 'utf8');
+    const prev = await relay(cfg, 'GET',
+      `/shared/file?${q(cfg, MANIFEST_PATH)}`);
+    const headers = prev.status === 200
+      ? { 'if-match': `"${sha256(prev.buf)}"` } : {};
+    const r = await relay(cfg, 'PUT',
+      `/shared/file?${q(cfg, MANIFEST_PATH)}`, buf, headers);
+    if (r.status !== 200)
+      throw new Error(`manifest put: ${r.status} `
+        + r.buf.toString('utf8').slice(0, 200));
+    const back = await relay(cfg, 'GET',
+      `/shared/file?${q(cfg, MANIFEST_PATH)}`);
+    if (back.status !== 200 || sha256(back.buf) !== sha256(buf))
+      throw new Error(`manifest readback mismatch: ${back.status}`);
+    return buf;
+  };
+  const signCurrentManifest = async () => {
+    // Sign the current manifest exactly as published: no file, epoch
+    // or published_at change, so the fleet fold target does not move.
+    // Manifest/shared drift is reported, not blessed — fold/sync
+    // still hash-check every file against the signed manifest.
+    const { signature, ...unsigned } = prevManifest;
+    const signed = signManifestViaPc(unsigned, { publicKeyPem });
+    await putManifest(signed);
+    return signed;
+  };
+  if (signCurrent) {
+    if (!prevManifest) {
+      console.log(JSON.stringify({ ok: false,
+        error: 'no canonical manifest to sign; publish first' },
+        null, 2));
+      return 8;
+    }
+    if (!prevSig.ok && !(prevSig.code === 'unsigned'
+        && bootstrapUnsigned)) {
+      console.log(JSON.stringify({ ok: false,
+        error: prevSig.code === 'unsigned'
+          ? 'current manifest is unsigned: re-run with '
+            + '--bootstrap-unsigned for the explicit one-time '
+            + 'transition that signs it'
+          : `current manifest fails verification (${prevSig.reason}); `
+            + 'refusing to sign over tamper evidence — investigate, '
+            + 'then publish a fresh signed epoch',
+        signature: prevSig }, null, 2));
+      return 8;
+    }
+    try {
+      const signed = await signCurrentManifest();
+      console.log(JSON.stringify({ ok: true, signed_current: true,
+        epoch: signed.epoch, tree_sha256: signed.tree_sha256,
+        published_at: signed.published_at,
+        signature: manifestSignatureStatus(signed, publicKeyPem),
+        manifest_drift: manifestDrift,
+        note: 'manifest signed in place; epoch/tree/files unchanged' },
+        null, 2));
+      return 0;
+    } catch (e) {
+      console.log(JSON.stringify({ ok: false,
+        error: `sign-current failed, nothing published: ${e.message}` },
+        null, 2));
+      return 8;
+    }
+  }
   if (check) {
+    const sigOk = prevSig.ok || (bootstrapUnsigned
+      && prevSig.code === 'unsigned');
     const ok = drift.length === 0 && manifestDrift.length === 0
-      && regression.length === 0 && !charterTwin;
+      && regression.length === 0 && !charterTwin && sigOk;
     console.log(JSON.stringify({ ok, drift, manifest_drift: manifestDrift,
+      manifest_signature: prevSig,
       regression, charter_twin: charterTwin,
       manifest_published_at: prevManifest?.published_at ?? null,
       manifest_charter_sha256: prevManifest?.charter_sha256 ?? null,
@@ -501,6 +660,18 @@ export async function main(argv = process.argv.slice(2)) {
         retry_after_ms: plan.retry_after_ms ?? null,
         window_opens_at: plan.window_opens_at ?? null } }, null, 2));
     return ok ? 0 : 3;
+  }
+  if (prevManifest && !prevSig.ok
+      && !(prevSig.code === 'unsigned' && bootstrapUnsigned)) {
+    console.log(JSON.stringify({ ok: false,
+      error: prevSig.code === 'unsigned'
+        ? 'previous canonical manifest is unsigned: publish refused '
+          + 'without the explicit --bootstrap-unsigned transition flag'
+        : `previous canonical manifest fails verification `
+          + `(${prevSig.reason}); publish refused — investigate `
+          + 'tampering instead of building on it',
+      signature: prevSig }, null, 2));
+    return 8;
   }
   if (charterTwin && !force) {
     console.log(JSON.stringify({ ok: false, error: 'charter copies differ; '
@@ -517,7 +688,28 @@ export async function main(argv = process.argv.slice(2)) {
     return 4;
   }
   if (plan.action === 'noop') {
+    if (prevManifest && !prevSig.ok) {
+      // Noop tree but unsigned manifest (bootstrap transition):
+      // sign it in place rather than leaving the fold target
+      // unsigned forever because nothing else changed.
+      try {
+        const signed = await signCurrentManifest();
+        console.log(JSON.stringify({ ok: true, noop: true,
+          signed_current: true, published: [],
+          epoch: signed.epoch, tree_sha256: signed.tree_sha256,
+          signature: manifestSignatureStatus(signed, publicKeyPem),
+          note: 'tree unchanged; unsigned manifest signed in place' },
+          null, 2));
+        return 0;
+      } catch (e) {
+        console.log(JSON.stringify({ ok: false,
+          error: `signing current manifest failed: ${e.message}` },
+          null, 2));
+        return 8;
+      }
+    }
     console.log(JSON.stringify({ ok: true, noop: true, published: [],
+      signature: prevSig,
       epoch: plan.epoch,
       charter_sha256: plan.charter_sha256,
       charter_pending_sha256: plan.charter_pending_sha256,
@@ -545,21 +737,6 @@ export async function main(argv = process.argv.slice(2)) {
       retry_after_ms: plan.retry_after_ms,
       window_opens_at: plan.window_opens_at }, null, 2));
     return 5;
-  }
-  const published = [];
-  for (const e of local) {
-    if (shared.get(e.path) === e.sha256) continue;
-    const headers = shared.has(e.path)
-      ? { 'if-match': `"${shared.get(e.path)}"` } : {};
-    const r = await relay(cfg, 'PUT', `/shared/file?${q(cfg, e.path)}`, e.buf, headers);
-    if (r.status !== 200)
-      throw new Error(`shared-put ${e.path}: ${r.status} ${r.buf.toString('utf8').slice(0, 200)}`);
-    // Read back and hash-verify: a publish that cannot be fetched
-    // hash-exact is not published.
-    const back = await relay(cfg, 'GET', `/shared/file?${q(cfg, e.path)}`);
-    if (back.status !== 200 || sha256(back.buf) !== e.sha256)
-      throw new Error(`readback mismatch ${e.path}: ${back.status}`);
-    published.push(e.path);
   }
   const relaySrc = local.find(e => e.path === 'pc-relay/relay.mjs').buf.toString('utf8');
   const deskSrc = local.find(e => e.path === 'desktop/agent-room.mjs').buf.toString('utf8');
@@ -606,18 +783,64 @@ export async function main(argv = process.argv.slice(2)) {
     android_version: versionOf(androidSrc, 'ANDROID_VERSION'),
     tree_sha256: treeHash(entries),
     files: entries,
-    note: 'Canonical mirrors are read-only. Fetch this manifest first; '
-      + 'a file whose sha256 differs from here is stale. Edit canonical '
-      + 'source, then tools/publish-canonical.mjs (relay/desktop also '
+    note: 'Canonical mirrors are read-only. Fetch this manifest first '
+      + 'and VERIFY its operator signature + epoch/tree (pc-relay/'
+      + 'operator-signing.mjs checkCanonicalManifest against '
+      + 'pc-relay/operator-public-key.json) before folding or syncing; '
+      + 'refuse unsigned/tampered/downgrade manifests. A file whose '
+      + 'sha256 differs from here is stale. Edit canonical source, '
+      + 'then tools/publish-canonical.mjs (relay/desktop also '
       + 'self-publish on boot).',
   };
-  const mbuf = Buffer.from(JSON.stringify(manifest, null, 2) + '\n', 'utf8');
-  const prev = await relay(cfg, 'GET', `/shared/file?${q(cfg, MANIFEST_PATH)}`);
-  const mHeaders = prev.status === 200
-    ? { 'if-match': `"${sha256(prev.buf)}"` } : {};
-  const mr = await relay(cfg, 'PUT', `/shared/file?${q(cfg, MANIFEST_PATH)}`, mbuf, mHeaders);
-  if (mr.status !== 200)
-    throw new Error(`manifest put: ${mr.status} ${mr.buf.toString('utf8').slice(0, 200)}`);
+  // R6 C2: sign BEFORE any file is PUT. If the PC signing route is
+  // unavailable the publish refuses with nothing written, unless
+  // the explicit bootstrap flag accepts an unsigned manifest (which
+  // the relay then refuses until --sign-current signs it).
+  let signedManifest = manifest;
+  let signatureStatus;
+  try {
+    signedManifest = signManifestViaPc(manifest, { publicKeyPem });
+    signatureStatus = manifestSignatureStatus(signedManifest,
+      publicKeyPem,
+      prevManifest && prevSig.ok ? { epoch: prevManifest.epoch,
+        tree_sha256: prevManifest.tree_sha256,
+        published_at: prevManifest.published_at } : null);
+    if (!signatureStatus.ok)
+      throw new Error(`anti-downgrade check vs previous manifest: `
+        + signatureStatus.reason);
+  } catch (e) {
+    if (!bootstrapUnsigned) {
+      console.log(JSON.stringify({ ok: false,
+        error: `manifest signing failed, nothing published: `
+          + `${e.message}. Signing needs the PC route (SSH `
+          + 'operator-pc operator-sign.mjs); --bootstrap-unsigned '
+          + 'publishes unsigned explicitly and the relay will '
+          + 'refuse it until signed.' }, null, 2));
+      return 8;
+    }
+    signatureStatus = { ok: false, code: 'unsigned',
+      bootstrap: true, reason: `published UNSIGNED via explicit `
+        + `bootstrap mode (signing failed: ${e.message}); relay `
+        + 'refuses it until --sign-current signs it' };
+    console.error(`WARNING: ${signatureStatus.reason}`);
+  }
+  const published = [];
+  for (const e of local) {
+    if (shared.get(e.path) === e.sha256) continue;
+    const headers = shared.has(e.path)
+      ? { 'if-match': `"${shared.get(e.path)}"` } : {};
+    const r = await relay(cfg, 'PUT', `/shared/file?${q(cfg, e.path)}`, e.buf, headers);
+    if (r.status !== 200)
+      throw new Error(`shared-put ${e.path}: ${r.status} ${r.buf.toString('utf8').slice(0, 200)}`);
+    // Read back and hash-verify: a publish that cannot be fetched
+    // hash-exact is not published.
+    const back = await relay(cfg, 'GET', `/shared/file?${q(cfg, e.path)}`);
+    if (back.status !== 200 || sha256(back.buf) !== e.sha256)
+      throw new Error(`readback mismatch ${e.path}: ${back.status}`);
+    published.push(e.path);
+  }
+
+  await putManifest(signedManifest);
   console.log(JSON.stringify({
     ok: true, published, unchanged: local.length - published.length,
     manifest: MANIFEST_PATH, tree_sha256: manifest.tree_sha256,
@@ -630,6 +853,7 @@ export async function main(argv = process.argv.slice(2)) {
     peer_sha256: manifest.peer_sha256,
     android_version: manifest.android_version,
     hosted_version: manifest.hosted_version,
+    signature: signatureStatus,
   }, null, 2));
   return 0;
 }

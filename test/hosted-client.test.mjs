@@ -21,9 +21,18 @@ function mockRelay(overrides = {}) {
       switch (key) {
         case 'POST /heartbeat': return ok({ ok: true });
         case 'GET /backlog': {
+          // Ack-cursor relay (F3): read deletes nothing.
           const msgs = backlog.get(opts.query.agent) ?? [];
-          backlog.set(opts.query.agent, []); // destructive drain, like the real relay
-          return ok({ ok: true, messages: msgs });
+          return ok({ ok: true, ack_cursor: true,
+            pending: msgs.length, messages: msgs });
+        }
+        case 'POST /backlog/ack': {
+          const q = backlog.get(opts.body.agent) ?? [];
+          const want = new Set(opts.body.ids);
+          const kept = q.filter(m => !want.has(m.msg_id));
+          backlog.set(opts.body.agent, kept);
+          return ok({ ok: true, acked: q.length - kept.length,
+            pending: kept.length });
         }
         case 'POST /publish': return ok({ ok: true, ack: 'relayed', delivered: 0,
           backlogged: 8, mentions: [] });
@@ -122,9 +131,12 @@ test('poll: journal redelivers unacked, dedupes group fanout, ack retires', asyn
   assert.equal(first.deduped, 2);
   assert.deepEqual(first.messages.map(m => m.msg_id), ['m1']);
   assert.equal(first.messages[0].redelivered, false);
-  // heartbeat happened, backlog drained as A
+  // heartbeat happened, backlog read ack-cursor as A (F3)
   assert.ok(relay.calls.some(c => c.path === '/heartbeat' && c.body.agent === A));
-  assert.ok(relay.calls.some(c => c.path === '/backlog' && c.query.agent === A));
+  assert.ok(relay.calls.some(c => c.path === '/backlog'
+    && c.query.agent === A && c.query.ack === 1));
+  // Fanout + own copies relay-acked; m1 stays pending until acked.
+  assert.deepEqual(relay.backlog.get(A).map(m => m.msg_id), ['m1']);
 
   const second = await h.handle('poll', {}, ctxA); // crash/no-ack: redelivered
   assert.equal(second.fresh, 0);
@@ -134,9 +146,12 @@ test('poll: journal redelivers unacked, dedupes group fanout, ack retires', asyn
   const third = await h.handle('poll', { ack_ids: ['m1'] }, ctxA);
   assert.equal(third.acked, 1);
   assert.equal(third.messages.length, 0);
+  assert.equal(relay.backlog.get(A).length, 0); // relay ack deleted it
 
-  // A late fanout copy of the acked group stays deduped via tombstone.
-  relay.backlog.set(A, [{ msg_id: 'm9', group_id: 'g1', from: B, to: A }]);
+  // A late fanout copy (same sender+group+content) stays deduped
+  // via tombstone; a distinct reply in the group would deliver (F4).
+  relay.backlog.set(A, [{ msg_id: 'm9', group_id: 'g1', from: B, to: A,
+    payload: { text: 'hi' } }]);
   const fourth = await h.handle('poll', {}, ctxA);
   assert.equal(fourth.messages.length, 0);
   assert.equal(fourth.deduped, 1);

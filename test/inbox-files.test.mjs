@@ -75,7 +75,7 @@ test('peer + HAL clients inline file surfacing, wake carries file_path, no canne
   for (const s of [peer, hal]) {
     assert.match(s, /function saveInlineFile/);
     assert.match(s, /inbox-files/);
-    assert.match(s, /file_path: m\._file\.path/);
+    assert.match(s, /file_path: m\._file\?\.path/);
     assert.match(s, /canned_acks: 0/);
   }
 });

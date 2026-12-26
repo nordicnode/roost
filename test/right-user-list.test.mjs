@@ -5,6 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { desktopVersion } from './helpers/hygiene.mjs';
 
 const desk = readFileSync(new URL('../desktop/agent-room.mjs', import.meta.url), 'utf8');
 const block = desk.match(/\/\/ --- activity ledger \(test extracts this block\) ---([\s\S]*?)\/\/ --- end activity ledger ---/)[1];
@@ -13,7 +14,7 @@ const { userListState, USER_STATE_LABEL } =
   new Function(rendered + ';return {userListState,USER_STATE_LABEL}')();
 
 test('roost-78: right user list present, roster only', () => {
-  assert.match(desk, /UI_VERSION = '2026-12-25-roost-93'/);
+  assert.ok(desk.includes(`UI_VERSION = '${desktopVersion()}'`));
   assert.match(desk, /<aside id=users aria-label="People">/);
   assert.match(desk, /id=users-list/);
   assert.match(desk, /function renderUsers\(\)/);

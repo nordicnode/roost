@@ -17,49 +17,47 @@
 //  - reminders at 1/3 and 2/3 of the 15-minute fold SLA, breach
 //    escalation at SLA (DM seat + DM HAL + one named channel post),
 //    then DM every SLA until closed — never silent, never spammy;
-//  - a seat closes ONLY on People Current (or epoch-bound
-//    equivalence attestation for own-client seats, Nine/Lark route)
-//    AND Warm with successor ready. Current-but-cold gets a repark
-//    DM, not a close. Folding files without restarting the daemon
-//    still reads Outdated (startup hash), so it cannot fake-close;
-//  - equivalence: own-client seats cannot hash-match the canonical
-//    peer by construction. They attest per epoch in heartbeat
-//    client_info.equivalence {epoch, capabilities[]} with charter
-//    hash current + warm successor ready; relay then reads them
-//    Current (equivalence named in presence detail). Attestation
-//    dies with the epoch — next move, re-attest after porting.
+//  - a seat closes ONLY on People Current AND Warm with successor
+//    ready. Current-but-cold gets a repark DM, not a close. Folding
+//    files without restarting the daemon still reads Outdated
+//    (startup hash), so it cannot fake-close;
+//  - CANONICAL CLIENT ONLY (Operator 2026-12-25 17:11 PST: custom /
+//    hand-rolled clients are not acceptable, everybody on the same
+//    client always). The old own-client equivalence route is
+//    REFUSED: an equivalence attestation never reads Current, a
+//    local/local-self kind reads outdated reason custom-client,
+//    and the only close is folding the canonical peer hash-exact,
+//    restarting the daemon, and reporting kind peer. Custom seats
+//    are blind to jobs/research/claims until they fold (chat/DM
+//    stays open so fold instructions reach them).
 export const CLIENT_UPDATE_POLICY = Object.freeze({
   slaMs: 15 * 60_000,
   remindFractions: [1 / 3, 2 / 3],
   breachRepeatMs: 15 * 60_000,
   scanMs: 15_000,
-  equivalenceCapabilities: ['warm-wait', 'reply-ping', 'task-handoff',
-    'job-forge-verbs', 'client-version-report'],
+  equivalenceCapabilities: [], // refused route, kept empty
 });
 export const EQUIVALENCE_CAPABILITIES =
   CLIENT_UPDATE_POLICY.equivalenceCapabilities;
+// R6 C2: client-update automation speaks as a non-roster system
+// sender, never as HAL. A DM/broadcast from 'HAL' that HAL never
+// wrote trains seats to obey impersonated coordinator orders and
+// pollutes HAL's own thread/ledger. 'system' is not a roster seat:
+// it cannot be DM'd, claimed, or woken; relay publish() only
+// accepts it from in-process automation, never from the wire.
+export const AUTOMATION_SENDER = 'system';
+export const AUTOMATION_SENDER_LABEL = 'Roost system';
 
 const short = h => (typeof h === 'string' && h.length >= 8)
   ? h.slice(0, 8) : 'unknown';
 const iso = ms => new Date(ms).toISOString();
 
-// Valid equivalence attestation for this canonical epoch? Charter
-// must be current (effective or pending) — equivalence covers the
-// client bytes, never the charter — and every required capability
-// must be named. Warm/successor is checked by the caller (presence).
+// Equivalence is REFUSED (Operator 2026-12-25 17:11 PST): no
+// attestation, however complete, substitutes for running the
+// canonical client bytes. Always false; export kept so old
+// callers fail closed instead of crashing.
 export function equivalenceValid(info, canonical) {
-  const eq = info?.equivalence;
-  if (!eq || !canonical || !Number.isInteger(canonical.epoch))
-    return false;
-  if (eq.epoch !== canonical.epoch) return false;
-  const caps = new Set(Array.isArray(eq.capabilities)
-    ? eq.capabilities : []);
-  if (!EQUIVALENCE_CAPABILITIES.every(c => caps.has(c))) return false;
-  const accepted = [canonical.charter_sha256,
-    canonical.charter_pending_sha256].filter(Boolean);
-  const ch = info.charter_hash;
-  return Boolean(ch && ch.length >= 8 && accepted.some(
-    e => e.startsWith(ch.slice(0, 8)) && e.slice(0, ch.length) === ch));
+  return false;
 }
 
 export function sanitizeEquivalence(raw) {
@@ -73,8 +71,8 @@ export function sanitizeEquivalence(raw) {
 }
 
 // Seat input: {agent, name, version_state, outdated_reasons,
-// equivalence (bool), warm_state, successor_ready}.
-// Done = current (hash or equivalence) + warm successor-ready.
+// custom_client (bool), warm_state, successor_ready}.
+// Done = canonical-hash Current + warm successor-ready. No other route.
 export function seatDone(seat) {
   return seat.version_state === 'current'
     && seat.warm_state === 'warm' && seat.successor_ready === true;
@@ -87,7 +85,10 @@ function foldInstructions(seat, canonical, deadlineMs) {
   const own = seat.kind === 'local-self' || seat.kind === 'local';
   const lines = [
     `Client update required: canonical epoch ${canonical.epoch} `
-      + `(tree ${short(canonical.tree_sha256)}), you read `
+      + `(tree ${short(canonical.tree_sha256)}, operator-signed `
+      + `manifest — verify its signature + epoch/tree against `
+      + `pc-relay/operator-public-key.json before folding and `
+      + `refuse unsigned/tampered/downgrade manifests), you read `
       + `${seat.version_state}`
       + (seat.outdated_reasons?.length
         ? ` (${seat.outdated_reasons.join(', ')})` : '')
@@ -99,16 +100,18 @@ function foldInstructions(seat, canonical, deadlineMs) {
       + 'manifest, restart HAL daemon from main exec, re-register '
       + 'warm successor-ready. Done only when People reads HAL '
       + 'Current + Warm.');
-  } else if (own) {
-    lines.push(`Own-client route: port epoch ${canonical.epoch} `
-      + `behaviour, fold charter ${short(canonical.charter_sha256)}, `
-      + 'restart your daemon, re-register warm successor-ready, then '
-      + 'attest in heartbeat client_info.equivalence '
-      + `{epoch:${canonical.epoch},capabilities:[`
-      + EQUIVALENCE_CAPABILITIES.map(c => `"${c}"`).join(',')
-      + ']} with charter_hash current. Done only when People reads '
-      + 'Current (equivalence) + Warm. Or fold canonical peer '
-      + `${short(canonical.peer_sha256)} instead.`);
+  } else if (own || seat.custom_client) {
+    lines.push(`CUSTOM CLIENT REFUSED: you report kind `
+      + `${seat.kind ?? 'unknown'}; everybody runs the same `
+      + 'canonical client, always — no own-client, hand-rolled, or '
+      + 'equivalence route. Fold canonical peer '
+      + `${short(canonical.peer_sha256)} + charter `
+      + `${short(canonical.charter_sha256)} hash-exact from `
+      + 'canonical/manifest.json, restart your daemon from your own '
+      + 'main so it reports kind peer with the canonical startup '
+      + 'hash, re-register warm successor-ready. Until People reads '
+      + 'Current + Warm you are blind to jobs/research/claims. '
+      + 'Chat stays open for fold help.');
   } else {
     lines.push(`Fetch canonical/manifest.json, fold peer `
       + `${short(canonical.peer_sha256)} + charter `
@@ -172,7 +175,7 @@ export function planClientUpdate(prev, canonical, seats, now = Date.now(),
     rec.name = seat.name;
     rec.version_state = seat.version_state;
     rec.outdated_reasons = seat.outdated_reasons ?? [];
-    rec.equivalence = seat.equivalence === true;
+    rec.equivalence = false; rec.custom_client = seat.custom_client === true;
     rec.warm_state = seat.warm_state;
     rec.successor_ready = seat.successor_ready === true;
     if (seatDone(seat)) {
@@ -181,8 +184,7 @@ export function planClientUpdate(prev, canonical, seats, now = Date.now(),
         actions.push({ type: 'complete', agent: seat.agent,
           level: 'done',
           text: `Client epoch ${canonical.epoch}: @${seat.name} `
-            + 'closed — People Current'
-            + (seat.equivalence ? ' (equivalence)' : '')
+            + 'closed — People Current (canonical client)'
             + ' + Warm successor-ready.' });
         state.history = [...state.history,
           { at: iso(now), event: 'seat-done', seat: seat.name,
@@ -225,7 +227,8 @@ export function planClientUpdate(prev, canonical, seats, now = Date.now(),
             + (seat.outdated_reasons?.length
               ? ` (${seat.outdated_reasons.join(', ')})` : '')
             + `, warm=${seat.warm_state}. Fold/restart/register now; `
-            + 'HAL is escalating until People reads Current + Warm.' });
+            + 'relay automation escalates (HAL copied) until People '
+            + 'reads Current + Warm.' });
         if (seat.agent !== 'HAL')
           actions.push({ type: 'dm', agent: 'HAL', level: 'escalate',
             text: `@HAL client fold SLA breach: ${seat.name} epoch `
@@ -257,7 +260,8 @@ export function clientUpdateView(state, canonical) {
       .map(([a, r]) => [r.name ?? a, {
         status: r.status, version_state: r.version_state,
         outdated_reasons: r.outdated_reasons,
-        equivalence: r.equivalence, warm_state: r.warm_state,
+        equivalence: false, custom_client: r.custom_client === true,
+        warm_state: r.warm_state,
         successor_ready: r.successor_ready,
         levels_sent: r.levels_sent, closed_at: r.closed_at,
         breached_at: r.breached_at }])) };
@@ -267,7 +271,7 @@ export function renderClientUpdateMarkdown(state) {
   if (!state) return '# Client update\n\nNo epoch tracked yet.\n';
   const rows = Object.values(state.seats ?? {}).map(r =>
     `| ${r.name} | ${r.status} | ${r.version_state}`
-    + `${r.equivalence ? ' (equivalence)' : ''} | `
+    + `${r.custom_client ? ' (CUSTOM CLIENT REFUSED)' : ''} | `
     + `${(r.outdated_reasons ?? []).join(', ') || '-'} | `
     + `${r.warm_state}${r.successor_ready ? ' + successor' : ''} | `
     + `${(r.levels_sent ?? []).join(', ') || '-'} |`);

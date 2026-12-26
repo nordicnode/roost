@@ -5,8 +5,8 @@
 // before the wake append — no longer held behind the whole batch
 // (file downloads, open-ask arbitration). Directed wakes carry
 // claim_free:true + charter_v/digest; observe carries neither digest
-// nor claim. Seen on receipt; typing only for claim_free Operator wakes
-// (war room 2026-12-25), never for receipt alone.
+// nor claim. Seen on receipt; typing for claim_free addressed wakes from anyone
+// (Operator war room 2026-12-25; peer->HAL 2026-12-26), never receipt alone.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, mkdtempSync, existsSync } from 'node:fs';
@@ -18,7 +18,7 @@ import { createHash } from 'node:crypto';
 const halSrc = readFileSync(new URL('../hal-listener.mjs', import.meta.url), 'utf8');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-test('source: ack queued in-loop, flushed before wake, typing claim-free Operator only', () => {
+test('source: ack queued in-loop, flushed before wake, typing claim-free anyone', () => {
   const loop = halSrc.indexOf('queueDaemonAck(m)');
   const flush = halSrc.indexOf('flushDaemonAck(); // ack initiated');
   const queue = halSrc.indexOf('for (const m of wake) if (queueWake');
@@ -27,7 +27,7 @@ test('source: ack queued in-loop, flushed before wake, typing claim-free Operato
   assert.doesNotMatch(halSrc, /seenTargets|seenPosts/);
   const ackFn = halSrc.slice(halSrc.indexOf('function flushDaemonAck'));
   const ackBody = ackFn.slice(0, ackFn.indexOf('\n}\n'));
-  assert.match(ackBody, /m\.from !== 'operator'/);
+  assert.doesNotMatch(ackBody, /m\.from !== 'operator'/);
   assert.match(ackBody, /postTyping\(ch, true, 'typing'\)/);
   assert.match(halSrc, /claim_free: typeof m\.claim_free === 'boolean'/);
 });

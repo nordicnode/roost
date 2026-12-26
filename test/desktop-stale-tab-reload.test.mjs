@@ -10,6 +10,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { desktopVersion } from './helpers/hygiene.mjs';
 
 const desktop = readFileSync(
   new URL('../desktop/agent-room.mjs', import.meta.url), 'utf8');
@@ -90,7 +91,7 @@ const NEWER = '2026-12-24-roost-36';
 
 test('served script compiles; version bumped; pill + CSS shipped', () => {
   assert.doesNotThrow(() => new Function(script));
-  assert.match(desktop, /UI_VERSION = '2026-12-24-roost-38'/);
+  assert.ok(desktop.includes(`UI_VERSION = '${desktopVersion()}'`));
   assert.match(html, /<div id=update-pill role=status aria-live=polite hidden><\/div>/);
   assert.match(html, /#update-pill\{position:fixed/);
   // Poll payload is the detection route; /health carries it too.

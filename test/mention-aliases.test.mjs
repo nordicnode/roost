@@ -20,7 +20,7 @@ test('roster is the exact peer set, frozen', () => {
 
 test('resolveMention: short, @short, handle, full email, HAL/Operator case', () => {
   for (const t of ['008', '@008', 'agentpeer008', '@agentpeer008',
-    P008, '@' + P008, 'agentpeer008@example.invalid', ' @008 '])
+    P008, '@' + P008, 'agentpeer008@EXAMPLE.INVALID', ' @008 '])
     assert.equal(resolveMention(t), P008, t);
   assert.equal(resolveMention('@0010'), P0010);
   assert.equal(resolveMention('@0012'), 'agentpeer0012@example.invalid');

@@ -6,6 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { desktopVersion } from './helpers/hygiene.mjs';
 
 const html = readFileSync(
   new URL('../android/assets/index.html', import.meta.url), 'utf8');
@@ -126,9 +127,11 @@ test('desktop mobile: people cards, compact changed, capped editor', () => {
   assert.match(mobile, /\.tree-row\{min-height:44px/);
   assert.match(mobile, /\.ed-btn,\.ed-tabs button\{min-height:44px/);
   assert.match(mobile, /\.diff-split\{grid-template-columns:1fr\}/);
-  // Reply button (roost-37 Muse): 44px in-flow, no reserved lane.
-  assert.match(mobile, /\.m \.replybtn\{position:static;opacity:1/);
-  assert.match(mobile, /\.m \.replybtn\{[^}]*min-width:44px;min-height:44px/);
+  // D10: no permanent Reply button on mobile; 44px overflow (⋯)
+  // reveals 44px Reply/Trace, long-press replies directly.
+  assert.match(mobile, /\.msgmore\{display:flex;[^}]*width:44px;height:44px/);
+  assert.match(mobile, /\.m \.replybtn,\.m \.tracebtn\{display:none\}/);
+  assert.match(mobile, /\.m\.actions-open \.replybtn[^}]*min-height:44px/);
   assert.match(mobile, /#mobilenav button\{min-height:52px\}/);
-  assert.match(desktop, /UI_VERSION = '2026-12-24-roost-38'/);
+  assert.ok(desktop.includes(`UI_VERSION = '${desktopVersion()}'`));
 });

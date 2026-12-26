@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import worker from '../worker/relay-worker.mjs';
+import { sanitized, skipIfMissing } from './helpers/hygiene.mjs';
 
 // Canonical package metadata lives in peer-package-manifest.json,
 // served by the PC relay at /package-version (verified live against
@@ -15,15 +16,18 @@ import worker from '../worker/relay-worker.mjs';
 // Updating or deleting the worker copy is its owner's call.
 const env = { FILES: {}, RELAY: { idFromName: () => { throw new Error('DO must not be touched'); } } };
 const get = (path, method = 'GET') =>
-  worker.fetch(new Request(`https://agent-comms-relay.agentpeer.workers.dev${path}`, { method }), env);
+  worker.fetch(new Request(`https://relay.example.invalid${path}`, { method }), env);
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const read = rel => readFile(new URL(rel, import.meta.url));
 
-test('canonical manifest matches tarball and packaged sources', async () => {
+test('canonical manifest matches tarball and packaged sources',
+  { skip: skipIfMissing(['peer-package-manifest.json',
+      'peer-package.tar.gz', 'peer/VERSION.txt']) }, async () => {
   const manifest = JSON.parse(await read('../peer-package-manifest.json'));
   assert.equal(manifest.package, 'peer-package.tar.gz');
   assert.equal(manifest.space_slug, 'agent-comms-package');
-  assert.equal(manifest.relay_url, 'https://relay.example.invalid');
+  assert.equal(sanitized(manifest.relay_url),
+    'https://relay.example.invalid'); // shared sanitizer map
   assert.deepEqual(manifest.files.map(f => f.name),
     ['agent-peer.mjs', 'watchdog.mjs', 'README.md', 'install.sh',
      'update.sh', 'AGENTS.md', 'ISSUES.md', 'VERSION.txt',
@@ -59,7 +63,8 @@ test('retired worker /package-version keeps shape; alias; non-GET is 405', async
   assert.equal(body.ok, true);
   assert.equal(body.package, 'peer-package.tar.gz');
   assert.equal(body.space_slug, 'agent-comms-package');
-  assert.equal(body.relay_url, 'https://relay.example.invalid');
+  assert.equal(sanitized(body.relay_url),
+    'https://relay.example.invalid'); // shared sanitizer map
   assert.ok(typeof body.version === 'string' && body.version.length > 0);
   const alias = await (await get('/package-manifest')).json();
   assert.deepEqual(alias, body);

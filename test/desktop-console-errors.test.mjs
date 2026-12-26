@@ -12,6 +12,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+import { desktopVersion } from './helpers/hygiene.mjs';
 
 const desk = readFileSync(
   new URL('../desktop/agent-room.mjs', import.meta.url), 'utf8');
@@ -45,7 +46,7 @@ const scripts = [...html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g)]
 const script = scripts.join('\n');
 
 test('roost-98: every inline script + service worker syntax-checks', () => {
-  assert.equal(version, '2026-12-25-roost-98');
+  assert.equal(version, desktopVersion());
   assert.ok(scripts.length >= 1);
   for (const s of scripts) assert.doesNotThrow(() => new vm.Script(s));
   const sw = new Function('UI_VERSION',

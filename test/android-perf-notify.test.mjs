@@ -27,7 +27,7 @@ test('perf: windowed render, no per-message listeners/layers', () => {
 test('perf: polls render only on change, never mid-scroll', () => {
   assert.match(html, /if \(!added\) return 0; \/\/ poll no-op/);
   assert.match(html, /const added = await pollHistory\(\)/);
-  assert.match(html, /added > 0 \|\| tab === 'collab'/);
+  assert.match(html, /added > 0 \|\| tabDirty/);
   assert.match(html, /const changed = await pollPresence\(\)/);
   assert.match(html, /if \(changed && !collabDoc\?\.editing\) render\(\)/);
   assert.match(html, /if \(tab === 'jobs' && !collabDoc\?\.editing\) render\(\)/);

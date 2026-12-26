@@ -1,6 +1,7 @@
 // Jobs relay splice proof (Bond jobs-api.mjs b6947727 + seed dea7752c
 // into pc-relay/relay.mjs roost-45): identity-bound /jobs over real
-// HTTP. Bound token lists the 64-job seed; shared token refused
+// HTTP. Bound token lists the committed seed fixture
+// (test/fixtures/job-board-seed.json); shared token refused
 // (401 require / 403 audit); impersonation via ?agent= or body agent
 // 403; Bond routes and Lark aliases (POST /jobs/claim|done {agent,id},
 // pull {agent,id}) both work; state persists across restart; corrupt
@@ -12,6 +13,8 @@ import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, rmSync }
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRelay, parseConfig } from '../pc-relay/relay.mjs';
+import { relayVersion, jobSeedFixture, jobSeedFixturePath }
+  from './helpers/hygiene.mjs';
 
 const SHARED = 'shared-token-0123456789abcdef';
 const HAL = 'hal-token-0123456789abcdef0001';
@@ -30,6 +33,7 @@ async function start({ requireAgentTokens = true, dir = null } = {}) {
     dataDir: join(dir, 'data'), token: SHARED,
     agentTokensFile: tokensFile, requireAgentTokens,
     roster: ['operator', 'HAL', 'bond'],
+    jobsSeedPath: jobSeedFixturePath(), // committed fixture, not live seed
     desktopHealthUrl: 'off', log: () => {} });
   const relay = createRelay(cfg);
   const addr = await relay.listen();
@@ -44,17 +48,17 @@ async function start({ requireAgentTokens = true, dir = null } = {}) {
   return { relay, call, dir };
 }
 
-test('require mode: bound 200/64, shared 401, impersonation 403', async () => {
+test('require mode: bound 200/fixture, shared 401, impersonation 403', async () => {
   const { relay, call } = await start();
   try {
     const h = await call('/health', { token: null });
-    assert.equal(h.json.relay_version, '2026-12-25-roost-77');
+    assert.equal(h.json.relay_version, relayVersion());
     assert.equal(h.json.jobs, true);
     assert.equal(h.json.identity.mode, 'require');
     const list = await call('/jobs?agent=HAL');
     assert.equal(list.status, 200);
-    assert.equal(list.json.total, 64);
-    assert.equal(list.json.counts.open, 64);
+    assert.equal(list.json.total, jobSeedFixture().length);
+    assert.equal(list.json.counts.open, jobSeedFixture().length);
     assert.equal((await call('/jobs?agent=HAL', { token: SHARED })).status,
       401);
     assert.equal((await call('/jobs?agent=bond')).status, 403);
@@ -125,7 +129,7 @@ test('Bond routes + Lark aliases: pull/claim/done, owner-only', async () => {
   const again = await start({ dir });
   try {
     const list = await again.call('/jobs?agent=HAL&limit=500');
-    assert.equal(list.json.total, 66);
+    assert.equal(list.json.total, jobSeedFixture().length + 2);
     assert.ok(list.json.counts.done >= 1);
     assert.equal(list.json.counts.in_progress, 4); // bond exactly 3 auto-assigned + HAL pull assert.equal(list.json.counts.claimed, 0);
     const got = await again.call(`/jobs/${createdId}`);

@@ -335,7 +335,8 @@ test('peer daemon singleton: second daemon and --once skip, stale lock recovers'
   const cfg = join(home, '.config', 'agent-comms');
   const lock = join(cfg, 'agentpeer008_example_invalid-daemon.lock');
   const spawnDaemon = () => spawn(process.execPath,
-    [join(ROOT, 'peer/agent-peer.mjs')], { env, stdio: 'ignore' });
+    [join(ROOT, 'peer/agent-peer.mjs'), 'daemon'],
+    { env, stdio: 'ignore' });
   const waitFor = async (fn, label) => {
     const deadline = Date.now() + 10_000;
     while (Date.now() < deadline) { if (fn()) return; await sleep(100); }
@@ -345,7 +346,7 @@ test('peer daemon singleton: second daemon and --once skip, stale lock recovers'
   try {
     await waitFor(() => existsSync(lock), 'daemon lock');
     // Second daemon exits 0 as duplicate instead of double-polling.
-    const second = await runCli('peer/agent-peer.mjs', [], env);
+    const second = await runCli('peer/agent-peer.mjs', ['daemon'], env);
     assert.equal(second.code, 0);
     // Cron --once skips while the daemon holds the lock.
     const once = await runCli('peer/agent-peer.mjs', ['--once'], env);

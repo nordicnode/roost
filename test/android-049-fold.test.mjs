@@ -5,6 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { androidVersion, androidBuildVersion } from './helpers/hygiene.mjs';
 
 const html = readFileSync(
   new URL('../android/assets/index.html', import.meta.url), 'utf8');
@@ -37,8 +38,8 @@ function fingerprint() {
 }
 
 test('0.4.9 version everywhere', () => {
-  assert.match(html, /<span class="ver">0\.4\.9<\/span>/);
-  assert.match(build, /--version-code 14 --version-name 0\.4\.10/);
+  assert.ok(html.includes(`id="app-ver">${androidVersion()}<`));
+  assert.ok(build.includes(`--version-name ${androidBuildVersion()}`));
 });
 
 test('Bond find-nav: occurrences, wrap, label, deleted-hit recovery', () => {

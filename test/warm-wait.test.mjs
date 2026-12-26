@@ -86,11 +86,21 @@ test('peer warm-wait returns on new wake line, refreshes registry',
     assert.ok(detectMs < 3000, `detect ${detectMs}ms`);
   });
 
-test('peer warm-wait timeout + cursor-at-end skips old lines', () => {
+test('peer warm-wait timeout + committed marker skips old lines', () => {
+  // F2 peek/commit: default cursor is the processed marker, not
+  // EOF. Committed marker at line 1 => timeout at EOF; with NO
+  // marker nothing is processed, so the old line replays (a fresh
+  // successor must not skip unhandled wakes).
   const dir = mkdtempSync(join(tmpdir(), 'warm-wait-'));
   writeFileSync(join(dir, 'wake.jsonl'),
     JSON.stringify({ msg_id: 'a' }) + '\n');
-  const r = runPeer(dir, ['warm-wait', '--timeout-ms', '300']);
+  let r = runPeer(dir, ['warm-wait', '--timeout-ms', '2000']);
+  assert.equal(r.json.timed_out, false);
+  assert.deepEqual(r.json.lines.map(l => l.msg_id), ['a']);
+  writeFileSync(join(dir, 'processed-wake.json'), JSON.stringify({
+    processed_lines: 1, appended_lines: 1, wake_file_lines: 1,
+    lines_dropped_total: 0 }));
+  r = runPeer(dir, ['warm-wait', '--timeout-ms', '300']);
   assert.equal(r.code, 0);
   assert.equal(r.json.timed_out, true);
   assert.equal(r.json.cursor, 1);

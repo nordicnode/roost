@@ -46,13 +46,13 @@ test('HAL/peer route *.ts.net through tunnel proxy port 3130', async () => {
     assert.match(src, /3130/, `${file}: tunnel proxy port`);
     assert.match(src, /ts\.net/, `${file}: ts.net host check`);
     assert.match(src, /HTTPS_PROXY|https_proxy/, `${file}: proxy env`);
-    assert.match(src, /relay\.example\.invalid/, `${file}: PC relay default`);
+    assert.match(src, /relay-host\.example\.ts\.net/, `${file}: PC relay default`);
   }
 });
 
 test('peer docs describe PC relay rapid polling and token file', async () => {
   const readme = await read('peer/README.md');
-  assert.match(readme, /relay\.example\.invalid/, 'PC relay URL in peer README');
+  assert.match(readme, /relay-host\.example\.ts\.net/, 'PC relay URL in peer README');
   assert.match(readme, /relay-token/, 'token file in peer README');
   assert.match(readme, /0600/, 'token file mode in peer README');
 });

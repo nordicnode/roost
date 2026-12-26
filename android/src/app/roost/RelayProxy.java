@@ -43,6 +43,33 @@ final class RelayProxy {
         return "GET".equals(m) || "POST".equals(m);
     }
 
+    // Route allowlist (method + exact pathname, query ignored):
+    // exactly the routes android/assets/index.html calls. Page
+    // script — including anything that ever runs via a hostile
+    // link — cannot steer the token proxy at /backlog (drain),
+    // /jobs/<id>/approve, /research/submit, admin or any other
+    // relay route Operator's token could reach. Adding an Android
+    // feature that calls a new route means adding it here too.
+    private static final java.util.Set<String> ROUTES =
+            new java.util.HashSet<>(java.util.Arrays.asList(
+            "GET /history", "GET /presence", "GET /presence-all",
+            "GET /activity", "GET /collab/state",
+            "GET /collab/history", "GET /file", "GET /jobs",
+            "GET /research", "GET /forge", // read-only status
+            "POST /publish", "POST /heartbeat", "POST /typing",
+            "POST /file", "POST /collab/open", "POST /shared/open",
+            "POST /collab/claim", "POST /collab/presence",
+            "POST /collab/patch", "POST /collab/release",
+            "POST /collab/withdraw", "POST /jobs/upload",
+            "POST /research/preview", "POST /research/launch"));
+
+    static boolean routeOk(String method, String p) {
+        if (method == null || p == null) return false;
+        int q = p.indexOf('?');
+        String pathname = q >= 0 ? p.substring(0, q) : p;
+        return ROUTES.contains(method + " " + pathname);
+    }
+
     // Only a bare media type reaches the wire (JSON posts, image
     // uploads); parameters/CRLF/header smuggling are refused.
     static boolean contentTypeOk(String ct) {
@@ -59,6 +86,7 @@ final class RelayProxy {
             String error = "";
             try {
                 if (!methodOk(method) || !pathOk(path)
+                        || !routeOk(method, path)
                         || !contentTypeOk(contentType))
                     throw new IllegalArgumentException("bad request shape");
                 URL url = new URL(FUNNEL + path);

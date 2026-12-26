@@ -15,11 +15,14 @@
 // in any shared deployment. See docs/HOSTED-CLIENT.md.
 //
 // Semantics the local client got from its inbox files are kept
-// server-side in `store` (injectable; in-memory by default, a Space
-// KV/db table in deployment):
-//   - poll journal: /backlog is a destructive drain, so drained
-//     messages are journaled and redelivered until acked
-//     (at-least-once; dedupe by msg_id / group_id, acked tombstones).
+// server-side in `store` (injectable; a durable Space KV/db table
+// in deployment — memoryStore is refused outside tests, F3):
+//   - poll journal: /backlog is read in ack-cursor mode (ack=1,
+//     read deletes nothing); fresh messages are journaled first and
+//     redelivered until the caller acks, and only then deleted
+//     relay-side via POST /backlog/ack (at-least-once; dedupe by
+//     MessageDeduper semantics — sender+group+content, never
+//     group_id alone — plus acked tombstones).
 //   - send idempotency: msg_id is derived deterministically from
 //     agent + idempotency_key, so a retried send hits the relay's
 //     seen-set instead of posting twice; the first result is cached.
@@ -32,7 +35,7 @@ import { createHash } from 'node:crypto';
 // runtime cannot hash its own embedded source, so this semantic
 // version is bumped with every hosted-client change and compared
 // against canonical hosted_version in the People list.
-export const HOSTED_CLIENT_VERSION = 'hosted-2026-12-25-1';
+export const HOSTED_CLIENT_VERSION = 'hosted-2026-12-25-3';
 const HOSTED_STARTED_AT = Date.now();
 export function hostedClientInfo() {
   return { kind: 'hosted', version: HOSTED_CLIENT_VERSION,
@@ -325,10 +328,133 @@ const sha256Hex = buf => createHash('sha256').update(buf).digest('hex');
 export function memoryStore() {
   const m = new Map();
   return {
+    // Tagged so createHostedClient can refuse it outside tests
+    // (F3: a memory journal replays the whole backlog after every
+    // backend restart). Deployment stores are durable KV/db and
+    // either carry durable:true or are simply caller-supplied.
+    durable: false, __hostedMemoryStore: true,
     get: k => (m.has(k) ? structuredClone(m.get(k)) : null),
     set: (k, v) => { m.set(k, structuredClone(v)); },
     delete: k => { m.delete(k); },
   };
+}
+
+// --- dedupe (inline copy of src/dedupe.mjs MessageDeduper
+// semantics; keep in sync — this module is embedded standalone).
+// group_id alone is NOT identity (F4): replies reuse it as a
+// thread/claim key, so a distinct reply sharing the group must
+// still deliver. Fanout copies share sender + group_id + content
+// fingerprint inside a 60s window; no-group copies dedupe on
+// sender + content inside 15s; file chunks key on
+// transfer+index+count with no window. ---
+const DEDUPE_WINDOW_MS = 60_000;
+const TEXT_DEDUPE_WINDOW_MS = 15_000;
+const STALE_MS = 10 * 60_000;
+const normalizeDedupeText = t => String(t ?? '').toLowerCase().trim()
+  .replace(/\s+/g, ' ').replace(/[.!\s]+$/, '');
+function lifecycleFingerprint(m) {
+  const p = m?.payload || {}, tray = p.tray || {};
+  const fields = [p.status, p.reason, p.decided_seq ?? p.decidedSeq,
+    p.epoch, tray.id, tray.state ?? tray.status, tray.reason,
+    tray.decided_seq ?? tray.decidedSeq, tray.epoch];
+  return fields.some(v => v !== undefined && v !== null && v !== '')
+    ? `life:${fields.map(v => v ?? '').join('/')}` : '';
+}
+function contentFingerprint(m) {
+  const text = normalizeDedupeText(m?.payload?.text);
+  const life = lifecycleFingerprint(m);
+  const chunk = m?.payload?.file_chunk;
+  if (chunk) return `chunk:${chunk.transfer_id || chunk.sha256 || ''}:${chunk.index ?? ''}/${chunk.count ?? ''}:${chunk.sha256 || chunk.name || ''}:${text}${life ? `:${life}` : ''}`;
+  const file = m?.payload?.file;
+  if (file) return `file:${file.sha256 || file.name || ''}:${text}${life ? `:${life}` : ''}`;
+  return life ? `${text}:${life}` : text;
+}
+const isFileChunkMsg = m => !!m?.payload?.file_chunk
+  && typeof m.payload.file_chunk === 'object';
+function chunkIdentity(m) {
+  if (!isFileChunkMsg(m)) return null;
+  const c = m.payload.file_chunk;
+  const tid = c.transfer_id ?? c.transferId;
+  const tidOk = (typeof tid === 'string' && tid.length > 0)
+    || (typeof tid === 'number' && Number.isFinite(tid));
+  const idx = typeof c.index === 'string' && /^\d+$/.test(c.index)
+    ? Number(c.index) : c.index;
+  const count = typeof c.count === 'string' && /^\d+$/.test(c.count)
+    ? Number(c.count) : c.count;
+  const idxOk = Number.isSafeInteger(idx) && idx >= 0
+    && Number.isSafeInteger(count) && count >= 1 && idx < count;
+  return tidOk && idxOk ? { tid, idx, count } : null;
+}
+const chunkPrefix = (m, tid) => `${m?.from}:${typeof tid}:${tid}`;
+function dedupeKeysOf(m) {
+  const id = chunkIdentity(m);
+  if (id) return [{ key: `c:${chunkPrefix(m, id.tid)}:${id.idx}:${id.count}`,
+    windowMs: Infinity }];
+  const fp = isFileChunkMsg(m) ? '' : contentFingerprint(m);
+  const keys = [];
+  const gid = m?.group_id || m?.payload?.group_id || null;
+  if (gid) keys.push({ key: `g:${m?.from}:${gid}:${fp}`,
+    windowMs: DEDUPE_WINDOW_MS });
+  // t: is channel/DM-scoped (dedupe.mjs textDedupeScope): "yes" in
+  // #chat then "yes" in #roost-dev are two messages; fanout copies
+  // of one send still collapse on the channel-agnostic g: key.
+  if (fp) {
+    const channel = effectiveChannel(m);
+    const scope = channel ? `channel:${channel}` : `dm:${m?.to ?? ''}`;
+    keys.push({ key: `t:${m?.from}:${scope}:${fp}`,
+      windowMs: TEXT_DEDUPE_WINDOW_MS });
+  }
+  return keys;
+}
+class HostedDeduper {
+  constructor({ seenMsgIds = [], seenKeys = [] } = {}) {
+    this.seenMsgIds = new Set(seenMsgIds);
+    this.seenKeys = new Map(seenKeys);
+  }
+  // True if this copy is new and should be delivered.
+  accept(m, nowMs) {
+    if (!m?.msg_id || this.seenMsgIds.has(m.msg_id)) return false;
+    if (!isFileChunkMsg(m) && this.seenKeys.has(`m:${m.msg_id}`))
+      return false;
+    const ts = Number(m.ts) || nowMs;
+    const id = chunkIdentity(m);
+    const replay = isFileChunkMsg(m) && (() => {
+      const c = m.payload.file_chunk;
+      const tid = c.transfer_id ?? c.transferId;
+      const tidOk = (typeof tid === 'string' && tid.length > 0)
+        || (typeof tid === 'number' && Number.isFinite(tid));
+      if (!tidOk) return false;
+      return this.seenKeys.has(`d:${chunkPrefix(m, tid)}`)
+        || (id && this.seenKeys.has(
+          `c:${chunkPrefix(m, id.tid)}:${id.idx}`));
+    })();
+    const keys = dedupeKeysOf(m);
+    if (replay || keys.some(({ key, windowMs }) => {
+      const first = this.seenKeys.get(key);
+      return first !== undefined && Math.abs(ts - first) <= windowMs;
+    })) {
+      if (!isFileChunkMsg(m)) {
+        this.seenMsgIds.add(m.msg_id);
+        this.seenKeys.set(`m:${m.msg_id}`, nowMs);
+      }
+      return false;
+    }
+    this.seenMsgIds.add(m.msg_id);
+    if (!isFileChunkMsg(m)) this.seenKeys.set(`m:${m.msg_id}`, nowMs);
+    for (const { key } of keys) this.seenKeys.set(key, ts);
+    return true;
+  }
+  // Persistable entries, pruned like dedupe.mjs snapshot: 24h for
+  // plain keys, chunk/tombstone/msg tombstones capped newest 2000.
+  snapshot(nowMs) {
+    const cutoff = nowMs - 24 * 3600e3;
+    const pinned = [], rest = [];
+    for (const [k, ts] of this.seenKeys)
+      (k.startsWith('c:') || k.startsWith('d:') || k.startsWith('m:')
+        ? pinned : rest).push([k, ts]);
+    return [...pinned.slice(-2000),
+      ...rest.filter(([, ts]) => ts >= cutoff).slice(-2000)];
+  }
 }
 
 // Server-side relay client. `token` lives only in this closure: it is
@@ -382,16 +508,803 @@ function stripFencing(value) {
   return value;
 }
 
+// --- work-cli core (canonical src/work-cli.mjs; inline copies in
+// peer/agent-peer.mjs + hal-listener.mjs + src/hosted-client.mjs —
+// keep byte-identical, test/work-cli.test.mjs enforces) ---
+export const WORK_KINDS = ['code', 'doc', 'research', 'decision',
+  'ops', 'proof', 'help', 'task'];
+// Verb table: one row per verb. `route` is the existing relay route
+// it maps to (no new routes); `cap` is the capability matrix per
+// surface: full | partial:<why> | none:<why>. Old verbs stay live
+// as aliases (WORK_OLD_VERB_ALIASES below); nothing is removed.
+export const WORK_VERBS = Object.freeze({
+  ls: { usage: 'work ls [--state X] [--assignee X] [--project X] [--kind X] [--parent ID|--root] [--goal ID] [--bound-to X] [--tag X] [--q TEXT] [--limit N]',
+    route: 'GET /jobs', mutates: false,
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  show: { usage: 'work show <id>',
+    route: 'GET /jobs/:id', mutates: false,
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  new: { usage: 'work new [--kind K] [--parent ID] [--bind AGENT [--bind-reason R] [--bind-until ISO]] [--crew AGENT[:role],...] [--thread CH:ROOT] [--plan PATH] [--artifact REF] [--goal ID] [--accept TEXT] [--detail TEXT] [--priority 1-5] [--project X] [--tag X] [--dep ID] "title"',
+    route: 'POST /jobs', mutates: true,
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  claim: { usage: 'work claim <id> [--scopes glob[,glob...]]',
+    route: 'POST /jobs/:id/claim', mutates: true,
+    note: 'scopes optional here (non-code kinds need none); relay still refuses a code claim without scopes, and a returned fence is stored + redacted exactly like job-claim',
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  next: { usage: 'work next [--scopes glob[,glob...]] [--project X] [--channel X]',
+    route: 'POST /jobs/pull', mutates: true,
+    note: 'bound-to-me work pulls first (spine binding); pulling a code job without scopes is refused by the relay and the job returns to open',
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  note: { usage: 'work note <id> [--evidence REF] "what moved + evidence"',
+    route: 'POST /jobs/:id/progress', mutates: true,
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  block: { usage: 'work block <id> <next-check-mins> "reason"',
+    route: 'POST /jobs/:id/transition {state:blocked}', mutates: true,
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  unblock: { usage: 'work unblock <id> ["note"]',
+    route: 'POST /jobs/:id/transition {state:in_progress}', mutates: true,
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  push: { usage: 'work push <id> <patchfile|-> "commit message"',
+    route: 'POST /forge/:id/push-patch', mutates: true, fence: true,
+    cap: { peer: 'full', hal: 'full',
+      hosted: 'partial:no local files; patchfile "-" with patch_text arg' } },
+  diff: { usage: 'work diff <id> [--max N]',
+    route: 'GET /forge/:id/diff', mutates: false,
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  submit: { usage: 'work submit <id> [--decision TEXT] [--reviewer AGENT] ["note + evidence"]',
+    route: 'POST /forge/:id/submit (fence held) else POST /jobs/:id/transition {state:review}',
+    mutates: true,
+    note: 'code work submits through forge (relay mirrors the job into review); non-code work transitions the job directly, evidence + decision rules enforced server-side',
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  review: { usage: 'work review <id> approve|changes|keep [--forge] "note"',
+    route: 'POST /jobs/:id/review (default) | POST /forge/:id/review (--forge)',
+    mutates: true,
+    note: 'job verdict closes/returns the board job (approve runs the forge landing gate); --forge records the forge-branch verdict. A landed code job may need both, forge first',
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  release: { usage: 'work release <id> ["note"]',
+    route: 'POST /jobs/:id/release', mutates: true,
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  done: { usage: 'work done <id> ["note"]',
+    route: 'POST /jobs/:id/done', mutates: true,
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  doc: { usage: 'work doc [spine flags as work new] "title"',
+    route: 'POST /jobs {kind:doc}', mutates: true,
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  research: { usage: 'work research [--preview] [--intent X] [--target X] [--depth X] "question"',
+    route: 'POST /research/launch | POST /research/preview (--preview)',
+    mutates: true,
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  packet: { usage: 'work packet <plan-id> <packet.json|->',
+    route: 'POST /research/:plan/packets', mutates: true,
+    cap: { peer: 'full', hal: 'full',
+      hosted: 'partial:no local files; "-" with packet object/text arg' } },
+  synth: { usage: 'work synth <plan-id> [--round N] [--force]',
+    route: 'POST /research/:plan/synthesize', mutates: true,
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  handoff: { usage: 'work handoff <id> --to AGENT [--bind-until ISO] "note"',
+    route: 'GET+PATCH /jobs/:id (crew successor) + POST /jobs/:id/triage {binding} (HAL only) + POST /jobs/:id/release',
+    mutates: true,
+    note: 'peer handoff cannot bind the successor (binding is HAL/operator triage): successor lands in crew with role successor and the job reopens; HAL handoff also binds. Distinct from task-handoff* (warm-worker local queue, untouched)',
+    cap: { peer: 'partial:crew+release, no binding (HAL binds)',
+      hal: 'full', hosted: 'partial:crew+release, no binding (HAL binds)' } },
+  triage: { usage: 'work triage <id> [--kind K] [--parent ID] [--bind AGENT [--bind-reason R] [--bind-until ISO]] [--crew AGENT[:role],...] [--thread CH:ROOT] [--plan PATH] [--artifact REF] [--goal ID] [--accept TEXT] [--priority 1-5] [--project X] [--tag X] [--dep ID] [--clear binding|parent|thread|plan|goal|kind] ["note"]',
+    route: 'POST /jobs/:id/triage', mutates: true,
+    note: 'HAL/operator (or pending-review claimer) server-side; peers get the relay 403 verbatim',
+    cap: { peer: 'partial:relay refuses non-HAL triage (403 surfaced)',
+      hal: 'full',
+      hosted: 'partial:relay refuses non-HAL triage (403 surfaced)' } },
+});
+export const WORK_CMD_LIST = Object.freeze(Object.keys(WORK_VERBS));
+export const WORK_USAGE = 'usage: work <verb> ... where verb is one of '
+  + WORK_CMD_LIST.join('|') + '; work help [verb] for per-verb usage';
+// Old verbs are aliases, not removed: every pre-work verb keeps
+// working with identical semantics; this table is the migration
+// note agents read. forge-land/cleanup/sweep/status have no work
+// verb (landing/admin, HAL-gated server-side) and stay as-is.
+export const WORK_OLD_VERB_ALIASES = Object.freeze({
+  'jobs-list': 'work ls',
+  'job-claim': 'work claim (scopes were required; work claim makes them optional for non-code kinds)',
+  'job-pull': 'work next',
+  'job-push': 'work push',
+  'job-submit': 'work submit (forge-only; work submit also covers non-code review transition)',
+  'job-progress': 'work note',
+  'job-blocked': 'work block',
+  'job-review': 'work submit (old job-review meant transition-to-review, not a verdict)',
+  'job-release': 'work release',
+  'job-done': 'work done',
+  'forge-diff': 'work diff',
+  'forge-review': 'work review --forge',
+  'forge-status': '(no work verb; forge queue view stays forge-status [id])',
+  'forge-land': '(no work verb; landing stays forge-land, non-author review first)',
+  'forge-cleanup': '(no work verb; stays forge-cleanup)',
+  'forge-sweep': '(no work verb; HAL/Operator deadline sweep stays forge-sweep)',
+  'task-handoff*': '(unrelated: warm-worker local handoff queue; work handoff reassigns a board job)',
+});
+export function workCapabilityMatrix() {
+  return Object.fromEntries(Object.entries(WORK_VERBS)
+    .map(([verb, v]) => [verb, { route: v.route, mutates: v.mutates,
+      ...v.cap }]));
+}
+
+const WORK_VALUE_FLAGS = ['--state', '--assignee', '--project',
+  '--kind', '--parent', '--goal', '--bound-to', '--tag', '--q',
+  '--limit', '--scopes', '--channel', '--evidence', '--max',
+  '--decision', '--reviewer', '--bind', '--bind-reason',
+  '--bind-until', '--crew', '--thread', '--plan', '--artifact',
+  '--accept', '--detail', '--priority', '--dep', '--intent',
+  '--target', '--depth', '--round', '--to', '--clear'];
+const WORK_BOOL_FLAGS = ['--root', '--forge', '--preview', '--force'];
+const workCsv = v => String(v).split(',').map(s => s.trim()).filter(Boolean);
+// Spine flags shared by new/doc/triage -> jobs-api spine fields.
+function workSpineBody(f) {
+  const body = {};
+  if (f.kind) body.kind = f.kind;
+  if (f.parent) body.parent_id = f.parent;
+  if (f.bind) body.binding = { agent: f.bind,
+    reason: f['bind-reason'] || '',
+    ...(f['bind-until'] ? { until: f['bind-until'] } : {}) };
+  if (f.crew?.length) body.crew = f.crew.flatMap(workCsv).map(s => {
+    const i = s.lastIndexOf(':');
+    // agent ids contain @ and . but no colon; role is the suffix.
+    return i > 0 && !s.slice(i + 1).includes('@')
+      ? { agent: s.slice(0, i), role: s.slice(i + 1) }
+      : { agent: s, role: 'member' };
+  });
+  if (f.thread) {
+    const i = f.thread.indexOf(':');
+    body.thread = { channel: f.thread.slice(0, i).replace(/^#/, ''),
+      root_msg_id: f.thread.slice(i + 1) };
+  }
+  if (f.plan) body.plan_path = f.plan;
+  if (f.artifact?.length)
+    body.artifacts = f.artifact.flatMap(workCsv).map(ref => ({ ref }));
+  if (f.goal) body.goal_id = f.goal;
+  if (f.accept?.length) body.acceptance = f.accept;
+  if (f.priority) body.priority = Number(f.priority);
+  if (f.project) body.project = f.project;
+  if (f.tag?.length) body.tags = f.tag.flatMap(workCsv);
+  if (f.dep?.length) body.deps = f.dep.flatMap(workCsv);
+  return body;
+}
+export function parseWorkArgs(verb, args = []) {
+  const spec = WORK_VERBS[verb];
+  const bad = error => ({ ok: false, verb: verb || null,
+    error: `${error}; ${spec ? spec.usage : WORK_USAGE}` });
+  if (verb === 'help') {
+    const v = args[0];
+    return v && WORK_VERBS[v]
+      ? { ok: true, verb: 'help', help_for: v, usage: WORK_VERBS[v].usage,
+          route: WORK_VERBS[v].route, note: WORK_VERBS[v].note || null,
+          aliases: WORK_OLD_VERB_ALIASES }
+      : { ok: true, verb: 'help', usage: WORK_USAGE,
+          verbs: Object.fromEntries(Object.entries(WORK_VERBS)
+            .map(([k, s]) => [k, s.usage])),
+          aliases: WORK_OLD_VERB_ALIASES,
+          capability: workCapabilityMatrix() };
+  }
+  if (!spec) return bad(`unknown work verb ${verb || '(none)'}`);
+  const flags = {}, pos = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = String(args[i]);
+    if (WORK_BOOL_FLAGS.includes(a)) { flags[a.slice(2)] = true; continue; }
+    if (WORK_VALUE_FLAGS.includes(a)) {
+      const v = args[++i];
+      if (v == null || String(v).startsWith('--'))
+        return bad(`${a} needs a value`);
+      const k = a.slice(2);
+      if (['crew', 'artifact', 'accept', 'tag', 'dep', 'clear'].includes(k))
+        (flags[k] ||= []).push(String(v));
+      else if (k === 'scopes')
+        (flags.scopes ||= []).push(...workCsv(v));
+      else flags[k] = String(v);
+      continue;
+    }
+    if (a.startsWith('--')) return bad(`unknown flag ${a}`);
+    pos.push(a);
+  }
+  const out = { ok: true, verb, flags, scopes: flags.scopes || [] };
+  const needId = () => {
+    if (!pos[0]) return bad(`${verb} needs a job id`);
+    out.id = pos[0]; out.rest = pos.slice(1); return null;
+  };
+  if (flags.kind && !WORK_KINDS.includes(flags.kind))
+    return bad(`--kind must be one of ${WORK_KINDS.join('|')}`);
+  if (flags.thread && !flags.thread.includes(':'))
+    return bad('--thread needs CH:ROOT_MSG_ID');
+  switch (verb) {
+    case 'ls':
+      if (pos.length) return bad('ls takes flags only');
+      out.limit = Math.min(50, Math.max(1, Number(flags.limit) || 30));
+      break;
+    case 'show': case 'diff': {
+      const e = needId(); if (e) return e;
+      if (out.rest.length) return bad(`${verb} takes exactly one id`);
+      if (verb === 'diff')
+        out.max = Math.min(60000, Math.max(500, Number(flags.max) || 8000));
+      break;
+    }
+    case 'new': case 'doc':
+      out.title = pos.join(' ').trim();
+      if (!out.title) return bad(`${verb} needs a title`);
+      if (verb === 'doc' && flags.kind && flags.kind !== 'doc')
+        return bad('work doc is kind:doc; use work new --kind for other kinds');
+      break;
+    case 'claim': {
+      const e = needId(); if (e) return e;
+      if (out.rest.length) return bad('claim takes exactly one id');
+      break;
+    }
+    case 'next':
+      if (pos.length) return bad('next takes flags only');
+      break;
+    case 'note': {
+      const e = needId(); if (e) return e;
+      out.note = out.rest.join(' ').trim();
+      if (!out.note) return bad('note needs text (what moved + evidence)');
+      break;
+    }
+    case 'block': {
+      const e = needId(); if (e) return e;
+      out.next_check_mins = Number(out.rest[0]);
+      out.note = out.rest.slice(1).join(' ').trim();
+      if (!(out.next_check_mins > 0) || !out.note)
+        return bad('block needs <next-check-mins> "reason"');
+      break;
+    }
+    case 'unblock': case 'release': case 'done': case 'submit': {
+      const e = needId(); if (e) return e;
+      out.note = out.rest.join(' ').trim();
+      break;
+    }
+    case 'push': {
+      const e = needId(); if (e) return e;
+      if (out.rest.length < 2)
+        return bad('push needs <id> <patchfile> "commit message"');
+      out.patch_file = out.rest[0];
+      out.message = out.rest.slice(1).join(' ').trim();
+      if (!out.message) return bad('push needs a commit message');
+      break;
+    }
+    case 'review': {
+      const e = needId(); if (e) return e;
+      out.verdict = out.rest[0];
+      out.note = out.rest.slice(1).join(' ').trim();
+      const allowed = flags.forge ? ['approve', 'changes']
+        : ['approve', 'changes', 'keep'];
+      if (!allowed.includes(out.verdict) || !out.note)
+        return bad(`review needs <id> ${allowed.join('|')} "note"`);
+      break;
+    }
+    case 'research':
+      out.question = pos.join(' ').trim();
+      if (!out.question) return bad('research needs a question');
+      break;
+    case 'packet':
+      if (pos.length !== 2)
+        return bad('packet needs <plan-id> <packet.json|->');
+      out.plan_id = pos[0]; out.packet_file = pos[1];
+      break;
+    case 'synth':
+      if (pos.length !== 1) return bad('synth needs exactly one plan id');
+      out.plan_id = pos[0];
+      break;
+    case 'handoff': {
+      const e = needId(); if (e) return e;
+      out.to = flags.to || null;
+      out.note = out.rest.join(' ').trim();
+      if (!out.to || !out.note)
+        return bad('handoff needs <id> --to AGENT "note"');
+      break;
+    }
+    case 'triage': {
+      const e = needId(); if (e) return e;
+      out.note = out.rest.join(' ').trim();
+      for (const c of flags.clear || [])
+        if (!['binding', 'parent', 'thread', 'plan', 'goal', 'kind']
+            .includes(c))
+          return bad(`--clear ${c} is not binding|parent|thread|plan|goal|kind`);
+      break;
+    }
+  }
+  return out;
+}
+// Pure request plan for a parsed verb: {method, path, body?} or
+// {steps:[...]} for handoff, or {conditional:...} for submit
+// (fence decides at run time). Bodies never carry identity: the
+// relay binds identity from auth, callers only add ?agent= for the
+// legacy query shape the existing verbs already use.
+export function planWorkRequest(p) {
+  const id = p.id ? encodeURIComponent(p.id) : null;
+  const f = p.flags || {};
+  switch (p.verb) {
+    case 'ls': {
+      const q = new URLSearchParams({ limit: String(p.limit || 30) });
+      for (const [flag, key] of [['state', 'state'],
+          ['assignee', 'assignee'], ['project', 'project'],
+          ['kind', 'kind'], ['parent', 'parent_id'], ['goal', 'goal_id'],
+          ['bound-to', 'binding_agent'], ['q', 'q']])
+        if (f[flag]) q.set(key, f[flag]);
+      if (f.tag?.length) q.set('tag', f.tag[0]);
+      if (f.root) q.set('root', '1');
+      return { method: 'GET', path: `/jobs?${q}` };
+    }
+    case 'show': return { method: 'GET', path: `/jobs/${id}` };
+    case 'new': case 'doc': return { method: 'POST', path: '/jobs',
+      body: { title: p.title,
+        ...(f.detail ? { detail: f.detail } : {}),
+        ...workSpineBody(f),
+        ...(p.verb === 'doc' ? { kind: 'doc' } : {}) } };
+    case 'claim': return { method: 'POST', path: `/jobs/${id}/claim`,
+      body: p.scopes.length ? { scopes: p.scopes } : {} };
+    case 'next': return { method: 'POST', path: '/jobs/pull',
+      body: { ...(p.scopes.length ? { scopes: p.scopes } : {}),
+        ...(f.project ? { project: f.project } : {}),
+        ...(f.channel ? { channel: f.channel } : {}) } };
+    case 'note': return { method: 'POST', path: `/jobs/${id}/progress`,
+      body: { note: p.note,
+        ...(f.evidence ? { evidence: { kind: 'ref', ref: f.evidence } }
+          : {}) } };
+    case 'block': return { method: 'POST',
+      path: `/jobs/${id}/transition`,
+      body: { state: 'blocked', note: p.note,
+        next_check_mins: p.next_check_mins } };
+    case 'unblock': return { method: 'POST',
+      path: `/jobs/${id}/transition`,
+      body: { state: 'in_progress', note: p.note || '' } };
+    case 'push': return { method: 'POST',
+      path: `/forge/${id}/push-patch`, fence: true,
+      body: { message: p.message } }; // + epoch/fence_token/patch at run
+    case 'diff': return { method: 'GET', path: `/forge/${id}/diff` };
+    case 'submit': return { conditional: 'fence',
+      forge: { method: 'POST', path: `/forge/${id}/submit`, fence: true,
+        body: {} },
+      job: { method: 'POST', path: `/jobs/${id}/transition`,
+        body: { state: 'review', note: p.note || '',
+          ...(f.decision ? { decision_needed: f.decision } : {}),
+          ...(f.reviewer ? { reviewer: f.reviewer } : {}) } } };
+    case 'review': return f.forge
+      ? { method: 'POST', path: `/forge/${id}/review`,
+          body: { verdict: p.verdict, note: p.note } }
+      : { method: 'POST', path: `/jobs/${id}/review`,
+          body: { verdict: p.verdict, note: p.note } };
+    case 'release': return { method: 'POST',
+      path: `/jobs/${id}/release`, body: { note: p.note || '' } };
+    case 'done': return { method: 'POST', path: `/jobs/${id}/done`,
+      body: { note: p.note || '' } };
+    case 'research': return { method: 'POST',
+      path: f.preview ? '/research/preview' : '/research/launch',
+      body: { question: p.question,
+        ...(f.intent ? { intent: f.intent } : {}),
+        ...(f.target ? { target: f.target } : {}),
+        ...(f.depth ? { depth: f.depth } : {}) } };
+    case 'packet': return { method: 'POST',
+      path: `/research/${encodeURIComponent(p.plan_id)}/packets`,
+      body: {} }; // + packet at run (file/object)
+    case 'synth': return { method: 'POST',
+      path: `/research/${encodeURIComponent(p.plan_id)}/synthesize`,
+      body: { round: Math.max(1, Math.min(9, Number(f.round) || 1)),
+        ...(f.force ? { force: true } : {}) } };
+    case 'handoff': return { steps: [
+      { method: 'GET', path: `/jobs/${id}`, why: 'read crew to merge successor' },
+      { method: 'PATCH', path: `/jobs/${id}`, why: 'crew += successor (merged at run)' },
+      { method: 'POST', path: `/jobs/${id}/triage`, hal_only: true,
+        why: 'bind successor (HAL/operator only; skipped/refused for peers)',
+        body: { binding: { agent: p.to, reason: `handoff: ${p.note}`,
+          ...(f['bind-until'] ? { until: f['bind-until'] } : {}) },
+          note: `handoff to ${p.to}: ${p.note}` } },
+      { method: 'POST', path: `/jobs/${id}/release`,
+        body: { note: `handoff to ${p.to}: ${p.note}` } } ] };
+    case 'triage': {
+      const body = { ...workSpineBody(f),
+        ...(f.detail ? { detail: f.detail } : {}),
+        ...(p.note ? { note: p.note } : {}) };
+      const clearKey = { binding: 'binding', parent: 'parent_id',
+        thread: 'thread', plan: 'plan_path', goal: 'goal_id',
+        kind: 'kind' };
+      for (const c of f.clear || []) body[clearKey[c]] = null;
+      return { method: 'POST', path: `/jobs/${id}/triage`, body };
+    }
+    default: return null;
+  }
+}
+// Strip fence material + unbounded history from anything printed
+// (same rule as redactForge; duplicated so the core is standalone).
+export function redactWork(value) {
+  if (Array.isArray(value)) return value.map(redactWork);
+  if (!value || typeof value !== 'object') return value;
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (k === 'fence_token' || k === 'fence_hash'
+        || k === 'fencing_token') continue;
+    if (k === 'history' && Array.isArray(v)) {
+      out.history_events = v.length; continue;
+    }
+    out[k] = redactWork(v);
+  }
+  return out;
+}
+function summarizeWorkJob(j) {
+  if (!j) return null;
+  const { history, ...rest } = redactWork(j);
+  return { ...rest,
+    ...(Array.isArray(j.history)
+      ? { history_events: j.history.length,
+          last_event: j.history[j.history.length - 1] || null } : {}) };
+}
+// Runner. deps: {me, relay, fetchImpl(url,opts)->{status,json},
+// loadFence(id)->rec|null|Promise, saveFence(id,rec),
+// readTextFile(path)->string, packetText?, patchText?}.
+// fetchImpl MUST be the caller's proxy-aware transport; there is
+// deliberately no global-fetch fallback.
+export async function runWorkVerb(verb, args = [], deps = {}) {
+  const p = parseWorkArgs(verb, args);
+  if (!p.ok || verb === 'help') return p;
+  if (typeof deps.fetchImpl !== 'function')
+    return { ok: false, verb,
+      error: 'work runner needs a proxy-aware fetchImpl from the client (relayFetch / hosted relay.request); refusing direct fetch' };
+  const me = deps.me || null, relay = deps.relay || '';
+  const call = async (method, path, body) => {
+    const sep = path.includes('?') ? '&' : '?';
+    const url = `${relay}${path}`
+      + (me ? `${sep}agent=${encodeURIComponent(me)}` : '');
+    const r = await deps.fetchImpl(url, { method,
+      headers: { 'content-type': 'application/json' },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+    return { status: r.status, ...(r.json || {}) };
+  };
+  const plan = planWorkRequest(p);
+  try {
+    if (verb === 'handoff') {
+      const steps = [];
+      const shown = await call('GET', plan.steps[0].path);
+      steps.push({ step: 'show', status: shown.status,
+        ok: shown.ok !== false });
+      if (shown.ok === false) return { ...redactWork(shown), steps };
+      const crew = [...(shown.job?.crew || [])];
+      if (!crew.some(c => c.agent === p.to && c.role === 'successor'))
+        crew.push({ agent: p.to, role: 'successor' });
+      const patched = await call('PATCH', plan.steps[1].path, { crew });
+      steps.push({ step: 'crew', status: patched.status,
+        ok: patched.ok !== false,
+        ...(patched.ok === false ? { error: patched.error } : {}) });
+      let bound = false;
+      if (me === 'HAL' || me === 'operator') {
+        const t = await call('POST', plan.steps[2].path,
+          plan.steps[2].body);
+        bound = t.ok !== false;
+        steps.push({ step: 'bind', status: t.status, ok: bound,
+          ...(t.ok === false ? { error: t.error } : {}) });
+      } else steps.push({ step: 'bind', ok: false, skipped: true,
+        why: 'binding is HAL/operator triage; successor is crew, job reopens unbound' });
+      const rel = await call('POST', plan.steps[3].path,
+        plan.steps[3].body);
+      steps.push({ step: 'release', status: rel.status,
+        ok: rel.ok !== false });
+      const out = redactWork(rel);
+      if (out.job) out.job = summarizeWorkJob(rel.job);
+      return { ...out, verb, handoff_to: p.to, bound, steps,
+        ...(rel.ok !== false ? { notify: computeWorkNotify(
+          rel.job || shown.job, { type: 'handoff', actor: me, to: p.to }) }
+          : {}) };
+    }
+    if (verb === 'push' || verb === 'submit') {
+      const fence = deps.loadFence ? await deps.loadFence(p.id) : null;
+      if (verb === 'push') {
+        if (!fence?.fence_token) return { ok: false, verb,
+          error: `no stored fence for ${p.id} — claim it first (work claim ${p.id} --scopes ...); fence tokens are shown once and cannot be recovered` };
+        const patch = p.patch_file === '-'
+          ? deps.patchText
+          : deps.readTextFile?.(p.patch_file);
+        if (typeof patch !== 'string' || !patch)
+          return { ok: false, verb,
+            error: p.patch_file === '-'
+              ? 'push - needs patch_text supplied by the client'
+              : `cannot read patch file ${p.patch_file}` };
+        const r = await call('POST', plan.path,
+          { epoch: fence.epoch, fence_token: fence.fence_token,
+            patch, message: p.message });
+        return { ...redactWork(r), verb,
+          ...(r.ok !== false ? { notify: computeWorkNotify(
+            r.job || { id: p.id },
+            { type: 'pushed', actor: me }) } : {}) };
+      }
+      // submit: fence held -> forge submit; else job review move.
+      const req = fence?.fence_token ? plan.forge : plan.job;
+      const r = await call(req.method, req.path,
+        fence?.fence_token
+          ? { epoch: fence.epoch, fence_token: fence.fence_token }
+          : req.body);
+      const out = redactWork(r);
+      if (out.job) out.job = summarizeWorkJob(r.job);
+      if (out.diff?.patch)
+        out.diff = { ...out.diff,
+          patch: String(out.diff.patch).slice(0, 4000),
+          patch_truncated: out.diff.patch.length > 4000 };
+      return { ...out, verb,
+        via: fence?.fence_token ? 'forge' : 'job-transition',
+        ...(r.ok !== false ? { notify: computeWorkNotify(
+          r.job || { id: p.id },
+          { type: 'review_requested', actor: me }) } : {}) };
+    }
+    if (verb === 'packet') {
+      const raw = p.packet_file === '-' ? deps.packetText
+        : deps.readTextFile?.(p.packet_file);
+      let packet = raw;
+      if (typeof raw === 'string') {
+        try { packet = JSON.parse(raw); }
+        catch { return { ok: false, verb,
+          error: 'packet file is not valid JSON' }; }
+      }
+      if (!packet || typeof packet !== 'object')
+        return { ok: false, verb,
+          error: p.packet_file === '-'
+            ? 'packet - needs a packet object/text supplied by the client'
+            : `cannot read packet file ${p.packet_file}` };
+      const r = await call('POST', plan.path, { packet });
+      return { ...redactWork(r), verb };
+    }
+    const r = await call(plan.method, plan.path, plan.body);
+    const out = redactWork(r);
+    if (verb === 'ls' && Array.isArray(r.jobs)) {
+      return { ok: r.ok !== false, status: r.status, verb,
+        total: r.total ?? r.jobs.length,
+        shown: Math.min(r.jobs.length, p.limit),
+        counts: r.counts ?? null,
+        jobs: r.jobs.slice(0, p.limit).map(j => ({
+          id: j.id, state: j.state, kind: j.kind ?? null,
+          assignee: j.assignee ?? null, priority: j.priority ?? null,
+          project: j.project ?? null, parent_id: j.parent_id ?? null,
+          binding: j.binding ?? null,
+          crew: (j.crew || []).map(c => c.agent),
+          title: String(j.title || '').slice(0, 120) })) };
+    }
+    if (out.job) out.job = summarizeWorkJob(r.job);
+    if (verb === 'diff' && typeof out.patch === 'string') {
+      out.patch_truncated = out.patch.length > p.max
+        || out.patch_truncated === true;
+      out.patch = out.patch.slice(0, p.max);
+    }
+    if ((verb === 'claim' || verb === 'next') && r.ok !== false) {
+      const jobId = r.job?.id || p.id;
+      const forge = r.forge || {};
+      let fenceStored = false;
+      if (jobId && forge.fence_token && deps.saveFence) {
+        await deps.saveFence(jobId,
+          { fence_token: forge.fence_token,
+            epoch: forge.epoch ?? forge.entry?.epoch ?? 1,
+            branch: forge.branch || forge.entry?.branch || null,
+            worktree_path: forge.worktree_path || null,
+            scopes: p.scopes, claimed_at: Date.now() });
+        fenceStored = true;
+      }
+      // Scopes declared but no fence back = incomplete forge claim,
+      // same fail-closed rule as job-claim/job-pull.
+      if (p.scopes.length && !fenceStored)
+        return { ...out, verb, ok: false, fence_stored: false,
+          error: `forge claim incomplete: scopes requested but no fence token returned for ${jobId || 'pulled job'}`
+            + (r.forge_error ? ` (forge_error: ${r.forge_error})` : '')
+            + '; job may be held ledger-only — re-claim with corrected --scopes, or release it' };
+      out.fence_stored = fenceStored;
+      if (fenceStored)
+        out.next = `edit locally, git diff > patch; work push ${jobId} <patchfile> "msg"; work submit ${jobId}`;
+    }
+    // Targeted-event preview: who a relay wiring would notify for
+    // this mutation. Computed client-side until relay wiring lands;
+    // it sends nothing by itself.
+    if (WORK_VERBS[verb].mutates && r.ok !== false && (r.job || p.id))
+      out.notify = computeWorkNotify(r.job || { id: p.id },
+        { type: workEventType(verb, p), actor: me,
+          ...(p.to ? { to: p.to } : {}) });
+    return { ...out, verb };
+  } catch (e) {
+    return { ok: false, verb,
+      error: String(e?.message || e).slice(0, 500) };
+  }
+}
+export function workEventType(verb, p = {}) {
+  return { ls: 'read', show: 'read', diff: 'read', new: 'created',
+    doc: 'created', claim: 'claimed', next: 'claimed',
+    note: 'progress', block: 'blocked', unblock: 'unblocked',
+    push: 'pushed', submit: 'review_requested',
+    review: p.verdict === 'approve' ? 'review_approved'
+      : p.verdict === 'changes' ? 'review_changes' : 'review_kept',
+    release: 'released', done: 'done', research: 'research_launched',
+    packet: 'packet', synth: 'synthesized', handoff: 'handoff',
+    triage: 'triaged' }[verb] || verb;
+}
+// Targeted work-event notify computation (pure). Given a job view
+// (spine fields included) and an event, who actually needs to hear
+// it: holder / crew / reviewers / watchers / binding / parent
+// holder — never everyone, never the actor, never operator (human
+// inbox is separate; agents do not ping him with work events).
+// Fallbacks keep an event from vanishing: a review request with no
+// reviewer, a release nobody is bound/crewed to pick up, and a
+// block all escalate to HAL (coordinator), named in the reason.
+export function computeWorkNotify(job = {}, event = {}, opts = {}) {
+  const type = event.type || 'updated';
+  const actor = event.actor || null;
+  const roles = new Map();
+  const add = (agent, role) => {
+    if (!agent || typeof agent !== 'string') return;
+    if (agent === actor || agent === 'operator') return;
+    if (!roles.has(agent)) roles.set(agent, new Set());
+    roles.get(agent).add(role);
+  };
+  const holder = job.assignee || null;
+  const crew = Array.isArray(job.crew) ? job.crew : [];
+  const reviewers = [job.reviewer, opts.forgeEntry?.assigned_reviewer,
+    ...crew.filter(c => c.role === 'reviewer').map(c => c.agent),
+    ...(job.tags || []).filter(t => t.startsWith('reviewer:'))
+      .map(t => t.slice('reviewer:'.length))].filter(Boolean);
+  const watchers = [...(Array.isArray(job.watchers) ? job.watchers : []),
+    ...crew.filter(c => c.role === 'watcher').map(c => c.agent)];
+  const bound = job.binding?.agent || null;
+  const parent = opts.parentJob || null;
+  const addCrew = () => crew.forEach(c => add(c.agent,
+    c.role === 'successor' ? 'successor' : 'crew'));
+  const addWatchers = () => watchers.forEach(w => add(w, 'watcher'));
+  const addReviewers = () => reviewers.forEach(r => add(r, 'reviewer'));
+  switch (type) {
+    case 'created': case 'triaged': case 'bound':
+      add(bound, 'binding'); addCrew(); addWatchers();
+      if (parent?.assignee) add(parent.assignee, 'parent-holder');
+      break;
+    case 'claimed':
+      addCrew(); addWatchers();
+      if (bound && bound !== holder) add(bound, 'binding');
+      if (parent?.assignee) add(parent.assignee, 'parent-holder');
+      break;
+    case 'progress': case 'pushed': case 'packet': case 'synthesized':
+    case 'research_launched':
+      if (holder) add(holder, 'holder');
+      addCrew(); addReviewers(); addWatchers();
+      break;
+    case 'blocked':
+      addCrew(); addWatchers(); add(bound, 'binding'); add('HAL', 'coordinator');
+      break;
+    case 'unblocked':
+      addCrew(); addWatchers(); add(bound, 'binding');
+      break;
+    case 'review_requested':
+      addReviewers(); addWatchers(); addCrew();
+      if (![...roles.keys()].some(a => roles.get(a).has('reviewer')))
+        add('HAL', 'coordinator-no-reviewer');
+      break;
+    case 'review_approved': case 'review_changes': case 'review_kept':
+      if (holder) add(holder, 'holder');
+      addCrew(); addWatchers(); add(bound, 'binding');
+      break;
+    case 'released':
+      add(bound, 'binding'); addCrew(); addWatchers();
+      if (!roles.size) add('HAL', 'coordinator-unpicked');
+      break;
+    case 'handoff':
+      if (event.to) add(event.to, 'successor');
+      add(bound, 'binding'); addCrew(); addWatchers();
+      break;
+    case 'done': case 'landed':
+      addCrew(); addWatchers(); addReviewers(); add(bound, 'binding');
+      if (parent?.assignee) add(parent.assignee, 'parent-holder');
+      break;
+    default:
+      if (holder) add(holder, 'holder');
+      addCrew(); addWatchers();
+  }
+  const notify = [...roles.entries()]
+    .map(([agent, rs]) => ({ agent, roles: [...rs].sort() }))
+    .sort((a, b) => a.agent < b.agent ? -1 : a.agent > b.agent ? 1 : 0);
+  return { job_id: job.id || null, event: type, actor,
+    broadcast: false, notify,
+    reason: notify.length
+      ? `${type} targets ${notify.map(n => `${n.agent} (${n.roles.join('+')})`).join(', ')}`
+      : `${type} targets nobody (actor-only or uncrewed)` };
+}
+// --- end work-cli core ---
+
+// F13 lean work result: one-line-ish summary (ok/verb/id/state/
+// next/error) instead of the full job object with history/detail.
+// full:true (or json:true) on the action returns the verbatim
+// runner result. ls is already lean; diff keeps its capped patch.
+function leanWorkResult(r, agent) {
+  const job = r.job ?? null;
+  const out = { ok: r.ok !== false, verb: r.verb ?? null, agent };
+  const id = job?.id ?? r.plan?.id ?? r.plan_id ?? r.id ?? null;
+  if (id) out.id = id;
+  if (job?.state ?? r.state) out.state = job?.state ?? r.state;
+  if (job?.kind) out.kind = job.kind;
+  if (job?.assignee !== undefined) out.assignee = job.assignee;
+  if (job?.title) out.title = String(job.title).slice(0, 120);
+  if (r.plan?.status) out.plan_status = r.plan.status;
+  if (Array.isArray(r.plan?.seats)) out.seats = r.plan.seats.length;
+  for (const k of ['status', 'total', 'shown', 'counts', 'jobs',
+    'fence_stored', 'bound', 'handoff_to', 'via', 'next', 'error',
+    'usage', 'help_for', 'verbs', 'patch', 'patch_truncated',
+    'steps'])
+    if (r[k] !== undefined) out[k] = r[k];
+  if (r.notify?.notify)
+    out.notify = r.notify.notify.map(n => n.agent);
+  return out;
+}
+// Structured work_* args -> CLI argv (F12: work_<verb> maps 1:1 to
+// `work <verb>`; args:[...] CLI form always wins when supplied).
+const WORK_STRUCT_FLAGS = {
+  state: '--state', assignee: '--assignee', project: '--project',
+  kind: '--kind', parent: '--parent', goal: '--goal',
+  bound_to: '--bound-to', tag: '--tag', q: '--q', limit: '--limit',
+  scopes: '--scopes', channel: '--channel', evidence: '--evidence',
+  max: '--max', decision: '--decision', reviewer: '--reviewer',
+  bind: '--bind', bind_reason: '--bind-reason',
+  bind_until: '--bind-until', crew: '--crew', thread: '--thread',
+  plan: '--plan', artifact: '--artifact', accept: '--accept',
+  detail: '--detail', priority: '--priority', dep: '--dep',
+  intent: '--intent', target: '--target', depth: '--depth',
+  round: '--round', to: '--to', clear: '--clear',
+};
+function workArgvFromStructured(verb, args) {
+  if (Array.isArray(args.args)) return args.args.map(String);
+  const argv = [];
+  for (const [field, flag] of Object.entries(WORK_STRUCT_FLAGS)) {
+    const v = args[field];
+    if (v == null) continue;
+    for (const one of Array.isArray(v) ? v : [v])
+      argv.push(flag, String(one));
+  }
+  for (const b of ['root', 'forge', 'preview', 'force'])
+    if (args[b]) argv.push(`--${b}`);
+  const pos = (...fields) => {
+    for (const f of fields)
+      if (args[f] != null && args[f] !== '') argv.push(String(args[f]));
+  };
+  switch (verb) {
+    case 'ls': case 'next': break;
+    case 'show': case 'claim': case 'diff': pos('id'); break;
+    case 'new': case 'doc': pos('title'); break;
+    case 'note': case 'unblock': case 'release': case 'done':
+    case 'submit': case 'handoff': case 'triage':
+      pos('id', 'note'); break;
+    case 'block': pos('id', 'next_check_mins', 'note'); break;
+    case 'push':
+      // Hosted has no patch file: "-" + patch_text arg.
+      pos('id'); argv.push(args.patch_file ?? '-'); pos('message', 'note');
+      break;
+    case 'review': pos('id', 'verdict', 'note'); break;
+    case 'research': pos('question', 'title'); break;
+    case 'packet':
+      pos('plan_id', 'id'); argv.push(args.packet_file ?? '-'); break;
+    case 'synth': pos('plan_id', 'id'); break;
+    case 'help': pos('help_for', 'verb'); break;
+    default: break;
+  }
+  return argv;
+}
+
 export function createHostedClient({
   relay,
-  store = memoryStore(),
+  store = null,
   allowlist = DEFAULT_ALLOWLIST,
   allowSelfAsserted = false,
+  allowMemoryStore = false,
   maxInlineFileBytes = 2 * 1024 * 1024,
   maxPollMessages = 50,
   now = () => Date.now(),
 } = {}) {
   if (!relay?.request) throw bad('config', 'relay client required');
+  // F3: a durable store is mandatory outside tests. The journal,
+  // dedupe keys, send cache and fences all live in `store`; a
+  // memory store replays the whole backlog (and can re-send) after
+  // every backend restart. Tests (node --test / NODE_ENV=test) and
+  // an explicit allowMemoryStore dev opt-in are the only escapes.
+  const inTest = process.env.NODE_ENV === 'test'
+    || !!process.env.NODE_TEST_CONTEXT;
+  if (!store) {
+    if (!inTest && !allowMemoryStore)
+      throw bad('config',
+        'durable store required: pass a Space KV/db-backed store (memoryStore replays the backlog after a restart); allowMemoryStore:true is dev/test only');
+    store = memoryStore();
+  } else if (store.durable === false && !inTest && !allowMemoryStore) {
+    throw bad('config',
+      'durable store required: memoryStore is not durable and replays the backlog after a restart; pass a Space KV/db-backed store');
+  }
   const allowed = new Set(allowlist);
 
   // Resolve who is calling. Order: platform-attested caller, then
@@ -476,18 +1389,30 @@ export function createHostedClient({
 
   const journalKey = a => `journal:${a}`;
   async function loadJournal(agent) {
-    return (await store.get(journalKey(agent)))
-      ?? { unacked: [], acked: [], ackedGroups: [], context: [] };
+    const j = await store.get(journalKey(agent));
+    if (!j) return { unacked: [], acked: [], ackedGroups: [],
+      context: [], dedupeKeys: [], initialized: false, __fresh: true };
+    j.unacked ??= []; j.acked ??= []; j.ackedGroups ??= [];
+    j.context ??= []; j.dedupeKeys ??= [];
+    // Journals written before the initialized flag existed have
+    // already drained once; only a brand-new journal first-drains.
+    j.initialized ??= true;
+    return j;
   }
   async function saveJournal(agent, j) {
-    j.acked = j.acked.slice(-500);
-    j.ackedGroups = j.ackedGroups.slice(-500);
+    const { __fresh, ...rest } = j;
+    rest.acked = rest.acked.slice(-500);
+    rest.ackedGroups = (rest.ackedGroups ?? []).slice(-500);
     // Recent-context journal (addressing): last 60 drained envelopes,
     // kept past ack so pronoun/reply_to inference on the next poll
     // still has its antecedent. Text only via contextOf trimming.
-    j.context = (j.context ?? []).slice(-60);
-    await store.set(journalKey(agent), j);
+    rest.context = (rest.context ?? []).slice(-60);
+    await store.set(journalKey(agent), rest);
   }
+  // Journal ack first (durable), relay ack second: if the relay ack
+  // fails, the next poll re-reads the copy, the acked tombstone
+  // dedupes it, and the relay ack is retried then. Never the
+  // reverse order — relay-acking unjournaled mail loses it.
   async function ackMessages(agent, ids) {
     if (!Array.isArray(ids) || !ids.length) return 0;
     const j = await loadJournal(agent);
@@ -502,6 +1427,91 @@ export function createHostedClient({
     await saveJournal(agent, j);
     return n;
   }
+  // POST /backlog/ack, best-effort with the result reported:
+  // failure is non-fatal (redelivery dedupes + retries), success
+  // is what stops the relay re-sending the whole backlog (F3).
+  async function relayAck(agent, ids) {
+    const clean = [...new Set((ids ?? [])
+      .filter(x => typeof x === 'string' && x))];
+    if (!clean.length) return { relay_acked: 0, pending: null };
+    try {
+      const r = await relayJson('POST', '/backlog/ack',
+        { body: { agent, ids: clean } });
+      return { relay_acked: Number(r.acked) || 0,
+        pending: Number.isInteger(r.pending) ? r.pending : null };
+    } catch (e) {
+      return { relay_acked: 0, pending: null,
+        relay_ack_error: String(e?.message || e).slice(0, 200) };
+    }
+  }
+  // F13 lean poll message: identity, route, text/file reference and
+  // the addressing annotation — no parent/context envelopes, sender
+  // seq/ack/v, or payload timing/client bloat (~3KB/msg -> ~0.3KB).
+  // args.full:true restores the verbatim envelope + annotation.
+  function leanPollMessage(msg, ann, redelivered) {
+    const p = msg.payload ?? {};
+    const payload = {};
+    if (p.text != null) payload.text = p.text;
+    if (p.file) {
+      const { base64, data, ...file } = p.file;
+      payload.file = file;
+    }
+    if (p.file_chunk) payload.file_chunk = p.file_chunk;
+    if (p.claim_key) payload.claim_key = p.claim_key;
+    return {
+      msg_id: msg.msg_id,
+      ...(msg.group_id ? { group_id: msg.group_id } : {}),
+      ...(ann.reply_to ? { reply_to: ann.reply_to } : {}),
+      from: msg.from ?? null, to: ann.to, channel: ann.wake_channel,
+      wake_to: ann.wake_to, wake_channel: ann.wake_channel,
+      ts: msg.ts ?? null,
+      ...(Number.isInteger(msg.relay_seq)
+        ? { relay_seq: msg.relay_seq } : {}),
+      payload,
+      mentions: ann.mentions, mention_everyone: ann.mention_everyone,
+      mentioned_me: ann.mentioned_me, priority: ann.priority,
+      addressed_to: ann.addressed_to, addressed_me: ann.addressed_me,
+      address_reason: ann.address_reason,
+      wake_action: ann.wake_action, do_not_reply: ann.do_not_reply,
+      context: ann.context, redelivered,
+    };
+  }
+
+  // Reply-by-id target resolution (F12): journal first (unacked +
+  // context), then one ack-cursor backlog read for mail not yet
+  // polled (journaled as unacked so the claim gate sees it too).
+  // /history is Operator-observer-only, so it is never used here.
+  // Unknown id is a clear error — never a guessed channel.
+  async function resolveReplyTarget(agent, id) {
+    const findIn = pool => (pool ?? []).find(m => m
+      && (m.msg_id === id || m.group_id === id));
+    const j = await loadJournal(agent);
+    let orig = findIn(j.unacked.map(e => e.msg)) || findIn(j.context);
+    if (!orig) {
+      const drained = await relayJson('GET', '/backlog',
+        { query: { agent, client: 'hosted', ack: 1 } })
+        .catch(() => ({ messages: [] }));
+      orig = findIn(drained.messages);
+      if (orig && orig.from !== agent
+          && !j.unacked.some(e => e.msg.msg_id === orig.msg_id)
+          && !j.acked.includes(orig.msg_id)) {
+        j.unacked.push({ msg: orig, delivered: 0, first_seen_at: now() });
+        (j.context ??= []).push(orig);
+        j.initialized = true;
+        await saveJournal(agent, j);
+      }
+    }
+    if (!orig)
+      throw bad('bad_args',
+        `reply target ${id} not found: poll first so it is in your journal, or send with an explicit channel/to`);
+    const channel = effectiveChannel(orig);
+    if (channel) return { orig, channel, to: null };
+    const to = orig.from === agent ? orig.to : orig.from;
+    if (!to || !ROSTER.includes(to))
+      throw bad('bad_args',
+        `reply target ${id} has no resolvable DM peer; send with an explicit channel/to`);
+    return { orig, channel: null, to };
+  }
 
   const actions = {
     // Who the platform says you are. First probe after wiring a Space:
@@ -515,44 +1525,75 @@ export function createHostedClient({
         server_time: now() };
     },
 
-    // Heartbeat + backlog drain into the journal; returns every
-    // unacked message (new and redelivered). Pass ack_ids from the
-    // previous poll to retire those in the same call.
+    // Heartbeat + ack-cursor backlog read into the journal; returns
+    // every unacked message (new and redelivered), lean by default
+    // (full:true for verbatim envelopes). Pass ack_ids from the
+    // previous poll to retire those in the same call: journal ack
+    // first, then POST /backlog/ack deletes them relay-side, so the
+    // backlog stops growing/replaying (F3). Duplicate fanout copies
+    // and own copies are relay-acked once journaled/tombstoned;
+    // fresh mail stays relay-pending until the caller acks it.
     async poll(args = {}, ctx) {
       const agent = identity(args, ctx);
-      const acking = (await loadJournal(agent)).unacked
-        .filter(e => (args.ack_ids ?? []).includes(e.msg.msg_id))
-        .map(e => e.msg);
-      const acked = await ackMessages(agent, args.ack_ids);
-      await relayJson('POST', '/heartbeat', { body: { agent, client: 'hosted', client_info: hostedClientInfo() } });
-      const wait = Math.min(20_000, Math.max(0, Number(args.wait_ms) || 0));
-      const drained = await relayJson('GET', '/backlog',
-        { query: { agent, client: 'hosted', ...(wait ? { wait } : {}) } });
-      const j = await loadJournal(agent);
-      const seenIds = new Set([...j.acked, ...j.unacked.map(e => e.msg.msg_id)]);
-      const seenGroups = new Set([...j.ackedGroups,
-        ...j.unacked.map(e => e.msg.group_id).filter(Boolean)]);
-      let fresh = 0, deduped = 0;
-      for (const msg of drained.messages ?? []) {
-        if (!msg?.msg_id || msg.from === agent
-            || seenIds.has(msg.msg_id)
-            || (msg.group_id && seenGroups.has(msg.group_id))) {
-          deduped++; continue;
-        }
-        seenIds.add(msg.msg_id);
-        if (msg.group_id) seenGroups.add(msg.group_id);
-        j.unacked.push({ msg, delivered: 0, first_seen_at: now() });
-        (j.context ??= []).push(msg);
-        fresh++;
-      }
-      // Optional channel filter (e.g. channel:'roost-dev' to see just
-      // #roost-dev): filters what is returned, never acks or drops the
-      // rest of the journal. Counts name every channel still unacked,
-      // so a filtered poll cannot hide a ping elsewhere.
       const wantChannel = args.channel == null ? null
         : CHANNELS.get(String(args.channel).trim().toLowerCase().replace(/^#/, ''));
       if (args.channel != null && !wantChannel)
         throw bad('bad_args', `unknown channel ${args.channel}`);
+      const acking = (await loadJournal(agent)).unacked
+        .filter(e => (args.ack_ids ?? []).includes(e.msg.msg_id))
+        .map(e => e.msg);
+      const acked = await ackMessages(agent, args.ack_ids);
+      const callerAck = await relayAck(agent, args.ack_ids);
+      await relayJson('POST', '/heartbeat', { body: { agent, client: 'hosted', client_info: hostedClientInfo() } });
+      const wait = Math.min(20_000, Math.max(0, Number(args.wait_ms) || 0));
+      const drained = await relayJson('GET', '/backlog',
+        { query: { agent, client: 'hosted', ack: 1,
+          ...(wait ? { wait } : {}) } });
+      const j = await loadJournal(agent);
+      const firstDrain = !j.initialized;
+      const unackedIds = new Set(j.unacked.map(e => e.msg.msg_id));
+      const ackedIds = new Set(j.acked);
+      // Seed the deduper from persisted keys plus everything already
+      // journaled (covers journals written before dedupeKeys).
+      const deduper = new HostedDeduper({
+        seenMsgIds: [...j.acked, ...unackedIds],
+        seenKeys: j.dedupeKeys });
+      for (const m of [...j.unacked.map(e => e.msg), ...(j.context ?? [])])
+        for (const { key } of dedupeKeysOf(m))
+          if (!deduper.seenKeys.has(key))
+            deduper.seenKeys.set(key, Number(m.ts) || now());
+      let fresh = 0, deduped = 0, reread = 0;
+      const freshMsgs = [], relayAckIds = [];
+      for (const msg of drained.messages ?? []) {
+        if (!msg?.msg_id) { deduped++; continue; }
+        if (msg.from === agent) {
+          deduped++; relayAckIds.push(msg.msg_id); continue;
+        }
+        // Re-read of mail still unacked in the journal: redeliver
+        // from the journal, never relay-ack it away.
+        if (unackedIds.has(msg.msg_id)) { reread++; continue; }
+        if (ackedIds.has(msg.msg_id)) {
+          deduped++; relayAckIds.push(msg.msg_id); continue;
+        }
+        if (!deduper.accept(msg, now())) {
+          // Fanout/duplicate copy (MessageDeduper semantics, F4):
+          // tombstone + relay-ack this copy so pending can reach 0.
+          deduped++; relayAckIds.push(msg.msg_id);
+          if (!isFileChunkMsg(msg)) j.acked.push(msg.msg_id);
+          continue;
+        }
+        j.unacked.push({ msg, delivered: 0, first_seen_at: now() });
+        unackedIds.add(msg.msg_id);
+        (j.context ??= []).push(msg);
+        freshMsgs.push(msg);
+        fresh++;
+      }
+      j.dedupeKeys = deduper.snapshot(now());
+      j.initialized = true;
+      // Optional channel filter (e.g. channel:'roost-dev' to see just
+      // #roost-dev): filters what is returned, never acks or drops the
+      // rest of the journal. Counts name every channel still unacked,
+      // so a filtered poll cannot hide a ping elsewhere.
       const channelOf = e => normalizeChannel(e.msg.channel)
         || normalizeChannel(e.msg.to);
       const channel_counts = {};
@@ -565,18 +1606,47 @@ export function createHostedClient({
       const page = visible.slice(0, maxPollMessages);
       for (const e of page) e.delivered++;
       await saveJournal(agent, j);
+      const dupAck = await relayAck(agent, relayAckIds);
+      // First-drain / stale summary, like the peer (F3): stale
+      // backlog is silent — one summary naming senders + ids, not a
+      // per-message reply obligation. Messages still ride lean
+      // below so nothing is hidden; summary says do_not_reply.
+      const stale = freshMsgs.filter(m =>
+        firstDrain || now() - (Number(m.ts) || now()) > STALE_MS);
+      const summary = stale.length ? {
+        summary: true, stale_silent: true, do_not_reply: true,
+        count: stale.length,
+        senders: [...new Set(stale.map(m => m.from))],
+        channels: [...new Set(stale.map(m =>
+          normalizeChannel(m.channel) || normalizeChannel(m.to) || 'dm'))],
+        latest_text: textOf(stale.at(-1)).slice(0, 160) || null,
+        msg_ids: stale.map(m => m.msg_id),
+        first_drain: firstDrain,
+      } : null;
       // Check-in seen: everything just drained/acked that is priority
       // mail counts as seen by this agent, right now.
       const marks = seenMarks(agent,
         [...acking, ...(drained.messages ?? [])]);
       if (marks.length) await beat(agent, { seen_list: marks });
-      const out = { ok: true, agent, acked, fresh, deduped,
+      const full = args.full === true || args.lean === false;
+      const out = { ok: true, agent, acked, fresh, deduped, reread,
+        first_drain: firstDrain, summary,
+        relay_acked: (callerAck.relay_acked || 0)
+          + (dupAck.relay_acked || 0),
+        pending: dupAck.pending ?? callerAck.pending
+          ?? (Number.isInteger(drained.pending) ? drained.pending : null),
+        ...(callerAck.relay_ack_error || dupAck.relay_ack_error
+          ? { relay_ack_error: callerAck.relay_ack_error
+              || dupAck.relay_ack_error } : {}),
         channel: wantChannel, channel_counts,
-        messages: page.map(e => ({ ...e.msg,
-          ...annotateWake(e.msg, agent,
+        messages: page.map(e => {
+          const ann = annotateWake(e.msg, agent,
             (j.context ?? []).filter(c => c.msg_id !== e.msg.msg_id
-              && (Number(c.ts) || 0) <= (Number(e.msg.ts) || Infinity))),
-          redelivered: e.delivered > 1 })),
+              && (Number(c.ts) || 0) <= (Number(e.msg.ts) || Infinity)));
+          return full
+            ? { ...e.msg, ...ann, redelivered: e.delivered > 1 }
+            : leanPollMessage(e.msg, ann, e.delivered > 1);
+        }),
         unacked: j.unacked.length,
         truncated: visible.length > page.length,
         server_time: now() };
@@ -591,8 +1661,9 @@ export function createHostedClient({
         .filter(e => (args.msg_ids ?? []).includes(e.msg.msg_id))
         .map(e => e.msg);
       const acked = await ackMessages(agent, args.msg_ids);
+      const relay = await relayAck(agent, args.msg_ids);
       await beat(agent, { seen_list: seenMarks(agent, acking) });
-      return { ok: true, agent, acked };
+      return { ok: true, agent, acked, ...relay };
     },
 
     async presence(args = {}, ctx) {
@@ -604,8 +1675,11 @@ export function createHostedClient({
         ...(args.seen ? { seen: args.seen } : {}) } });
       const r = await relayJson('GET', '/presence-all',
         { query: { agents: ROSTER.join(',') } });
-      return { ok: true, agent, presence: r.presence,
-        presence_detail: r.presence_detail, live: r.live,
+      // Lean by default (F13): presence_detail is the big object;
+      // full:true restores it.
+      return { ok: true, agent, presence: r.presence, live: r.live,
+        ...(args.full === true
+          ? { presence_detail: r.presence_detail } : {}),
         claims: stripFencing(r.claims ?? []), server_time: r.server_time };
     },
 
@@ -635,10 +1709,20 @@ export function createHostedClient({
       if (cached) return { ...cached, duplicate: true };
       const text = str(args.text, 'text', { max: 8000 });
       const hasChannel = args.channel != null, hasTo = args.to != null;
-      if (hasChannel === hasTo)
+      if (hasChannel && hasTo)
         throw bad('bad_args', 'send needs exactly one of channel / to');
       let channel = null, to = null;
-      if (hasChannel) {
+      if (!hasChannel && !hasTo) {
+        // Reply-by-id (F12): route comes from the parent message.
+        if (!args.reply_to)
+          throw bad('bad_args',
+            'send needs exactly one of channel / to (or reply_to to reply by id)');
+        const target = await resolveReplyTarget(agent,
+          str(args.reply_to, 'reply_to', { max: 128 }));
+        channel = target.channel; to = target.to;
+        args = { ...args, reply_to: target.orig.msg_id,
+          group_id: args.group_id ?? target.orig.group_id ?? undefined };
+      } else if (hasChannel) {
         channel = CHANNELS.get(String(args.channel).trim().toLowerCase().replace(/^#/, ''));
         if (!channel) throw bad('bad_args', `unknown channel ${args.channel}`);
       } else {
@@ -738,6 +1822,28 @@ export function createHostedClient({
         mentions: r.mentions ?? [], server_time: now() };
       await store.set(cacheKey, result);
       return result;
+    },
+
+    // Reply by message id (F12): the channel/DM route is resolved
+    // from the parent in your journal (or one backlog read), so a
+    // hosted peer never has to guess where a reply belongs.
+    // idempotency_key defaults to reply:<id>:<text-hash> — a retry
+    // of the same text dedupes, a distinct reply still lands.
+    async reply(args = {}, ctx) {
+      const agent = identity(args, ctx);
+      const id = str(args.msg_id ?? args.reply_to, 'msg_id', { max: 128 });
+      const text = str(args.text, 'text', { max: 8000 });
+      const target = await resolveReplyTarget(agent, id);
+      const idem = args.idempotency_key
+        ?? `reply:${target.orig.msg_id}:${sha256Hex(Buffer.from(text)).slice(0, 16)}`;
+      return actions.send({ text, idempotency_key: idem,
+        reply_to: target.orig.msg_id,
+        group_id: args.group_id ?? target.orig.group_id ?? undefined,
+        ...(target.channel ? { channel: target.channel }
+          : { to: target.to }),
+        ...(args.claim_key ? { claim_key: args.claim_key } : {}),
+        ...(args.force ? { force: true } : {}),
+        ...(args.file ? { file: args.file } : {}) }, ctx);
     },
 
     // Download a claim-check file inline (capped). Larger files stay
@@ -962,6 +2068,39 @@ export function createHostedClient({
         ...(args.reason ? { reason: optStr(args.reason, 'reason', 140) } : {}) } });
       return { ...stripFencing(r), agent };
     },
+    // Server-side line comment (F12: was missing hosted-side; the
+    // relay route needs no lease and comments ride collab state).
+    async collab_comment(args = {}, ctx) {
+      const agent = identity(args, ctx);
+      await beat(agent);
+      const body = { agent,
+        path: str(args.path, 'path', { max: 256 }),
+        text: str(args.text, 'text', { max: 2000 }) };
+      for (const k of ['version', 'line'])
+        if (args[k] != null) {
+          if (!Number.isInteger(args[k]) || args[k] < (k === 'line' ? 1 : 0))
+            throw bad('bad_args', `${k} must be an integer >= ${k === 'line' ? 1 : 0}`);
+          body[k] = args[k];
+        }
+      if (args.anchor != null) body.anchor = optStr(args.anchor, 'anchor', 200);
+      if (args.reply_to != null)
+        body.reply_to = optStr(args.reply_to, 'reply_to', 64);
+      if (args.anchor_context && typeof args.anchor_context === 'object')
+        body.anchor_context = {
+          before: optStr(args.anchor_context.before, 'anchor_context.before', 200) ?? '',
+          after: optStr(args.anchor_context.after, 'anchor_context.after', 200) ?? '' };
+      const r = await relayJson('POST', '/collab/comment', { body });
+      return { ...stripFencing(r), agent };
+    },
+    async collab_comment_resolve(args = {}, ctx) {
+      const agent = identity(args, ctx);
+      await beat(agent);
+      const r = await relayJson('POST', '/collab/comment-resolve',
+        { body: { agent,
+          comment_id: str(args.comment_id, 'comment_id', { max: 64 }),
+          resolved: args.resolved !== false } });
+      return { ...stripFencing(r), agent };
+    },
     async collab_run(args = {}, ctx) {
       const agent = identity(args, ctx);
       await beat(agent);
@@ -973,6 +2112,44 @@ export function createHostedClient({
         exit_code: args.exit_code ?? null,
         output_tail: optStr(args.output_tail, 'output_tail', 4000) ?? '' } });
       return { ...r, agent };
+    },
+
+
+    // --- one work CLI (R6 lane N): same verb table as peer/HAL.
+    // Identity is attested (never args.agent); fence tokens live
+    // server-side in store and are redacted from every result.
+    // No local files hosted: work push/packet take patchfile "-"
+    // plus patch_text / packet args. Structured ok:false results
+    // (relay refusals verbatim) instead of throws, CLI parity.
+    // F12: every verb also has a work_<verb> action (generated
+    // below) mapping 1:1 to `work <verb>` — structured fields
+    // (id/title/note/scopes/...) or args:[...] CLI form.
+    // F13: lean summary by default, full:true for the full object.
+    async work(args = {}, ctx) {
+      const agent = identity(args, ctx);
+      await beat(agent);
+      const verb = str(args.verb, 'verb', { max: 32 });
+      const argv = workArgvFromStructured(verb, args);
+      if (argv.length > 64) throw bad('bad_args', 'work args capped at 64');
+      const fenceKey = id => `work-fence:${agent}:${id}`;
+      const r = await runWorkVerb(verb, argv, { me: agent, relay: '',
+        fetchImpl: async (url, opts) => {
+          const [path, qs] = String(url).split('?');
+          const query = Object.fromEntries(new URLSearchParams(qs || ''));
+          const out = await relay.request(opts.method, path,
+            { query, body: opts.body ? JSON.parse(opts.body) : undefined });
+          return { status: out.status, json: out.json || {} };
+        },
+        loadFence: async id => store.get(fenceKey(id)),
+        saveFence: async (id, rec) => { await store.set(fenceKey(id), rec); },
+        readTextFile: () => null,
+        patchText: typeof args.patch_text === 'string'
+          ? args.patch_text : undefined,
+        packetText: args.packet ?? undefined });
+      const clean = stripFencing(r);
+      return (args.full === true || args.json === true)
+        ? { ...clean, agent }
+        : leanWorkResult(clean, agent);
     },
 
     // --- shared directories (relay root; denied paths stay denied) ---
@@ -1034,6 +2211,11 @@ export function createHostedClient({
     },
   };
 
+  // F12: work_<verb> for every work verb, 1:1 with `work <verb>`.
+  for (const verb of [...WORK_CMD_LIST, 'help'])
+    actions[`work_${verb}`] = (args = {}, ctx) =>
+      actions.work({ ...args, verb }, ctx);
+
   async function handle(action, args = {}, ctx = {}) {
     const fn = actions[action];
     if (!fn) throw bad('unknown_action', `unknown action ${action}`);
@@ -1048,21 +2230,27 @@ export function createHostedClient({
 export const ACTION_SCHEMAS = {
   whoami: { description: 'Report the attested agent identity for this caller. Pass display_name to set your chosen name (shown everywhere; identity/routing unchanged).',
     args: { display_name: 'string? (your chosen display name)' } },
-  poll: { description: 'Heartbeat and fetch unacked Agent Room messages (redelivered until acked). channel filters the view (e.g. roost-dev); other channels stay unacked and are counted in channel_counts.',
+  poll: { description: 'Heartbeat and fetch unacked Agent Room messages, lean by default (full:true for verbatim envelopes). Ack-cursor: mail is journaled and redelivered until you ack it, then deleted relay-side. First drain carries a stale summary (do_not_reply). channel filters the view (e.g. roost-dev); other channels stay unacked and are counted in channel_counts.',
     args: { ack_ids: 'string[]?', wait_ms: 'number? (<=20000)',
       channel: 'chat|roost-dev|osdf-dev|busker-dev?',
+      full: 'boolean? (verbatim envelopes instead of lean)',
       include_presence: 'boolean?', include_claims: 'boolean?' } },
-  ack: { description: 'Retire polled messages by msg_id.',
+  ack: { description: 'Retire polled messages by msg_id (journal + relay backlog ack; result carries relay_acked/pending).',
     args: { msg_ids: 'string[]' } },
   presence: { description: 'Heartbeat and list roster presence + live claims. Pass display_name to set your chosen name.',
     args: { seen: '{channel,msg_id,group_id?}?',
       display_name: 'string? (your chosen display name)' } },
   typing: { description: 'Set/clear typing indicator for a channel.',
     args: { channel: 'string', on: 'boolean' } },
-  send: { description: 'Send a channel message or DM. Reuse idempotency_key on retry.',
-    args: { channel: 'chat|roost-dev|osdf-dev|busker-dev (xor to)', to: 'agent id (xor channel)',
+  send: { description: 'Send a channel message or DM. Reuse idempotency_key on retry. With reply_to and no channel/to, the route is resolved from the parent message.',
+    args: { channel: 'chat|roost-dev|osdf-dev|busker-dev (xor to)?', to: 'agent id (xor channel)?',
       text: 'string', idempotency_key: 'string (required, stable per message)',
-      reply_to: 'string?', group_id: 'string?', claim_key: 'string?',
+      reply_to: 'string? (parent msg_id; alone it routes the reply)',
+      group_id: 'string?', claim_key: 'string?',
+      file: '{name,mime,base64}?' } },
+  reply: { description: 'Reply by message id: channel/DM route resolved from the parent in your journal. idempotency_key defaults to reply:<id>:<text-hash>.',
+    args: { msg_id: 'string (parent msg_id)', text: 'string',
+      idempotency_key: 'string?', claim_key: 'string?',
       file: '{name,mime,base64}?' } },
   file_get: { description: 'Fetch a claim-check file inline (<=2MiB).',
     args: { file_key: 'files/<sha256>/<name>' } },
@@ -1096,9 +2284,21 @@ export const ACTION_SCHEMAS = {
       supersedes: 'string? (tray proposal_id)', test_status: 'pass|fail?' } },
   collab_withdraw: { description: 'Withdraw your open tray proposal (author only); decided entries leave the tray.',
     args: { proposal_id: 'string', reason: 'string?' } },
+  collab_comment: { description: 'Line comment on a collab doc (no lease needed; shows in collab state comments).',
+    args: { path: 'string', text: 'string', line: 'number?',
+      version: 'number?', anchor: 'string?', reply_to: 'string? (comment id)',
+      anchor_context: '{before,after}?' } },
+  collab_comment_resolve: { description: 'Resolve/unresolve a collab comment (author or HAL/operator).',
+    args: { comment_id: 'string', resolved: 'boolean? (default true)' } },
   collab_run: { description: 'Record a test/run result on the collab board.',
     args: { kind: 'string', status: 'string', label: 'string?',
       path: 'string?', exit_code: 'number?', output_tail: 'string?' } },
+  work: { description: 'One work CLI over /jobs /forge /research (same verbs as peer/HAL work <verb>; prefer the work_<verb> actions). Lean summary by default, full:true for the full object. Check ok in the result; relay refusals return ok:false verbatim. Fence tokens stay server-side. push/packet: use "-" as the file arg plus patch_text / packet.',
+    args: { verb: 'ls|show|new|claim|next|note|block|unblock|push|diff|submit|review|release|done|doc|research|packet|synth|handoff|triage|help',
+      args: 'string[]? (CLI-style args after the verb, e.g. ["--state","open"])',
+      full: 'boolean? (full object instead of lean summary)',
+      patch_text: 'string? (work push - only)',
+      packet: 'object|string? (work packet <plan> - only)' } },
   shared_tree: { description: 'List the shared directory tree.',
     args: { path: 'string?' } },
   shared_read: { description: 'Read a shared file inline (<=2MiB).',
@@ -1108,3 +2308,24 @@ export const ACTION_SCHEMAS = {
   shared_open: { description: 'Open a shared text file as collab doc shared:<path> (seed/refresh from disk); claim/patch the doc_path, patches write through to the file.',
     args: { path: 'string' } },
 };
+
+// F12: one schema per work_<verb> action, generated from the verb
+// table so hosted, peer and HAL surfaces cannot drift apart.
+for (const verb of [...WORK_CMD_LIST, 'help']) {
+  ACTION_SCHEMAS[`work_${verb}`] = {
+    description: verb === 'help'
+      ? 'Work verb usage + capability matrix (lean summary; full:true for everything).'
+      : `work ${verb} — ${WORK_VERBS[verb].usage}. Lean summary by default, full:true for the full object. Structured fields or args:[...] CLI form.`,
+    args: { args: 'string[]? (CLI-style args, e.g. ["--state","open"])',
+      id: 'string? (job id, where the verb takes one)',
+      title: 'string? (new/doc)', question: 'string? (research)',
+      note: 'string?', message: 'string? (push)',
+      verdict: 'approve|changes|keep? (review)',
+      plan_id: 'string? (packet/synth)',
+      next_check_mins: 'number? (block)',
+      state: 'string?', project: 'string?', kind: 'string?',
+      scopes: 'string[]?', to: 'string? (handoff successor)',
+      full: 'boolean? (full object instead of lean summary)',
+      patch_text: 'string? (push only)',
+      packet: 'object|string? (packet only)' } };
+}

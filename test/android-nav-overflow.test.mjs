@@ -14,7 +14,7 @@ const html = readFileSync(
 test('every nav tab has a badge-render label (none wiped)', () => {
   const nav = html.match(/<nav id="nav">([\s\S]*?)<\/nav>/)[1];
   const tabs = [...nav.matchAll(/data-tab="(\w+)"/g)].map(m => m[1]);
-  assert.ok(tabs.includes('research'), tabs.join(','));
+  assert.deepEqual(tabs, ['inbox','chat','team','work','more']);
   const map = html.match(
     /const label = \{([\s\S]*?)\}\[b\.dataset\.tab\]/)[1];
   for (const t of tabs)

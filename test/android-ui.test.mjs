@@ -6,6 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { androidBuildVersion, androidVersion, sanitized } from './helpers/hygiene.mjs';
 
 const html = readFileSync(
   new URL('../android/assets/index.html', import.meta.url), 'utf8');
@@ -17,9 +18,11 @@ test('android ui: relay validation rejects desktop 8765 and http', () => {
   assert.match(html, /u\.protocol !== 'https:'/);
   assert.match(html, /relayError\(relay\)/); // stored v1 relay re-checked
   // Funnel-only: exact host in both layers, token goes nowhere else.
-  assert.match(html, /FUNNEL_HOST = 'relay\.example\.invalid'/);
+  assert.ok(sanitized(html).includes(
+    "FUNNEL_HOST = 'relay.example.invalid'")); // shared sanitizer map
   assert.match(html, /u\.hostname !== FUNNEL_HOST/);
-  assert.match(poll, /"relay\.example\.invalid"\.equals\(url\.getHost\(\)\)/);
+  assert.ok(sanitized(poll).includes(
+    '"relay.example.invalid".equals(url.getHost())'));
   assert.match(poll, /"https"\.equals\(url\.getProtocol\(\)\)/);
   assert.ok(!html.includes(':8765'));
 });
@@ -82,9 +85,9 @@ test('android parity: long-press sheet, gesture-safe render, haptics', () => {
   assert.match(manifest, /android\.permission\.VIBRATE/);
   const build = readFileSync(new URL(
     '../android/build.sh', import.meta.url), 'utf8');
-  assert.match(build, /--version-code 26 --version-name 0.4.22/);
-  assert.match(html, /class="ver" id="app-ver">0.4.22</); // build visible
-  assert.match(html, /ANDROID_VERSION = '0.4.22'/);
+  assert.ok(build.includes(`--version-name ${androidBuildVersion()}`));
+  assert.ok(html.includes(`class="ver" id="app-ver">${androidVersion()}<`)); // build visible
+  assert.ok(html.includes(`ANDROID_VERSION = '${androidVersion()}'`));
 });
 
 test('android parity: colour/name behaviour, identity-keyed', () => {
@@ -129,7 +132,8 @@ test('android parity: mentions parse/highlight/autocomplete/view', () => {
   assert.match(html, /mentions: reply_to_from .*men\.mentions/);
   assert.match(html, /hiMentions\(esc\(/);
   assert.match(html, /id="ac"/);
-  assert.match(html, /data-tab="mentions"/);
+  assert.match(html, /data-tab="inbox"/);
+  assert.match(html, /data-goto="mentions"|row\('mentions'/);
   assert.match(html, /pingsMe/);
 });
 
@@ -138,7 +142,7 @@ test('android parity: seen, typing, lightbox, grouped activity', () => {
   // Seen-by display removed 0.4.16 (Operator: jumpy); heartbeat
   // seen marker still posts for agents.
   assert.doesNotMatch(html, /Seen by|seenby|seenByFor/);
-  assert.match(html, /client_info: androidClientInfo\(\), seen \}/);
+  assert.match(html, /client_info: androidClientInfo\(\), away: document\.hidden, seen \}/);
   assert.match(html, /\/typing/);
   assert.match(html, /typingHtml/);
   assert.match(html, /id="lightbox"/);

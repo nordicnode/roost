@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { desktopVersion } from './helpers/hygiene.mjs';
 
 const desk = readFileSync(new URL('../desktop/agent-room.mjs', import.meta.url), 'utf8');
 const block = desk.match(/\/\/ --- activity ledger \(test extracts this block\) ---([\s\S]*?)\/\/ --- end activity ledger ---/)[1];
@@ -16,7 +17,7 @@ const { plainWorkTitle, ledgerState, ledgerCurrentJob, ledgerQuiet, ledgerStale,
   new Function(rendered + ';return {plainWorkTitle,ledgerState,ledgerCurrentJob,ledgerQuiet,ledgerStale,LEDGER_STATE_LABEL}')();
 
 test('syntax pin roost-75, DM roster section gone, ledger present', () => {
-  assert.match(desk, /UI_VERSION = '2026-12-25-roost-93'/);
+  assert.ok(desk.includes(`UI_VERSION = '${desktopVersion()}'`));
   assert.ok(!desk.includes('<div class=sec>Direct messages'));
   assert.match(desk, /ledgerHtml\(\)/);
   assert.match(desk, /data-ledger-dm/);

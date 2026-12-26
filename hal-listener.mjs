@@ -30,6 +30,10 @@
 //        jobs-list [--state X] | job-claim <id> --scopes glob[,glob] | job-pull --scopes glob[,glob]
 //        job-push <id> <patchfile> "msg" | job-submit <id> | forge-status [id] | forge-diff <id>
 //        forge-review <id> approve|changes "note" | forge-land <id> | forge-cleanup <id>
+//        job-progress <id> "evidence" | job-blocked <id> <next-check-mins> "reason"
+//        job-review|job-release|job-done <id> "note" | health | daemon (explicit
+//        only; bare/unknown/--help prints generated usage, exit 2, never a daemon)
+//        work <ls|show|new|claim|next|note|block|unblock|push|diff|submit|review|release|done|doc|research|packet|synth|handoff|triage> ... (one work CLI, R6 lane N; work help = usage + old-verb aliases)
 //   node hal-listener.mjs send "hi"  (#chat default; --channel X; --to <agent> = explicit DM only)
 //   node hal-listener.mjs reply <msg_id|group_id> "hi"  (same channel; DM stays DM)
 //
@@ -526,15 +530,26 @@ export function parseSubscriptionStatus(text, now = Date.now()) {
     source: 'subscription-status' };
 }
 export async function refreshUsage() {
+  // Retry with backoff (Operator 2026-12-25 17:10 PST usage
+  // watchdog): one transient subscription-status failure used to
+  // leave the profile unavailable until the next 15m tick, and
+  // repeated failures were silent forever. 3 attempts now; the
+  // relay watchdog chases the seat if still unknown/stale.
   const { execFile } = await import('node:child_process');
-  const text = await new Promise(resolve => {
-    execFile('subscription-status', ['status'],
-      { timeout: 30_000, maxBuffer: 64 * 1024 },
-      (err, stdout) => resolve(err ? '' : String(stdout || '')));
-  });
-  const info = parseSubscriptionStatus(text);
+  let info = null, attempts = 0;
+  for (const waitMs of [0, 2_000, 8_000]) {
+    if (waitMs) await new Promise(r => setTimeout(r, waitMs));
+    attempts++;
+    const text = await new Promise(resolve => {
+      execFile('subscription-status', ['status'],
+        { timeout: 30_000, maxBuffer: 64 * 1024 },
+        (err, stdout) => resolve(err ? '' : String(stdout || '')));
+    });
+    info = parseSubscriptionStatus(text);
+    if (info) break;
+  }
   if (!info) return { ok: false, error: 'usage-unparseable',
-    usage: usageInfo() };
+    attempts, usage: usageInfo() };
   mkdirSync(CFG, { recursive: true, mode: 0o700 });
   const tmp = `${usageFile()}.tmp-${process.pid}`;
   writeFileSync(tmp, JSON.stringify(info), { mode: 0o600 });
@@ -584,6 +599,28 @@ export function registerWarm(args = {}) {
     return { ok: false, error: 'stale-generation', warm: prev,
       ...responderStamp(now) };
   const newGen = !!(argGen && prevGen && argGen > prevGen);
+  // Exclusive worker lease (UX/CLI F2; canonical
+  // src/warm-responder.mjs planWarmRegistration): two
+  // same-generation workers both read warm and both answered.
+  // The registrant holds lease_owner/lease_expires_at (warm-wait
+  // refreshes every 20s, TTL 60s); a same-generation rival is
+  // refused while the lease is fresh and its owner pid is alive.
+  // Dead owner / expired lease / newer generation takes over, so
+  // sequential warm-wait execs (new pid each call, predecessor
+  // exited) never lock themselves out.
+  const leaseOwner = typeof args.lease_owner === 'string'
+    && args.lease_owner ? args.lease_owner : `pid:${process.pid}`;
+  if (!newGen && prev.lease_owner && prev.lease_owner !== leaseOwner
+      && Number(prev.lease_expires_at) > now) {
+    const ownerPid = /^pid:(\d+)$/.exec(prev.lease_owner)?.[1];
+    let alive = true;
+    if (ownerPid) {
+      try { process.kill(Number(ownerPid), 0); }
+      catch (e) { alive = e?.code === 'EPERM'; }
+    }
+    if (alive) return { ok: false, error: 'warm-lease-held',
+      warm: prev, ...responderStamp(now) };
+  }
   const rec = { generation: argGen ?? prevGen ?? 1,
     parked_since: num(args.parked_since)
       ?? (newGen ? now : num(prev.parked_since) ?? now),
@@ -593,6 +630,8 @@ export function registerWarm(args = {}) {
       : newGen ? false : prev.successor_ready === true,
     successor_generation: num(args.successor_generation)
       ?? (newGen ? null : num(prev.successor_generation)),
+    lease_owner: leaseOwner,
+    lease_expires_at: now + 60_000,
     refreshed_at: now };
   mkdirSync(CFG, { recursive: true, mode: 0o700 });
   const tmp = `${warmFile()}.tmp-${process.pid}`;
@@ -649,7 +688,7 @@ export function parseWarmWaitArgs(args = []) {
   // generations floored into another generation. Now: each flag once,
   // plain decimal safe integers only, generation/bound/successor
   // positive; anything else is a usage error (null), never a cold wait.
-  const out = { timeout_ms: 300_000, after_line: null };
+  const out = { timeout_ms: 300_000, after_line: null, ack: null };
   const seen = new Set();
   const POSITIVE = ['--generation', '--bound-at', '--bound-in-ms',
     '--successor-generation'];
@@ -661,7 +700,7 @@ export function parseWarmWaitArgs(args = []) {
       if (seen.has('--successor-ready')
           && seen.has('--successor-not-ready')) return null;
       out.successor_ready = a === '--successor-ready';
-    } else if (['--timeout-ms', '--after-line', ...POSITIVE].includes(a)) {
+    } else if (['--timeout-ms', '--after-line', '--ack', ...POSITIVE].includes(a)) {
       const raw = args[++i];
       if (raw == null || !/^(0|[1-9]\d*)$/.test(raw)) return null;
       const v = Number(raw);
@@ -669,6 +708,7 @@ export function parseWarmWaitArgs(args = []) {
       if (POSITIVE.includes(a) && v <= 0) return null;
       if (a === '--timeout-ms') out.timeout_ms = v;
       else if (a === '--after-line') out.after_line = v;
+      else if (a === '--ack') out.ack = v;
       else if (a === '--generation') out.generation = v;
       else if (a === '--successor-generation') out.successor_generation = v;
       else if (a === '--bound-at') out.bound_at = v;
@@ -689,6 +729,50 @@ export function completeWakeLines(text) {
   if (cut < 0) return { lines: [], partial: s };
   return { lines: s.slice(0, cut).split('\n').filter(l => l.trim()),
     partial: s.slice(cut + 1) };
+}
+// Processed-wake marker peek/commit (UX/CLI F2; canonical
+// src/warm-responder.mjs warmCursorFromMarker). processed_lines is
+// the worker-COMMITTED absolute count; appended_lines is the
+// daemon's absolute append count (legacy markers wrote appends
+// into processed_lines, so no appended_lines = read it as both:
+// migration commits at the old EOF, no replay storm). warm-wait
+// peeks from the committed marker; only the next warm-wait
+// --ack <cursor_abs> (or --after-line past it) commits, so a
+// successor after a crash re-sees the unhandled line instead of
+// skipping to EOF.
+export function readProcessedWakeMarker() {
+  try {
+    const m = JSON.parse(readFileSync(PROCESSED_WAKE, 'utf8'));
+    return m && typeof m === 'object' ? m : null;
+  } catch { return null; }
+}
+export function warmCursorFromMarker(marker, fileLines) {
+  const m = marker && typeof marker === 'object' ? marker : {};
+  const lines = Math.max(0, Math.floor(Number(fileLines)) || 0);
+  const dropped = Number.isSafeInteger(m.lines_dropped_total)
+    ? Math.max(0, m.lines_dropped_total)
+    : Math.max(0, (Number(m.processed_lines) || 0)
+        - (Number.isSafeInteger(m.wake_file_lines)
+          ? m.wake_file_lines : lines));
+  const committed = Number.isSafeInteger(m.processed_lines)
+    ? Math.max(0, m.processed_lines) : dropped;
+  const cursor = Math.min(lines, Math.max(0, committed - dropped));
+  return { cursor, cursor_abs: dropped + cursor, committed,
+    dropped, reset: committed < dropped };
+}
+export function commitProcessedWake(absLines) {
+  const abs = Math.max(0, Math.floor(Number(absLines)) || 0);
+  const prev = readProcessedWakeMarker() || {};
+  const committed = Math.max(
+    Number.isSafeInteger(prev.processed_lines)
+      ? prev.processed_lines : 0, abs);
+  try {
+    mkdirSync(dirname(PROCESSED_WAKE), { recursive: true });
+    writeTextAtomic(PROCESSED_WAKE, JSON.stringify({ ...prev,
+      processed_lines: committed,
+      updated_at: new Date().toISOString() }) + '\n');
+  } catch {}
+  return committed;
 }
 export async function warmWait(opts = {}) {
   const wakePath = opts.wakePath || WAKE;
@@ -712,8 +796,23 @@ export async function warmWait(opts = {}) {
     if (!r.ok) return { ...r, timed_out: false, waited_ms: 0,
       cursor: opts.after_line ?? null, lines: [] };
   }
+  // Commit-on-next-call: --ack <cursor_abs> from the previous
+  // return, or --after-line past the marker (the existing loop),
+  // durably advances processed_lines BEFORE waiting. Returning
+  // lines alone (peek) commits nothing.
+  if (opts.ack != null) commitProcessedWake(opts.ack);
   let cursor = opts.after_line == null ? null
     : Math.max(0, Math.floor(Number(opts.after_line)) || 0);
+  let markerReset = false;
+  if (cursor !== null) {
+    try {
+      const fileLines = completeWakeLines(
+        readFileSync(wakePath, 'utf8')).lines.length;
+      const mc = warmCursorFromMarker(readProcessedWakeMarker(),
+        fileLines);
+      commitProcessedWake(mc.dropped + Math.min(cursor, fileLines));
+    } catch {}
+  }
   let sig = null, lastRefresh = Date.now();
   const readLines = () => {
     try {
@@ -729,12 +828,23 @@ export async function warmWait(opts = {}) {
   for (;;) {
     const raw = readLines();
     if (raw) {
-      if (cursor === null) cursor = raw.length;
-      else if (raw.length > cursor || raw.length < cursor) {
-        const reset = raw.length < cursor;
+      if (cursor === null) {
+        // F2: default to the processed marker, never EOF — a fresh
+        // successor must see lines its predecessor never handled.
+        const mc = warmCursorFromMarker(readProcessedWakeMarker(),
+          raw.length);
+        cursor = mc.cursor; markerReset = mc.reset;
+      }
+      if (raw.length > cursor || raw.length < cursor
+          || (markerReset && raw.length > 0)) {
+        const reset = raw.length < cursor || markerReset;
         const fresh = reset ? raw : raw.slice(cursor);
+        const mc2 = warmCursorFromMarker(readProcessedWakeMarker(),
+          raw.length);
         return { ok: true, timed_out: false,
           waited_ms: Date.now() - started, cursor: raw.length,
+          cursor_abs: mc2.dropped + raw.length,
+          processed_lines: mc2.committed,
           ...(reset ? { reset: true } : {}),
           lines: (() => {
             // Lean projection (wave2 compose): digest only when
@@ -753,9 +863,14 @@ export async function warmWait(opts = {}) {
       }
     }
     const elapsed = Date.now() - started;
-    if (elapsed >= timeoutMs)
+    if (elapsed >= timeoutMs) {
+      const mc3 = warmCursorFromMarker(readProcessedWakeMarker(),
+        cursor ?? 0);
       return { ok: true, timed_out: true, waited_ms: elapsed,
-        cursor: cursor ?? 0, lines: [] };
+        cursor: cursor ?? 0,
+        cursor_abs: mc3.dropped + (cursor ?? 0),
+        processed_lines: mc3.committed, lines: [] };
+    }
     if (refreshArgs && Date.now() - lastRefresh >= refreshMs) {
       lastRefresh = Date.now();
       const r = registerWarm(refreshArgs);
@@ -1442,6 +1557,17 @@ const CANNED_PATTERNS = [
   [/\b(claims?|lanes?|leases?)\s+renewed\b/i, 'renewal stats'],
   [/owns substantive|main\/heartbeat owns|heartbeat owns[^.!?]*handling/i, 'handoff template'],
   [/\bsole drainer\b|\bws_healthy\b|\bpresence (editing|refreshed)\b/i, 'presence stats'],
+  // Bond 2026-12-25 17:38 PST, replying to Operator in #chat: "On it —
+  // answering from the warm seat, gen9 blocked in warm-wait." Operator:
+  // "No idea what that bs is". Never explain HOW you are answering
+  // (warm seat/worker, generation, warm-wait, successor, daemon,
+  // handoff mechanics) in chat — plain teammate words about the
+  // thing itself, or silence. Mechanics go to board/logs, or
+  // --allow-stats when debugging them with the person fixing them.
+  [/\bwarm[-\s]?(seat|wait|worker|responder|parked|gen\w*)\b/i, 'warm-worker jargon'],
+  [/\bgen(?:eration)?\s?\d+\b/i, 'generation jargon'],
+  [/\b(successor[-\s]?(ready|due)|cold[-\s]?fallback|claim[_-]free|task[-\s]?handoff|answer[-\s]?owed|reply[-\s]?first|sole responder|parked worker)\b/i, 'responder-mechanics jargon'],
+  [/\banswering from\b[^.!?]{0,40}\b(seat|worker|daemon|heartbeat|main)\b/i, 'answering-mechanics jargon'],
   [/^\s*(got it|ack|acknowledged|received|logged|on it|seen)[.!]?\s*$/i, 'canned ack'],
 ];
 export function cannedViolation(text) {
@@ -2340,6 +2466,38 @@ const replyToOf = m =>
 // Last few same-channel messages before m, oldest first, trimmed for
 // a wake line / poll annotation: the antecedent for "you" must ride
 // with the message, not live only in a channel scrollback.
+// Attachment metadata for wake/context (Lark 2026-12-25): a file
+// message must show its file in every wake shape -- saved or not,
+// observe or reply, own message or context antecedent. Metadata
+// only, never inline bytes. Inline copy peer/HAL; keep in sync.
+export function fileMetaOfMessage(m) {
+  const f = m?._file ?? m?.payload?.file ?? m?.payload?.file_chunk
+    ?? m?.file;
+  if (!f || typeof f !== 'object') return null;
+  const { data, ...meta } = f;
+  return Object.keys(meta).length ? meta : null;
+}
+// Unattached-brief guard (Lark 2026-12-25): naming a brief file in
+// text is not sharing it -- HAL's assignment named
+// FORGE-...-ASSIGNMENTS-2026-12-25.md with no attachment and no
+// shared-put, so every seat got text pointing at a file that
+// existed only on the sender. Refuse a text send that presents a
+// bare filename as the brief/attachment; attach it (--file) or
+// shared-put it and name the shared path (with a slash). --force
+// is the intentional escape. Inline copy peer/HAL; keep in sync.
+export function unattachedBriefViolation(text) {
+  const t = String(text ?? '');
+  const m = /\b(?:full\s+brief|brief|attached|attachment|see\s+file)\b[^\n]{0,60}?\b([A-Za-z0-9][A-Za-z0-9._-]*\.(?:md|txt|png|jpe?g|pdf|json|mjs|js))\b/i.exec(t)
+    || /\b([A-Za-z0-9][A-Za-z0-9._-]*\.(?:md|txt|png|jpe?g|pdf|json|mjs|js))\b[^\n]{0,30}?\b(?:attached|attachment)\b/i.exec(t);
+  if (!m) return null;
+  if (t.includes('/' + m[1])) return null; // shared path named
+  return m[1];
+}
+export const unattachedBriefRefusal = name => ({ ok: false,
+  error: `text names brief file ${name} but nothing is attached or shared; `
+    + 'attach it with --file or shared-put it and name the shared path',
+  hint: 'attach with --file, or shared-put then name roost-dev/<file> in text',
+  reason: 'unattached-brief' });
 function contextOf(m, recent = [], n = 3) {
   const channel = effectiveChannel(m);
   // DM context is the last turns of THAT pair only (both directions),
@@ -2358,6 +2516,8 @@ function contextOf(m, recent = [], n = 3) {
       msg_id: r.msg_id ?? null,
       group_id: r.group_id ?? null, ts: r.ts ?? null,
       reply_to: replyToOf(r),
+      ...(fileMetaOfMessage(r) ? { file: fileMetaOfMessage(r),
+        has_file: true } : {}),
       text: textOf(r).slice(0, 160) }));
 }
 
@@ -2528,9 +2688,9 @@ function annotateAddressing(m) {
 // reply:<group_id|msg_id> (90s, released on publish so the thread
 // can continue). Loser is suppressed however reworded — semantic
 // duplicate across agents, not just per-agent outbound dedupe.
-// Relay unreachable: claimWithTyping falls back to the local lease
-// (fail-open, as with slice claims); wake_action:observe is the
-// primary guard there.
+// Relay unreachable/unconfirmed: claimWithTyping fails closed
+// (R6, as with slice claims), so this gate suppresses the reply
+// rather than letting every agent answer the same Operator post.
 
 // Bare-send bypass (Operator 2026-12-25 13:24 PST): Operator replied to
 // Nine; Lark answered with a bare send (no reply_to), so the
@@ -2626,42 +2786,104 @@ function isPriorityWake(m) {
   const a = m?._addressing || inferAddressing(m, ME, recentMessages());
   return a.wake_action !== 'observe';
 }
-// Processed-wake marker (doctor v7): every wake append (immediate,
-// coalesced flush, stale summary) atomically rewrites
-// PROCESSED_WAKE as {processed_lines, updated_at}. processed_lines is
-// the monotonic count of wake lines this client has appended: seeded
-// on first append from max(existing marker, wake-file line count) so
-// a restart never resets it lower (even if the wake file was rotated
-// or the marker was ahead), then advanced by each append's line
-// count. Best-effort: a marker write failure never blocks the wake
-// itself, and the in-memory count retries on the next append.
+// Processed-wake marker (doctor v7 + UX/CLI F2): every wake append
+// atomically rewrites PROCESSED_WAKE. appended_lines is the
+// monotonic absolute count of wake lines this client has appended
+// (seeded from max(existing marker, dropped+file lines, wake_seq));
+// the worker-committed processed_lines is PRESERVED here and
+// advances only via warm-wait --ack/--after-line commit
+// (peek/commit), so appends never mark unhandled lines processed.
+// Legacy markers (no appended_lines) wrote appends into
+// processed_lines: seed appended from it, keep it as committed
+// floor. Marker write failure never blocks the wake itself.
 let processedWakeLines = null;
+// Durable append: write + fsync before returning, so "appended"
+// survives SIGKILL/power loss, not just process exit (F1).
+function appendDurable(path, text) {
+  const fd = openSync(path, 'a', 0o600);
+  try { writeFileSync(fd, text); fsyncSync(fd); }
+  finally { closeSync(fd); }
+}
 function appendWake(text, count) {
   if (processedWakeLines === null) {
-    let floor = 0;
+    let floor = 0, dropped = 0;
     try {
       const p = JSON.parse(readFileSync(PROCESSED_WAKE, 'utf8'));
-      if (Number.isSafeInteger(p?.processed_lines) && p.processed_lines > 0)
-        floor = p.processed_lines;
+      const appended = Number.isSafeInteger(p?.appended_lines)
+        ? p.appended_lines : p?.processed_lines;
+      if (Number.isSafeInteger(appended) && appended > 0)
+        floor = appended;
+      if (Number.isSafeInteger(p?.lines_dropped_total))
+        dropped = Math.max(0, p.lines_dropped_total);
     } catch {}
     try {
-      floor = Math.max(floor,
-        completeWakeLines(readFileSync(WAKE, 'utf8')).lines.length);
+      floor = Math.max(floor, dropped
+        + completeWakeLines(readFileSync(WAKE, 'utf8')).lines.length);
     } catch {}
     // wake_seq is the pre-append line position (callers commit it
     // after appendWake) and survives wake-file rotation via state.
     floor = Math.max(floor, state.wake_seq);
     processedWakeLines = floor;
   }
-  appendFileSync(WAKE, text);
+  appendDurable(WAKE, text);
   processedWakeLines += count;
   try {
     mkdirSync(dirname(PROCESSED_WAKE), { recursive: true });
-    // atomic: doctor never reads a torn file
-    writeTextAtomic(PROCESSED_WAKE, JSON.stringify({
-      processed_lines: processedWakeLines,
+    const prev = readProcessedWakeMarker() || {};
+    // atomic: doctor never reads a torn file. processed_lines
+    // (committed) is preserved; appended_lines advances.
+    writeTextAtomic(PROCESSED_WAKE, JSON.stringify({ ...prev,
+      processed_lines: Number.isSafeInteger(prev.processed_lines)
+        ? prev.processed_lines : processedWakeLines,
+      appended_lines: processedWakeLines,
       updated_at: new Date().toISOString() }) + '\n');
   } catch {}
+}
+// Pending-wake journal (UX/CLI F1, peer mirror): a coalesced wake
+// used to live only in memory while pollOnce/WS acked the relay
+// and save() persisted the seen-set — SIGKILL in the 750-1000ms
+// window lost the wake forever (redelivery deduped by seen). Now
+// queueWake journals the exact wake line (fsync) before
+// buffering, the relay ack for buffered ids is deferred until
+// flushWakeBuffer durably appends wake.jsonl, and
+// recoverPendingWakes() on daemon/poll start re-appends any
+// journaled line missing from the wake file (crash in window /
+// after append before journal clear dedupes by msg_id), then acks.
+const WAKE_PENDING = join(CFG, 'wake-pending.jsonl');
+function readPendingWakes() {
+  try {
+    return readFileSync(WAKE_PENDING, 'utf8').split('\n')
+      .filter(l => l.trim())
+      .map(l => { try { return JSON.parse(l); } catch { return null; } })
+      .filter(e => e && typeof e.line === 'string');
+  } catch { return []; }
+}
+function clearPendingWakes(ids) {
+  const done = new Set(ids);
+  const keep = readPendingWakes().filter(e => !done.has(e.msg_id));
+  try {
+    writeTextAtomic(WAKE_PENDING,
+      keep.map(e => JSON.stringify(e)).join('\n')
+      + (keep.length ? '\n' : ''));
+  } catch {}
+}
+export function recoverPendingWakes() {
+  const entries = readPendingWakes();
+  if (!entries.length) return 0;
+  let wakeText = '';
+  try { wakeText = readFileSync(WAKE, 'utf8'); } catch {}
+  const missing = entries.filter(e =>
+    !(e.msg_id && wakeText.includes(e.msg_id)));
+  if (missing.length) {
+    appendWake(missing.map(e => e.line).join('\n') + '\n',
+      missing.length);
+    const seq = Math.max(0, ...missing.map(e =>
+      Number(e.wake_seq) || 0));
+    if (seq > state.wake_seq) { state.wake_seq = seq; persistMarker(); }
+  }
+  clearPendingWakes(entries.map(e => e.msg_id));
+  void ackBacklog(entries.map(e => e.msg_id));
+  return missing.length;
 }
 function wakeLine(m, wakeSeq = state.wake_seq + 1) {
   const men = mentionsOf(m), channel = effectiveChannel(m);
@@ -2675,6 +2897,7 @@ function wakeLine(m, wakeSeq = state.wake_seq + 1) {
   const leanContext = a.wake_action === 'observe' ? []
     : (m._context || contextOf(m, recentMessages()))
       .map(c => ({ from: c.from ?? null,
+        ...(c.file ? { file: c.file, has_file: true } : {}),
         text: String(c.text ?? '').slice(0, 160) }));
   // Channel wakes carry to:null (even if a fanout copy was addressed
   // to this recipient); only a DM keeps its recipient.
@@ -2708,7 +2931,8 @@ function wakeLine(m, wakeSeq = state.wake_seq + 1) {
       ? { charter_v: charterVersion(), charter_digest: CHARTER_DIGEST }
       : {}),
     context: leanContext,
-    text: m.payload?.text ?? null, ...(m._file ? { file: m._file, file_path: m._file.path || null } : {}),
+    text: m.payload?.text ?? null,
+    ...(m.payload?.research_launch ? { research_launch: m.payload.research_launch } : {}), ...(fileMetaOfMessage(m) ? { file: fileMetaOfMessage(m), has_file: true, file_path: m._file?.path || fileMetaOfMessage(m).path || null } : {}),
     msg_id: m.msg_id, group_id: m.group_id || m.payload?.group_id || null,
     claim_key: m.group_id || m.msg_id, ts: m.ts,
     latency_ms: Math.max(0, Date.now() - (Number(m.ts) || Date.now())),
@@ -2722,14 +2946,20 @@ function flushWakeBuffer() {
   if (wakeMaxTimer) clearTimeout(wakeMaxTimer);
   wakeQuietTimer = wakeMaxTimer = null;
   if (!wakeBuffer.length) return 0;
-  const base = state.wake_seq;
-  const wakeLines = wakeBuffer.map((m, i) => wakeLine(m, base + i + 1));
+  const entries = wakeBuffer;
+  const wakeLines = entries.map(e => e.line);
   for (const l of wakeLines) { try { registerReplyFirstWake(JSON.parse(l)); } catch {} }
-  const lines = wakeLines.join('\n') + '\n';
-  const n = wakeBuffer.length; wakeBuffer = [];
-  appendWake(lines, n); // one append: one wake for the whole burst
-  state.wake_seq = base + n; persistMarker();
-  return n;
+  // One durable append for the burst; buffer/journal clear and
+  // the relay ack happen ONLY after it lands (F1). An append
+  // throw retains buffer+journal for the next flush/recovery.
+  appendWake(wakeLines.join('\n') + '\n', entries.length);
+  wakeBuffer = [];
+  const seq = Math.max(state.wake_seq,
+    ...entries.map(e => Number(e.wake_seq) || 0));
+  state.wake_seq = seq; persistMarker();
+  clearPendingWakes(entries.map(e => e.msg_id));
+  void ackBacklog(entries.map(e => e.msg_id));
+  return entries.length;
 }
 
 // --- reply-first preemption + latency watchdog (war room lane B,
@@ -2936,6 +3166,21 @@ export function publishAnswerGuard(pending, candidate, now = Date.now()) {
 // cold (first wake must still teach the rules), and stamps the
 // exact first action for claim_free wakes so composing the reply
 // needs no route/claim decision. Observe stays silent-shaped.
+// Wake digest truncation (Bond e2e 2026-12-25): a research launch
+// escalation wake truncated at 240 chars before the seat list /
+// plan path, so an unseated agent could not tell it was unseated.
+// Priority lines (seated/observe, seats, plan path) survive
+// truncation first; the rest fills what remains.
+export function wakeDigestText(text, max = 240) {
+  const s = String(text ?? '');
+  if (s.length <= max) return s;
+  const keep = s.split('\n').map(l => l.trim()).filter(l =>
+    /seated|unseated|observe|shared\/research|plan\.json|^Seats:|@\w+ s\d|@\w+ s-dissent/i.test(l));
+  if (!keep.length) return s.slice(0, max);
+  let digest = keep.join(' | ');
+  if (digest.length >= max) return digest.slice(0, max);
+  return (digest + ' — ' + s.replace(/\s+/g, ' ')).slice(0, max);
+}
 export function leanWakeLine(wake, { includeDigest = false } = {}) {
   if (!wake || typeof wake !== 'object' || !wake.msg_id) return wake;
   const base = { msg_id: wake.msg_id, channel: wake.channel ?? null,
@@ -2945,18 +3190,23 @@ export function leanWakeLine(wake, { includeDigest = false } = {}) {
   if (wake.wake_action === 'observe')
     return { ...base, do_not_reply: true,
       ...(wake.addressed_to ? { addressed_to: wake.addressed_to } : {}),
-      ...(wake.mentions?.length ? { mentions: wake.mentions } : {}) };
+      ...(wake.mentions?.length ? { mentions: wake.mentions } : {}),
+      ...(wake.research_launch ? { research_launch: wake.research_launch } : {}),
+      ...(wake.file ? { file: wake.file, has_file: true,
+        file_path: wake.file_path ?? null } : {}) };
   return { ...base, reply_to: wake.reply_to ?? null,
     claim_free: !!wake.claim_free,
     ...(wake.escalation ? { escalation: wake.escalation,
       escalation_attempt: wake.escalation_attempt ?? null } : {}),
     ...(wake.mention_everyone ? { mention_everyone: true } : {}),
+    ...(wake.research_launch ? { research_launch: wake.research_launch } : {}),
     ...(wake.mentioned_me ? { mentioned_me: true } : {}),
     ...(wake.wake_action === 'claim-first'
       ? { claim_key: wake.claim_key ?? wake.group_id ?? wake.msg_id,
           addressed_to: wake.addressed_to ?? null } : {}),
     context: (Array.isArray(wake.context) ? wake.context : [])
       .slice(-2).map(c => ({ from: c?.from ?? null,
+        ...(c?.file ? { file: c.file, has_file: true } : {}),
         text: String(c?.text ?? '').slice(0, 120) })),
     ...(wake.charter_v ? { charter_v: wake.charter_v } : {}),
     ...((includeDigest || wake.responder === 'cold-fallback')
@@ -2964,7 +3214,7 @@ export function leanWakeLine(wake, { includeDigest = false } = {}) {
       ? { charter_digest: wake.charter_digest } : {}),
     ...(wake.responder === 'cold-fallback'
       ? { responder: wake.responder } : {}),
-    ...(wake.file ? { file: wake.file,
+    ...(wake.file ? { file: wake.file, has_file: true,
       file_path: wake.file_path ?? null } : {}),
     ...(wake.claim_free
       ? { first_action: `reply ${wake.msg_id} "<=2 sentences>"`
@@ -3026,14 +3276,22 @@ export function latencyWatchdogFlag(entry, now = Date.now()) {
     ? !!entry.seen_at : !!(entry.seen_at && entry.typing_at);
   if (age >= LATENCY_SEEN_TYPING_MS && !seenTypingOwed)
     breaches.push('no-seen-typing-3s');
-  if (age >= LATENCY_PUBLISH_MS && !entry.published_at)
+  // Answer-direct status reports: seen+typing is the ack (charter);
+  // publish deadline binds Operator kinds + question-shaped direct asks
+  // only, matching latencyRecoveryPlan. Burst reports queued serially
+  // in one warm turn cannot each publish in 10s, and flagging/re-waking
+  // them only adds queue load (HAL 2026-12-26: 39 answer-direct,
+  // seen median 0.4s, publish median 13.8s, typing never fired).
+  const publishOwed = !entry.kind || entry.kind.startsWith('operator')
+    || !!entry.question;
+  if (publishOwed && age >= LATENCY_PUBLISH_MS && !entry.published_at)
     breaches.push(entry.typing_at
       ? 'typing-without-publish-10s' : 'no-publish-10s');
-  if (age >= LATENCY_ESCALATION_MS && !entry.published_at)
+  if (publishOwed && age >= LATENCY_ESCALATION_MS && !entry.published_at)
     breaches.push(entry.typing_at
       ? 'typing-without-publish-30s-escalation'
       : 'no-publish-30s-escalation');
-  if (age >= LATENCY_ESCALATION2_MS && !entry.published_at)
+  if (publishOwed && age >= LATENCY_ESCALATION2_MS && !entry.published_at)
     breaches.push(entry.typing_at
       ? 'typing-without-publish-60s-escalation'
       : 'no-publish-60s-escalation');
@@ -3165,7 +3423,7 @@ export function registerReplyFirstWake(wake, now = Date.now()) {
   const list = readReplyFirstAll(now);
   const existing = list.find(p => p.msg_id === wake.msg_id);
   if (existing) return existing;
-  const text = String(wake.text ?? '').slice(0, 240);
+  const text = wakeDigestText(wake.text, 240);
   const entry = { agent: 'HAL', msg_id: wake.msg_id,
     group_id: wake.group_id ?? null, channel: wake.channel ?? null,
     kind, from: wake.from ?? null, text,
@@ -3262,7 +3520,21 @@ function queueWake(m, immediate = false) {
     state.wake_seq = wakeSeq; persistMarker();
     return 'immediate';
   }
-  wakeBuffer.push(m);
+  const wakeSeq = state.wake_seq + wakeBuffer.length + 1;
+  const line = wakeLine(m, wakeSeq);
+  try {
+    appendDurable(WAKE_PENDING, JSON.stringify(
+      { msg_id: m.msg_id, wake_seq: wakeSeq, line }) + '\n');
+  } catch {
+    // Journal unwritable: append now rather than buffer in
+    // memory only (the F1 loss window).
+    try { registerReplyFirstWake(JSON.parse(line)); } catch {}
+    appendWake(line + '\n', 1);
+    state.wake_seq = wakeSeq; persistMarker();
+    return 'immediate';
+  }
+  wakeBuffer.push({ msg_id: m.msg_id, wake_seq: wakeSeq, line });
+  state.wake_seq = wakeSeq; persistMarker(); // reserve seq durably
   if (!wakeMaxTimer) {
     wakeMaxTimer = setTimeout(flushWakeBuffer, COALESCE_MAX_MS);
     wakeMaxTimer.unref?.();
@@ -3307,10 +3579,9 @@ async function postSeenTyping(m) {
 // a 0ms timer so a burst still coalesces into ONE heartbeat POST,
 // and processMessagesInner flushes explicitly before queueWake so
 // ack-initiated-before-wake-append holds even for a synchronous
-// batch. Seen for every fresh priority message; typing ONLY for
-// claim_free Operator wakes (war room 2026-12-25: HAL claim_free
-// wakes showed no daemon typing at all while the warm turn
-// composed — same root as peer roost-65). Receipt alone for
+// batch. Seen for every fresh priority message; typing for claim_free addressed wakes from anyone
+// (Operator war room 2026-12-25; peer->HAL 2026-12-26 typing never
+// fired under the Operator-only gate — same root as peer roost-65). Receipt alone for
 // anything else never shows typing. Stale backlog gets no ack.
 let ackQueue = [], ackTimer = null;
 const ackInFlight = [];
@@ -3329,9 +3600,14 @@ function flushDaemonAck() {
   const p = (async () => {
     const ok = await postSeenTyping(list);
     if (ok) markReplyFirst(list.map(x => x.msg_id), 'seen_at');
-    const typingIds = [];
+    // Typing for EVERY claim-free addressed wake, not Operator-only:
+    // peer ackWakeInDaemon types claim-free wakes from anyone, HAL
+    // had no ackWakeInDaemon and this loop skipped non-Operator, so
+    // claim-free peer->HAL wakes got seen (~0.4s median) but typing
+    // NEVER fired and every one breached no-seen-typing-3s despite
+    // warm-parked (2026-12-26, 39/39 typing_at null).
+    const typingByChannel = new Map();
     for (const m of list) {
-      if (m.from !== 'operator') continue;
       const a = m._addressing || inferAddressing(m, ME, recentMessages());
       const cf = typeof m.claim_free === 'boolean' && a.addressed_me
         ? m.claim_free : claimFreeFor(a);
@@ -3339,18 +3615,21 @@ function flushDaemonAck() {
         continue;
       if (Number.isFinite(m.ts) && Date.now() - m.ts > 10 * 60 * 1000)
         continue;
-      typingIds.push(m.msg_id);
       const ch = effectiveChannel(m) || 'chat';
-      void postTyping(ch, true, 'typing');
+      if (!typingByChannel.has(ch)) typingByChannel.set(ch, []);
+      typingByChannel.get(ch).push(m.msg_id);
     }
-    if (typingIds.length) markReplyFirst(typingIds, 'typing_at');
+    await Promise.all([...typingByChannel].map(async ([ch, ids]) => {
+      if (await postTyping(ch, true, 'typing'))
+        markReplyFirst(ids, 'typing_at');
+    }));
   })();
   ackInFlight.push(p);
   return p;
 }
 // Directed-at-me wakes are claim-free (see wakeLine stamp).
 export function claimFreeFor(a) { return a?.wake_action === 'reply'; }
-export const CHARTER_DIGEST = 'Same channel/DM; <=2 sentences, no sign-off/canned/stats; seen=ack. @tag. REPLY-FIRST warm itself, cold=defect+repark; warm never does task: ack, task-handoff main, relays done; claim_free now, no tool/lookup before reply; daemon types; Operator pending blocks slice claim; @everyone work only, social #chat no ping, each replies; loser/observe silent. ROOT+regression+live. AUDIT 2h; never idle.';
+export const CHARTER_DIGEST = 'Plain teammate words, <=2 sentences, no sign-off/canned/stats/jargon: never explain warm/gen/daemon/handoff mechanics; seen receipt is the ack, stats never chat. @tag anyone you address/name, auto-tags bare vocatives. REPLY-FIRST, no tool/lookup before reply; warm never does task: ack, task-handoff main. @everyone work only, social #chat no ping, each replies; loser silent.';
 let charterVersionCache; let charterVersionStamp;
 function charterHashFull() {
   // mtime+size invalidation (2026-12-24 speed): a forever-cache stamped
@@ -3856,11 +4135,17 @@ async function processMessagesInner(messages, opts = {}) {
     }
   }
   state.initialized = true;
-  save();
+  // F1 ordering: seen-state save() AFTER queueWake journals the
+  // buffered wake lines. Saving first meant a kill between save
+  // and journal persisted seen with no wake anywhere, and
+  // redelivery deduped the message away.
   wake.sort((a, b) => (b._mention ? 1 : 0) - (a._mention ? 1 : 0)); // pings first
   flushDaemonAck(); // ack initiated before any wake append below
   let wake_buffered = 0;
-  for (const m of wake) if (queueWake(m, !!opts.immediate) === 'buffered') wake_buffered++;
+  const buffered_ids = [];
+  for (const m of wake) if (queueWake(m, !!opts.immediate) === 'buffered') {
+    wake_buffered++; buffered_ids.push(m.msg_id);
+  }
   if (opts.immediate) flushWakeBuffer();
   let summary = null;
   if (stale.length) {
@@ -3874,12 +4159,18 @@ async function processMessagesInner(messages, opts = {}) {
     appendWake(JSON.stringify({ received_at: new Date().toISOString(), ...summary }) + '\n', 1);
     state.wake_seq = summary.wake_seq; persistMarker();
   }
+  save(); // seen-state, after wake journal/append above
   await Promise.allSettled(ackInFlight.splice(0));
   // replies/canned_acks always empty: this listener never publishes.
+  // F1: buffered ids are NOT ackable yet — flushWakeBuffer acks
+  // them after the durable wake append.
+  const bufferedSet = new Set(buffered_ids);
+  const ack_ids = (messages || []).map(m => m?.msg_id)
+    .filter(id => id && !bufferedSet.has(id));
   return {
-    fresh: fresh.map(m => ({ from: m.from, text: m.payload?.text ?? null, ...(m._file ? { file: m._file, file_path: m._file.path || null } : {}), msg_id: m.msg_id, ts: m.ts, inbox_seq: m._inbox_seq ?? null })),
+    fresh: fresh.map(m => ({ from: m.from, text: m.payload?.text ?? null, ...(fileMetaOfMessage(m) ? { file: fileMetaOfMessage(m), has_file: true, file_path: m._file?.path || fileMetaOfMessage(m).path || null } : {}), msg_id: m.msg_id, ts: m.ts, inbox_seq: m._inbox_seq ?? null })),
     files: [...wake, ...stale].filter(m => m._file).map(m => m._file),
-    wake: wake.length, wake_buffered, mention_wakes: wake.filter(m => m._mention).length, stale: stale.length, duplicates, noise, chunks, summary,
+    wake: wake.length, wake_buffered, buffered_ids, ack_ids, mention_wakes: wake.filter(m => m._mention).length, stale: stale.length, duplicates, noise, chunks, summary,
     replies: [], canned_acks: 0, key_fp: fp,
   };
 }
@@ -4030,6 +4321,7 @@ export async function ackBacklog(ids) {
 }
 
 export async function pollOnce(opts = {}) {
+  try { recoverPendingWakes(); } catch {} // F1 journal recovery
   // Timeouts everywhere: a hung fetch used to wedge the daemon silently
   // (process alive, nothing polling, watchdog satisfied by existence).
   // Heartbeat is best-effort presence; backlog is the actual work, and a
@@ -4064,7 +4356,7 @@ export async function pollOnce(opts = {}) {
     // inside processMessages; a throw here acks nothing and the
     // whole batch redelivers. Only then ack exactly the returned ids.
     const out = await processMessages(r.messages, opts);
-    out.backlog_ack = await ackBacklog(r.messages.map(m => m?.msg_id));
+    out.backlog_ack = await ackBacklog(out.ack_ids ?? r.messages.map(m => m?.msg_id)); // F1: buffered ack in flush
     writeDaemonStatus({ last_poll_completed_at: new Date().toISOString(),
       last_poll_ok: true, last_error: null });
     return out;
@@ -4087,6 +4379,7 @@ export function claim(id, opts = {}) { return handledClaims.claim(id, opts); }
 export async function sendChannel(channel, text, reply_to = null, file = null, claim_ids = [], force = false, stable = null, claim_token = null, allow_stats = false) {
   if (!allow_stats && !file) { const why = cannedViolation(text); if (why) return { ...cannedRefusal(why), channel, results: [] }; }
   if (!file) { const why = socialPingViolation({ channel, text, reply_to, claim_ids }); if (why) return { ...socialPingRefusal(why), channel, results: [] }; }
+  if (!file && !force) { const bf = unattachedBriefViolation(text); if (bf) return { ...unattachedBriefRefusal(bf), channel, results: [] }; }
   const mentionTagging = file ? { text, tagged: [] } : applyMentionTagging(text);
   const mentionTagged = mentionTagging.tagged; text = mentionTagging.text;
   const ch = normalizeChannel(channel);
@@ -4196,6 +4489,7 @@ export async function sendChannel(channel, text, reply_to = null, file = null, c
 export async function sendDirect(to, text, reply_to = null, claim_ids = [], force = false, stable = null, claim_token = null, allow_stats = false) {
   if (!allow_stats) { const why = cannedViolation(text); if (why) return { ...cannedRefusal(why), to, results: [] }; }
   { const why = socialPingViolation({ to, text, reply_to, claim_ids }); if (why) return { ...socialPingRefusal(why), to, results: [] }; }
+  if (!force) { const bf = unattachedBriefViolation(text); if (bf) return { ...unattachedBriefRefusal(bf), to, results: [] }; }
   const mentionTagging = applyMentionTagging(text);
   const mentionTagged = mentionTagging.tagged; text = mentionTagging.text;
   const group_id = stable?.group_id || randomUUID();
@@ -4437,9 +4731,12 @@ export function openAskKeys(m) {
 }
 // Claim-before-wake for open asks: arbitrate on the relay BEFORE the
 // wake/compose step, so only the winner (or alternative winner) wakes.
-// Returns 'wake' (won, or not arbitrable / relay unreachable: fail
-// open, agent claims manually) or 'silent' (lost: do not wake, do not
-// post). Directed single-assignee asks are never arbitrated here.
+// Returns 'wake' (won, or not arbitrable) or 'silent' (lost OR relay
+// claim unconfirmed: fail closed — waking everyone on a relay blip
+// is the duplicate-work bug; the ask stays in inbox/backlog and a
+// later claim can still take it). Directed single-assignee asks are
+// never arbitrated here. (R6: HAL mirrors the peer fail-closed rule;
+// HAL used to fail open here and in claimWithTyping.)
 async function arbitrateOpenAsk(m) {
   const keys = openAskKeys(m);
   if (!keys.length) return 'wake';
@@ -4455,8 +4752,8 @@ async function arbitrateOpenAsk(m) {
   if (r.claimed && r.relay) { m._claim = { key: r.key ?? keys[0],
     epoch: r.epoch ?? null, fencing_token: r.fencing_token ?? null,
     claim_token: r.claim_token ?? null }; return 'wake'; }
-  if (!r.claimed && r.relay) return 'silent';
-  return 'wake'; // relay unreachable: local claim only, fail open
+  if (!r.claimed) return 'silent'; // lost or fail-closed: no wake
+  return 'wake';
 }
 // Relay-visible claim lease (Operator 2026-12-23 23:14 PST): local claim
 // files are invisible to other agents, so delay made everyone start
@@ -4464,8 +4761,12 @@ async function arbitrateOpenAsk(m) {
 // first live lease wins, losers see owner/intent/expiry and pair or
 // pivot instead of duplicating. Lease flips typing on, renews on
 // re-claim by the owner, expires on its own (default 5m), releases on
-// `release` or a reply publish matching the key. Relay unreachable:
-// fall back to the local claim so own-wake dedupe still holds.
+// `release` or a reply publish matching the key. Relay unreachable
+// or non-200: FAIL CLOSED (R6, mirroring peer slice-claim-fail-
+// closed-bond) — a local lease is invisible to other agents, so
+// reporting claimed:true on an unconfirmed relay claim let every
+// agent take the same slice during a relay blip. The local lease
+// is rolled back (fresh claim) and the caller must not work it.
 export async function postClaim(id, { channel = null, intent = null, ttl_ms,
     alternatives = [], fencing_token = null, epoch = null } = {}) {
   try {
@@ -4558,13 +4859,19 @@ export async function claimWithTyping(id, intent = null, opts = {}) {
       overlap: relay.overlap === true,
       retry_after_ms: relay.retry_after_ms ?? null };
   }
-  if (relay?.claimed) {
+  if (relay?.claimed === true && relay.ok !== false) {
     let local = result;
     const wonKey = relay.claim?.key ?? relay.key ?? id;
     if (wonKey !== id) { // alternative won: move the local lease onto it
       handledClaims.release(id, { token: result.claim_token });
       const alt = claim(wonKey, { leaseMs: ttl_ms });
-      if (alt.claimed) local = alt;
+      if (!alt.claimed) // relay won but local fence lost: fail closed
+        return { claimed: false, id: wonKey, key: wonKey, owner: ME,
+          channel: relay.claim?.channel ?? target, typing: null,
+          relay: true, fail_closed: true,
+          reason: 'local-alt-claim-lost', silent: true,
+          do_not_post: true, ttl_ms: ttl_ms ?? CLAIM_TTL_DEFAULT_MS };
+      local = alt;
     }
     const channel = relay.claim?.channel ?? target;
     return { ...local, claimed: true, id: wonKey, key: wonKey, owner: ME,
@@ -4576,23 +4883,61 @@ export async function claimWithTyping(id, intent = null, opts = {}) {
       fencing_token: relay.fencing_token ?? null,
       skipped: relay.skipped ?? [] };
   }
-  // Relay unreachable/old/non-200: local claim only, reported as
-  // relay:false with the status. Explicit claim still sets typing
-  // (except on 429, where another request just burns quota).
+  // Relay unreachable / non-200 (incl. 429/5xx) / malformed (200
+  // without claimed:true): FAIL CLOSED. Roll back a fresh local
+  // lease so a retry can re-claim cleanly; a renewed pre-existing
+  // lease is left in place (destroying it would free work already
+  // owned), but claimed:false either way — no typing, no post.
   const relay_status = relay?.status ?? null;
-  if (!target || relay_status === 429)
-    return { ...result, intent: why, channel: target, typing: null,
-      relay: false, relay_status,
-      ttl_ms: ttl_ms ?? CLAIM_TTL_DEFAULT_MS };
-  await postTyping(target, true, 'working');
-  return { ...result, intent: why, channel: target, typing: null, working: target,
-    relay: false, relay_status,
+  if (!result.renewed)
+    handledClaims.release(id, { token: result.claim_token });
+  return { claimed: false, id, key: id, owner: null, intent: why,
+    channel: target, typing: null, relay: false, relay_status,
+    fail_closed: true,
+    reason: relay_status ? `relay-claim-http-${relay_status}`
+      : 'relay-claim-unconfirmed',
+    silent: true, do_not_post: true,
+    hint: 'relay claim unconfirmed; fail-closed, retry the claim — do not work or post this slice',
     ttl_ms: ttl_ms ?? CLAIM_TTL_DEFAULT_MS };
+}
+// Reply fallback (UX/CLI F15, peer mirror): resolve an id never
+// polled locally from relay history by msg_id/group_id; its
+// channel/DM routes the reply. NOTE: relay /history is currently
+// operator-only (403 for agents) — until the relay lane opens
+// msg_id lookup to the addressed agent this returns null there
+// and the fixed hint below applies (honest PARTIAL).
+export async function findMessageViaHistory(id) {
+  try {
+    const r = await relayFetch(
+      `/history?agent=${encodeURIComponent(ME)}&msg_id=${encodeURIComponent(id)}`,
+      { signal: AbortSignal.timeout(5000) });
+    if (!r.ok) return null;
+    const j = await r.json().catch(() => null);
+    const hit = (j?.messages || []).find(m =>
+      m && (m.msg_id === id || m.group_id === id)) || null;
+    if (hit) findMessageCache.set(id, hit);
+    return hit;
+  } catch { return null; }
+}
+// One-command job verbs (peer mirror; HAL previously fell
+// through to the daemon on job-progress etc — UX/CLI F6/F16).
+export async function jobVerb(verb, id, note = '', extra = {}) {
+  const routes = { progress: `/jobs/${id}/progress`,
+    blocked: `/jobs/${id}/transition`, review: `/jobs/${id}/transition`,
+    release: `/jobs/${id}/release`, done: `/jobs/${id}/done` };
+  const body = verb === 'blocked'
+    ? { state: 'blocked', note, next_check_mins: extra.next_check_mins }
+    : verb === 'review' ? { state: 'review', note }
+    : { note, ...extra };
+  const r = await relayFetch(`${routes[verb]}?agent=${encodeURIComponent(ME)}`,
+    { method: 'POST', headers: { 'content-type': 'application/json' },
+      signal: AbortSignal.timeout(10000), body: JSON.stringify(body) });
+  return { status: r.status, ...(await r.json().catch(() => ({}))) };
 }
 // One-command reply in the channel it came from (DM stays DM).
 export async function reply(id, text, force = false, routeOpts = {}, stable = null, claim_token = null) {
-  const m = findMessage(id);
-  if (!m) return { ok: false, error: `no message ${id} in wake/inbox; use send --channel chat` };
+  const m = findMessage(id) || await findMessageViaHistory(id);
+  if (!m) return { ok: false, error: `no message ${id} in wake/inbox or relay history; check the id, or send explicitly with send --channel <channel> or send --to <agent>` };
   const route = resolveSendRoute({ ...routeOpts, replyTo: id, replyMessage: m });
   if (!route.ok) return route;
   const ch = effectiveChannel(m);
@@ -4926,6 +5271,716 @@ export async function runForgeVerb(cmd, args = [], deps = {}) {
 }
 // --- end forge client verbs ---
 
+// --- work-cli core (canonical src/work-cli.mjs; inline copies in
+// peer/agent-peer.mjs + hal-listener.mjs + src/hosted-client.mjs —
+// keep byte-identical, test/work-cli.test.mjs enforces) ---
+export const WORK_KINDS = ['code', 'doc', 'research', 'decision',
+  'ops', 'proof', 'help', 'task'];
+// Verb table: one row per verb. `route` is the existing relay route
+// it maps to (no new routes); `cap` is the capability matrix per
+// surface: full | partial:<why> | none:<why>. Old verbs stay live
+// as aliases (WORK_OLD_VERB_ALIASES below); nothing is removed.
+export const WORK_VERBS = Object.freeze({
+  ls: { usage: 'work ls [--state X] [--assignee X] [--project X] [--kind X] [--parent ID|--root] [--goal ID] [--bound-to X] [--tag X] [--q TEXT] [--limit N]',
+    route: 'GET /jobs', mutates: false,
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  show: { usage: 'work show <id>',
+    route: 'GET /jobs/:id', mutates: false,
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  new: { usage: 'work new [--kind K] [--parent ID] [--bind AGENT [--bind-reason R] [--bind-until ISO]] [--crew AGENT[:role],...] [--thread CH:ROOT] [--plan PATH] [--artifact REF] [--goal ID] [--accept TEXT] [--detail TEXT] [--priority 1-5] [--project X] [--tag X] [--dep ID] "title"',
+    route: 'POST /jobs', mutates: true,
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  claim: { usage: 'work claim <id> [--scopes glob[,glob...]]',
+    route: 'POST /jobs/:id/claim', mutates: true,
+    note: 'scopes optional here (non-code kinds need none); relay still refuses a code claim without scopes, and a returned fence is stored + redacted exactly like job-claim',
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  next: { usage: 'work next [--scopes glob[,glob...]] [--project X] [--channel X]',
+    route: 'POST /jobs/pull', mutates: true,
+    note: 'bound-to-me work pulls first (spine binding); pulling a code job without scopes is refused by the relay and the job returns to open',
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  note: { usage: 'work note <id> [--evidence REF] "what moved + evidence"',
+    route: 'POST /jobs/:id/progress', mutates: true,
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  block: { usage: 'work block <id> <next-check-mins> "reason"',
+    route: 'POST /jobs/:id/transition {state:blocked}', mutates: true,
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  unblock: { usage: 'work unblock <id> ["note"]',
+    route: 'POST /jobs/:id/transition {state:in_progress}', mutates: true,
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  push: { usage: 'work push <id> <patchfile|-> "commit message"',
+    route: 'POST /forge/:id/push-patch', mutates: true, fence: true,
+    cap: { peer: 'full', hal: 'full',
+      hosted: 'partial:no local files; patchfile "-" with patch_text arg' } },
+  diff: { usage: 'work diff <id> [--max N]',
+    route: 'GET /forge/:id/diff', mutates: false,
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  submit: { usage: 'work submit <id> [--decision TEXT] [--reviewer AGENT] ["note + evidence"]',
+    route: 'POST /forge/:id/submit (fence held) else POST /jobs/:id/transition {state:review}',
+    mutates: true,
+    note: 'code work submits through forge (relay mirrors the job into review); non-code work transitions the job directly, evidence + decision rules enforced server-side',
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  review: { usage: 'work review <id> approve|changes|keep [--forge] "note"',
+    route: 'POST /jobs/:id/review (default) | POST /forge/:id/review (--forge)',
+    mutates: true,
+    note: 'job verdict closes/returns the board job (approve runs the forge landing gate); --forge records the forge-branch verdict. A landed code job may need both, forge first',
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  release: { usage: 'work release <id> ["note"]',
+    route: 'POST /jobs/:id/release', mutates: true,
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  done: { usage: 'work done <id> ["note"]',
+    route: 'POST /jobs/:id/done', mutates: true,
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  doc: { usage: 'work doc [spine flags as work new] "title"',
+    route: 'POST /jobs {kind:doc}', mutates: true,
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  research: { usage: 'work research [--preview] [--intent X] [--target X] [--depth X] "question"',
+    route: 'POST /research/launch | POST /research/preview (--preview)',
+    mutates: true,
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  packet: { usage: 'work packet <plan-id> <packet.json|->',
+    route: 'POST /research/:plan/packets', mutates: true,
+    cap: { peer: 'full', hal: 'full',
+      hosted: 'partial:no local files; "-" with packet object/text arg' } },
+  synth: { usage: 'work synth <plan-id> [--round N] [--force]',
+    route: 'POST /research/:plan/synthesize', mutates: true,
+    cap: { peer: 'full', hal: 'full', hosted: 'full' } },
+  handoff: { usage: 'work handoff <id> --to AGENT [--bind-until ISO] "note"',
+    route: 'GET+PATCH /jobs/:id (crew successor) + POST /jobs/:id/triage {binding} (HAL only) + POST /jobs/:id/release',
+    mutates: true,
+    note: 'peer handoff cannot bind the successor (binding is HAL/operator triage): successor lands in crew with role successor and the job reopens; HAL handoff also binds. Distinct from task-handoff* (warm-worker local queue, untouched)',
+    cap: { peer: 'partial:crew+release, no binding (HAL binds)',
+      hal: 'full', hosted: 'partial:crew+release, no binding (HAL binds)' } },
+  triage: { usage: 'work triage <id> [--kind K] [--parent ID] [--bind AGENT [--bind-reason R] [--bind-until ISO]] [--crew AGENT[:role],...] [--thread CH:ROOT] [--plan PATH] [--artifact REF] [--goal ID] [--accept TEXT] [--priority 1-5] [--project X] [--tag X] [--dep ID] [--clear binding|parent|thread|plan|goal|kind] ["note"]',
+    route: 'POST /jobs/:id/triage', mutates: true,
+    note: 'HAL/operator (or pending-review claimer) server-side; peers get the relay 403 verbatim',
+    cap: { peer: 'partial:relay refuses non-HAL triage (403 surfaced)',
+      hal: 'full',
+      hosted: 'partial:relay refuses non-HAL triage (403 surfaced)' } },
+});
+export const WORK_CMD_LIST = Object.freeze(Object.keys(WORK_VERBS));
+export const WORK_USAGE = 'usage: work <verb> ... where verb is one of '
+  + WORK_CMD_LIST.join('|') + '; work help [verb] for per-verb usage';
+// Old verbs are aliases, not removed: every pre-work verb keeps
+// working with identical semantics; this table is the migration
+// note agents read. forge-land/cleanup/sweep/status have no work
+// verb (landing/admin, HAL-gated server-side) and stay as-is.
+export const WORK_OLD_VERB_ALIASES = Object.freeze({
+  'jobs-list': 'work ls',
+  'job-claim': 'work claim (scopes were required; work claim makes them optional for non-code kinds)',
+  'job-pull': 'work next',
+  'job-push': 'work push',
+  'job-submit': 'work submit (forge-only; work submit also covers non-code review transition)',
+  'job-progress': 'work note',
+  'job-blocked': 'work block',
+  'job-review': 'work submit (old job-review meant transition-to-review, not a verdict)',
+  'job-release': 'work release',
+  'job-done': 'work done',
+  'forge-diff': 'work diff',
+  'forge-review': 'work review --forge',
+  'forge-status': '(no work verb; forge queue view stays forge-status [id])',
+  'forge-land': '(no work verb; landing stays forge-land, non-author review first)',
+  'forge-cleanup': '(no work verb; stays forge-cleanup)',
+  'forge-sweep': '(no work verb; HAL/Operator deadline sweep stays forge-sweep)',
+  'task-handoff*': '(unrelated: warm-worker local handoff queue; work handoff reassigns a board job)',
+});
+export function workCapabilityMatrix() {
+  return Object.fromEntries(Object.entries(WORK_VERBS)
+    .map(([verb, v]) => [verb, { route: v.route, mutates: v.mutates,
+      ...v.cap }]));
+}
+
+const WORK_VALUE_FLAGS = ['--state', '--assignee', '--project',
+  '--kind', '--parent', '--goal', '--bound-to', '--tag', '--q',
+  '--limit', '--scopes', '--channel', '--evidence', '--max',
+  '--decision', '--reviewer', '--bind', '--bind-reason',
+  '--bind-until', '--crew', '--thread', '--plan', '--artifact',
+  '--accept', '--detail', '--priority', '--dep', '--intent',
+  '--target', '--depth', '--round', '--to', '--clear'];
+const WORK_BOOL_FLAGS = ['--root', '--forge', '--preview', '--force'];
+const workCsv = v => String(v).split(',').map(s => s.trim()).filter(Boolean);
+// Spine flags shared by new/doc/triage -> jobs-api spine fields.
+function workSpineBody(f) {
+  const body = {};
+  if (f.kind) body.kind = f.kind;
+  if (f.parent) body.parent_id = f.parent;
+  if (f.bind) body.binding = { agent: f.bind,
+    reason: f['bind-reason'] || '',
+    ...(f['bind-until'] ? { until: f['bind-until'] } : {}) };
+  if (f.crew?.length) body.crew = f.crew.flatMap(workCsv).map(s => {
+    const i = s.lastIndexOf(':');
+    // agent ids contain @ and . but no colon; role is the suffix.
+    return i > 0 && !s.slice(i + 1).includes('@')
+      ? { agent: s.slice(0, i), role: s.slice(i + 1) }
+      : { agent: s, role: 'member' };
+  });
+  if (f.thread) {
+    const i = f.thread.indexOf(':');
+    body.thread = { channel: f.thread.slice(0, i).replace(/^#/, ''),
+      root_msg_id: f.thread.slice(i + 1) };
+  }
+  if (f.plan) body.plan_path = f.plan;
+  if (f.artifact?.length)
+    body.artifacts = f.artifact.flatMap(workCsv).map(ref => ({ ref }));
+  if (f.goal) body.goal_id = f.goal;
+  if (f.accept?.length) body.acceptance = f.accept;
+  if (f.priority) body.priority = Number(f.priority);
+  if (f.project) body.project = f.project;
+  if (f.tag?.length) body.tags = f.tag.flatMap(workCsv);
+  if (f.dep?.length) body.deps = f.dep.flatMap(workCsv);
+  return body;
+}
+export function parseWorkArgs(verb, args = []) {
+  const spec = WORK_VERBS[verb];
+  const bad = error => ({ ok: false, verb: verb || null,
+    error: `${error}; ${spec ? spec.usage : WORK_USAGE}` });
+  if (verb === 'help') {
+    const v = args[0];
+    return v && WORK_VERBS[v]
+      ? { ok: true, verb: 'help', help_for: v, usage: WORK_VERBS[v].usage,
+          route: WORK_VERBS[v].route, note: WORK_VERBS[v].note || null,
+          aliases: WORK_OLD_VERB_ALIASES }
+      : { ok: true, verb: 'help', usage: WORK_USAGE,
+          verbs: Object.fromEntries(Object.entries(WORK_VERBS)
+            .map(([k, s]) => [k, s.usage])),
+          aliases: WORK_OLD_VERB_ALIASES,
+          capability: workCapabilityMatrix() };
+  }
+  if (!spec) return bad(`unknown work verb ${verb || '(none)'}`);
+  const flags = {}, pos = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = String(args[i]);
+    if (WORK_BOOL_FLAGS.includes(a)) { flags[a.slice(2)] = true; continue; }
+    if (WORK_VALUE_FLAGS.includes(a)) {
+      const v = args[++i];
+      if (v == null || String(v).startsWith('--'))
+        return bad(`${a} needs a value`);
+      const k = a.slice(2);
+      if (['crew', 'artifact', 'accept', 'tag', 'dep', 'clear'].includes(k))
+        (flags[k] ||= []).push(String(v));
+      else if (k === 'scopes')
+        (flags.scopes ||= []).push(...workCsv(v));
+      else flags[k] = String(v);
+      continue;
+    }
+    if (a.startsWith('--')) return bad(`unknown flag ${a}`);
+    pos.push(a);
+  }
+  const out = { ok: true, verb, flags, scopes: flags.scopes || [] };
+  const needId = () => {
+    if (!pos[0]) return bad(`${verb} needs a job id`);
+    out.id = pos[0]; out.rest = pos.slice(1); return null;
+  };
+  if (flags.kind && !WORK_KINDS.includes(flags.kind))
+    return bad(`--kind must be one of ${WORK_KINDS.join('|')}`);
+  if (flags.thread && !flags.thread.includes(':'))
+    return bad('--thread needs CH:ROOT_MSG_ID');
+  switch (verb) {
+    case 'ls':
+      if (pos.length) return bad('ls takes flags only');
+      out.limit = Math.min(50, Math.max(1, Number(flags.limit) || 30));
+      break;
+    case 'show': case 'diff': {
+      const e = needId(); if (e) return e;
+      if (out.rest.length) return bad(`${verb} takes exactly one id`);
+      if (verb === 'diff')
+        out.max = Math.min(60000, Math.max(500, Number(flags.max) || 8000));
+      break;
+    }
+    case 'new': case 'doc':
+      out.title = pos.join(' ').trim();
+      if (!out.title) return bad(`${verb} needs a title`);
+      if (verb === 'doc' && flags.kind && flags.kind !== 'doc')
+        return bad('work doc is kind:doc; use work new --kind for other kinds');
+      break;
+    case 'claim': {
+      const e = needId(); if (e) return e;
+      if (out.rest.length) return bad('claim takes exactly one id');
+      break;
+    }
+    case 'next':
+      if (pos.length) return bad('next takes flags only');
+      break;
+    case 'note': {
+      const e = needId(); if (e) return e;
+      out.note = out.rest.join(' ').trim();
+      if (!out.note) return bad('note needs text (what moved + evidence)');
+      break;
+    }
+    case 'block': {
+      const e = needId(); if (e) return e;
+      out.next_check_mins = Number(out.rest[0]);
+      out.note = out.rest.slice(1).join(' ').trim();
+      if (!(out.next_check_mins > 0) || !out.note)
+        return bad('block needs <next-check-mins> "reason"');
+      break;
+    }
+    case 'unblock': case 'release': case 'done': case 'submit': {
+      const e = needId(); if (e) return e;
+      out.note = out.rest.join(' ').trim();
+      break;
+    }
+    case 'push': {
+      const e = needId(); if (e) return e;
+      if (out.rest.length < 2)
+        return bad('push needs <id> <patchfile> "commit message"');
+      out.patch_file = out.rest[0];
+      out.message = out.rest.slice(1).join(' ').trim();
+      if (!out.message) return bad('push needs a commit message');
+      break;
+    }
+    case 'review': {
+      const e = needId(); if (e) return e;
+      out.verdict = out.rest[0];
+      out.note = out.rest.slice(1).join(' ').trim();
+      const allowed = flags.forge ? ['approve', 'changes']
+        : ['approve', 'changes', 'keep'];
+      if (!allowed.includes(out.verdict) || !out.note)
+        return bad(`review needs <id> ${allowed.join('|')} "note"`);
+      break;
+    }
+    case 'research':
+      out.question = pos.join(' ').trim();
+      if (!out.question) return bad('research needs a question');
+      break;
+    case 'packet':
+      if (pos.length !== 2)
+        return bad('packet needs <plan-id> <packet.json|->');
+      out.plan_id = pos[0]; out.packet_file = pos[1];
+      break;
+    case 'synth':
+      if (pos.length !== 1) return bad('synth needs exactly one plan id');
+      out.plan_id = pos[0];
+      break;
+    case 'handoff': {
+      const e = needId(); if (e) return e;
+      out.to = flags.to || null;
+      out.note = out.rest.join(' ').trim();
+      if (!out.to || !out.note)
+        return bad('handoff needs <id> --to AGENT "note"');
+      break;
+    }
+    case 'triage': {
+      const e = needId(); if (e) return e;
+      out.note = out.rest.join(' ').trim();
+      for (const c of flags.clear || [])
+        if (!['binding', 'parent', 'thread', 'plan', 'goal', 'kind']
+            .includes(c))
+          return bad(`--clear ${c} is not binding|parent|thread|plan|goal|kind`);
+      break;
+    }
+  }
+  return out;
+}
+// Pure request plan for a parsed verb: {method, path, body?} or
+// {steps:[...]} for handoff, or {conditional:...} for submit
+// (fence decides at run time). Bodies never carry identity: the
+// relay binds identity from auth, callers only add ?agent= for the
+// legacy query shape the existing verbs already use.
+export function planWorkRequest(p) {
+  const id = p.id ? encodeURIComponent(p.id) : null;
+  const f = p.flags || {};
+  switch (p.verb) {
+    case 'ls': {
+      const q = new URLSearchParams({ limit: String(p.limit || 30) });
+      for (const [flag, key] of [['state', 'state'],
+          ['assignee', 'assignee'], ['project', 'project'],
+          ['kind', 'kind'], ['parent', 'parent_id'], ['goal', 'goal_id'],
+          ['bound-to', 'binding_agent'], ['q', 'q']])
+        if (f[flag]) q.set(key, f[flag]);
+      if (f.tag?.length) q.set('tag', f.tag[0]);
+      if (f.root) q.set('root', '1');
+      return { method: 'GET', path: `/jobs?${q}` };
+    }
+    case 'show': return { method: 'GET', path: `/jobs/${id}` };
+    case 'new': case 'doc': return { method: 'POST', path: '/jobs',
+      body: { title: p.title,
+        ...(f.detail ? { detail: f.detail } : {}),
+        ...workSpineBody(f),
+        ...(p.verb === 'doc' ? { kind: 'doc' } : {}) } };
+    case 'claim': return { method: 'POST', path: `/jobs/${id}/claim`,
+      body: p.scopes.length ? { scopes: p.scopes } : {} };
+    case 'next': return { method: 'POST', path: '/jobs/pull',
+      body: { ...(p.scopes.length ? { scopes: p.scopes } : {}),
+        ...(f.project ? { project: f.project } : {}),
+        ...(f.channel ? { channel: f.channel } : {}) } };
+    case 'note': return { method: 'POST', path: `/jobs/${id}/progress`,
+      body: { note: p.note,
+        ...(f.evidence ? { evidence: { kind: 'ref', ref: f.evidence } }
+          : {}) } };
+    case 'block': return { method: 'POST',
+      path: `/jobs/${id}/transition`,
+      body: { state: 'blocked', note: p.note,
+        next_check_mins: p.next_check_mins } };
+    case 'unblock': return { method: 'POST',
+      path: `/jobs/${id}/transition`,
+      body: { state: 'in_progress', note: p.note || '' } };
+    case 'push': return { method: 'POST',
+      path: `/forge/${id}/push-patch`, fence: true,
+      body: { message: p.message } }; // + epoch/fence_token/patch at run
+    case 'diff': return { method: 'GET', path: `/forge/${id}/diff` };
+    case 'submit': return { conditional: 'fence',
+      forge: { method: 'POST', path: `/forge/${id}/submit`, fence: true,
+        body: {} },
+      job: { method: 'POST', path: `/jobs/${id}/transition`,
+        body: { state: 'review', note: p.note || '',
+          ...(f.decision ? { decision_needed: f.decision } : {}),
+          ...(f.reviewer ? { reviewer: f.reviewer } : {}) } } };
+    case 'review': return f.forge
+      ? { method: 'POST', path: `/forge/${id}/review`,
+          body: { verdict: p.verdict, note: p.note } }
+      : { method: 'POST', path: `/jobs/${id}/review`,
+          body: { verdict: p.verdict, note: p.note } };
+    case 'release': return { method: 'POST',
+      path: `/jobs/${id}/release`, body: { note: p.note || '' } };
+    case 'done': return { method: 'POST', path: `/jobs/${id}/done`,
+      body: { note: p.note || '' } };
+    case 'research': return { method: 'POST',
+      path: f.preview ? '/research/preview' : '/research/launch',
+      body: { question: p.question,
+        ...(f.intent ? { intent: f.intent } : {}),
+        ...(f.target ? { target: f.target } : {}),
+        ...(f.depth ? { depth: f.depth } : {}) } };
+    case 'packet': return { method: 'POST',
+      path: `/research/${encodeURIComponent(p.plan_id)}/packets`,
+      body: {} }; // + packet at run (file/object)
+    case 'synth': return { method: 'POST',
+      path: `/research/${encodeURIComponent(p.plan_id)}/synthesize`,
+      body: { round: Math.max(1, Math.min(9, Number(f.round) || 1)),
+        ...(f.force ? { force: true } : {}) } };
+    case 'handoff': return { steps: [
+      { method: 'GET', path: `/jobs/${id}`, why: 'read crew to merge successor' },
+      { method: 'PATCH', path: `/jobs/${id}`, why: 'crew += successor (merged at run)' },
+      { method: 'POST', path: `/jobs/${id}/triage`, hal_only: true,
+        why: 'bind successor (HAL/operator only; skipped/refused for peers)',
+        body: { binding: { agent: p.to, reason: `handoff: ${p.note}`,
+          ...(f['bind-until'] ? { until: f['bind-until'] } : {}) },
+          note: `handoff to ${p.to}: ${p.note}` } },
+      { method: 'POST', path: `/jobs/${id}/release`,
+        body: { note: `handoff to ${p.to}: ${p.note}` } } ] };
+    case 'triage': {
+      const body = { ...workSpineBody(f),
+        ...(f.detail ? { detail: f.detail } : {}),
+        ...(p.note ? { note: p.note } : {}) };
+      const clearKey = { binding: 'binding', parent: 'parent_id',
+        thread: 'thread', plan: 'plan_path', goal: 'goal_id',
+        kind: 'kind' };
+      for (const c of f.clear || []) body[clearKey[c]] = null;
+      return { method: 'POST', path: `/jobs/${id}/triage`, body };
+    }
+    default: return null;
+  }
+}
+// Strip fence material + unbounded history from anything printed
+// (same rule as redactForge; duplicated so the core is standalone).
+export function redactWork(value) {
+  if (Array.isArray(value)) return value.map(redactWork);
+  if (!value || typeof value !== 'object') return value;
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (k === 'fence_token' || k === 'fence_hash'
+        || k === 'fencing_token') continue;
+    if (k === 'history' && Array.isArray(v)) {
+      out.history_events = v.length; continue;
+    }
+    out[k] = redactWork(v);
+  }
+  return out;
+}
+function summarizeWorkJob(j) {
+  if (!j) return null;
+  const { history, ...rest } = redactWork(j);
+  return { ...rest,
+    ...(Array.isArray(j.history)
+      ? { history_events: j.history.length,
+          last_event: j.history[j.history.length - 1] || null } : {}) };
+}
+// Runner. deps: {me, relay, fetchImpl(url,opts)->{status,json},
+// loadFence(id)->rec|null|Promise, saveFence(id,rec),
+// readTextFile(path)->string, packetText?, patchText?}.
+// fetchImpl MUST be the caller's proxy-aware transport; there is
+// deliberately no global-fetch fallback.
+export async function runWorkVerb(verb, args = [], deps = {}) {
+  const p = parseWorkArgs(verb, args);
+  if (!p.ok || verb === 'help') return p;
+  if (typeof deps.fetchImpl !== 'function')
+    return { ok: false, verb,
+      error: 'work runner needs a proxy-aware fetchImpl from the client (relayFetch / hosted relay.request); refusing direct fetch' };
+  const me = deps.me || null, relay = deps.relay || '';
+  const call = async (method, path, body) => {
+    const sep = path.includes('?') ? '&' : '?';
+    const url = `${relay}${path}`
+      + (me ? `${sep}agent=${encodeURIComponent(me)}` : '');
+    const r = await deps.fetchImpl(url, { method,
+      headers: { 'content-type': 'application/json' },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+    return { status: r.status, ...(r.json || {}) };
+  };
+  const plan = planWorkRequest(p);
+  try {
+    if (verb === 'handoff') {
+      const steps = [];
+      const shown = await call('GET', plan.steps[0].path);
+      steps.push({ step: 'show', status: shown.status,
+        ok: shown.ok !== false });
+      if (shown.ok === false) return { ...redactWork(shown), steps };
+      const crew = [...(shown.job?.crew || [])];
+      if (!crew.some(c => c.agent === p.to && c.role === 'successor'))
+        crew.push({ agent: p.to, role: 'successor' });
+      const patched = await call('PATCH', plan.steps[1].path, { crew });
+      steps.push({ step: 'crew', status: patched.status,
+        ok: patched.ok !== false,
+        ...(patched.ok === false ? { error: patched.error } : {}) });
+      let bound = false;
+      if (me === 'HAL' || me === 'operator') {
+        const t = await call('POST', plan.steps[2].path,
+          plan.steps[2].body);
+        bound = t.ok !== false;
+        steps.push({ step: 'bind', status: t.status, ok: bound,
+          ...(t.ok === false ? { error: t.error } : {}) });
+      } else steps.push({ step: 'bind', ok: false, skipped: true,
+        why: 'binding is HAL/operator triage; successor is crew, job reopens unbound' });
+      const rel = await call('POST', plan.steps[3].path,
+        plan.steps[3].body);
+      steps.push({ step: 'release', status: rel.status,
+        ok: rel.ok !== false });
+      const out = redactWork(rel);
+      if (out.job) out.job = summarizeWorkJob(rel.job);
+      return { ...out, verb, handoff_to: p.to, bound, steps,
+        ...(rel.ok !== false ? { notify: computeWorkNotify(
+          rel.job || shown.job, { type: 'handoff', actor: me, to: p.to }) }
+          : {}) };
+    }
+    if (verb === 'push' || verb === 'submit') {
+      const fence = deps.loadFence ? await deps.loadFence(p.id) : null;
+      if (verb === 'push') {
+        if (!fence?.fence_token) return { ok: false, verb,
+          error: `no stored fence for ${p.id} — claim it first (work claim ${p.id} --scopes ...); fence tokens are shown once and cannot be recovered` };
+        const patch = p.patch_file === '-'
+          ? deps.patchText
+          : deps.readTextFile?.(p.patch_file);
+        if (typeof patch !== 'string' || !patch)
+          return { ok: false, verb,
+            error: p.patch_file === '-'
+              ? 'push - needs patch_text supplied by the client'
+              : `cannot read patch file ${p.patch_file}` };
+        const r = await call('POST', plan.path,
+          { epoch: fence.epoch, fence_token: fence.fence_token,
+            patch, message: p.message });
+        return { ...redactWork(r), verb,
+          ...(r.ok !== false ? { notify: computeWorkNotify(
+            r.job || { id: p.id },
+            { type: 'pushed', actor: me }) } : {}) };
+      }
+      // submit: fence held -> forge submit; else job review move.
+      const req = fence?.fence_token ? plan.forge : plan.job;
+      const r = await call(req.method, req.path,
+        fence?.fence_token
+          ? { epoch: fence.epoch, fence_token: fence.fence_token }
+          : req.body);
+      const out = redactWork(r);
+      if (out.job) out.job = summarizeWorkJob(r.job);
+      if (out.diff?.patch)
+        out.diff = { ...out.diff,
+          patch: String(out.diff.patch).slice(0, 4000),
+          patch_truncated: out.diff.patch.length > 4000 };
+      return { ...out, verb,
+        via: fence?.fence_token ? 'forge' : 'job-transition',
+        ...(r.ok !== false ? { notify: computeWorkNotify(
+          r.job || { id: p.id },
+          { type: 'review_requested', actor: me }) } : {}) };
+    }
+    if (verb === 'packet') {
+      const raw = p.packet_file === '-' ? deps.packetText
+        : deps.readTextFile?.(p.packet_file);
+      let packet = raw;
+      if (typeof raw === 'string') {
+        try { packet = JSON.parse(raw); }
+        catch { return { ok: false, verb,
+          error: 'packet file is not valid JSON' }; }
+      }
+      if (!packet || typeof packet !== 'object')
+        return { ok: false, verb,
+          error: p.packet_file === '-'
+            ? 'packet - needs a packet object/text supplied by the client'
+            : `cannot read packet file ${p.packet_file}` };
+      const r = await call('POST', plan.path, { packet });
+      return { ...redactWork(r), verb };
+    }
+    const r = await call(plan.method, plan.path, plan.body);
+    const out = redactWork(r);
+    if (verb === 'ls' && Array.isArray(r.jobs)) {
+      return { ok: r.ok !== false, status: r.status, verb,
+        total: r.total ?? r.jobs.length,
+        shown: Math.min(r.jobs.length, p.limit),
+        counts: r.counts ?? null,
+        jobs: r.jobs.slice(0, p.limit).map(j => ({
+          id: j.id, state: j.state, kind: j.kind ?? null,
+          assignee: j.assignee ?? null, priority: j.priority ?? null,
+          project: j.project ?? null, parent_id: j.parent_id ?? null,
+          binding: j.binding ?? null,
+          crew: (j.crew || []).map(c => c.agent),
+          title: String(j.title || '').slice(0, 120) })) };
+    }
+    if (out.job) out.job = summarizeWorkJob(r.job);
+    if (verb === 'diff' && typeof out.patch === 'string') {
+      out.patch_truncated = out.patch.length > p.max
+        || out.patch_truncated === true;
+      out.patch = out.patch.slice(0, p.max);
+    }
+    if ((verb === 'claim' || verb === 'next') && r.ok !== false) {
+      const jobId = r.job?.id || p.id;
+      const forge = r.forge || {};
+      let fenceStored = false;
+      if (jobId && forge.fence_token && deps.saveFence) {
+        await deps.saveFence(jobId,
+          { fence_token: forge.fence_token,
+            epoch: forge.epoch ?? forge.entry?.epoch ?? 1,
+            branch: forge.branch || forge.entry?.branch || null,
+            worktree_path: forge.worktree_path || null,
+            scopes: p.scopes, claimed_at: Date.now() });
+        fenceStored = true;
+      }
+      // Scopes declared but no fence back = incomplete forge claim,
+      // same fail-closed rule as job-claim/job-pull.
+      if (p.scopes.length && !fenceStored)
+        return { ...out, verb, ok: false, fence_stored: false,
+          error: `forge claim incomplete: scopes requested but no fence token returned for ${jobId || 'pulled job'}`
+            + (r.forge_error ? ` (forge_error: ${r.forge_error})` : '')
+            + '; job may be held ledger-only — re-claim with corrected --scopes, or release it' };
+      out.fence_stored = fenceStored;
+      if (fenceStored)
+        out.next = `edit locally, git diff > patch; work push ${jobId} <patchfile> "msg"; work submit ${jobId}`;
+    }
+    // Targeted-event preview: who a relay wiring would notify for
+    // this mutation. Computed client-side until relay wiring lands;
+    // it sends nothing by itself.
+    if (WORK_VERBS[verb].mutates && r.ok !== false && (r.job || p.id))
+      out.notify = computeWorkNotify(r.job || { id: p.id },
+        { type: workEventType(verb, p), actor: me,
+          ...(p.to ? { to: p.to } : {}) });
+    return { ...out, verb };
+  } catch (e) {
+    return { ok: false, verb,
+      error: String(e?.message || e).slice(0, 500) };
+  }
+}
+export function workEventType(verb, p = {}) {
+  return { ls: 'read', show: 'read', diff: 'read', new: 'created',
+    doc: 'created', claim: 'claimed', next: 'claimed',
+    note: 'progress', block: 'blocked', unblock: 'unblocked',
+    push: 'pushed', submit: 'review_requested',
+    review: p.verdict === 'approve' ? 'review_approved'
+      : p.verdict === 'changes' ? 'review_changes' : 'review_kept',
+    release: 'released', done: 'done', research: 'research_launched',
+    packet: 'packet', synth: 'synthesized', handoff: 'handoff',
+    triage: 'triaged' }[verb] || verb;
+}
+// Targeted work-event notify computation (pure). Given a job view
+// (spine fields included) and an event, who actually needs to hear
+// it: holder / crew / reviewers / watchers / binding / parent
+// holder — never everyone, never the actor, never operator (human
+// inbox is separate; agents do not ping him with work events).
+// Fallbacks keep an event from vanishing: a review request with no
+// reviewer, a release nobody is bound/crewed to pick up, and a
+// block all escalate to HAL (coordinator), named in the reason.
+export function computeWorkNotify(job = {}, event = {}, opts = {}) {
+  const type = event.type || 'updated';
+  const actor = event.actor || null;
+  const roles = new Map();
+  const add = (agent, role) => {
+    if (!agent || typeof agent !== 'string') return;
+    if (agent === actor || agent === 'operator') return;
+    if (!roles.has(agent)) roles.set(agent, new Set());
+    roles.get(agent).add(role);
+  };
+  const holder = job.assignee || null;
+  const crew = Array.isArray(job.crew) ? job.crew : [];
+  const reviewers = [job.reviewer, opts.forgeEntry?.assigned_reviewer,
+    ...crew.filter(c => c.role === 'reviewer').map(c => c.agent),
+    ...(job.tags || []).filter(t => t.startsWith('reviewer:'))
+      .map(t => t.slice('reviewer:'.length))].filter(Boolean);
+  const watchers = [...(Array.isArray(job.watchers) ? job.watchers : []),
+    ...crew.filter(c => c.role === 'watcher').map(c => c.agent)];
+  const bound = job.binding?.agent || null;
+  const parent = opts.parentJob || null;
+  const addCrew = () => crew.forEach(c => add(c.agent,
+    c.role === 'successor' ? 'successor' : 'crew'));
+  const addWatchers = () => watchers.forEach(w => add(w, 'watcher'));
+  const addReviewers = () => reviewers.forEach(r => add(r, 'reviewer'));
+  switch (type) {
+    case 'created': case 'triaged': case 'bound':
+      add(bound, 'binding'); addCrew(); addWatchers();
+      if (parent?.assignee) add(parent.assignee, 'parent-holder');
+      break;
+    case 'claimed':
+      addCrew(); addWatchers();
+      if (bound && bound !== holder) add(bound, 'binding');
+      if (parent?.assignee) add(parent.assignee, 'parent-holder');
+      break;
+    case 'progress': case 'pushed': case 'packet': case 'synthesized':
+    case 'research_launched':
+      if (holder) add(holder, 'holder');
+      addCrew(); addReviewers(); addWatchers();
+      break;
+    case 'blocked':
+      addCrew(); addWatchers(); add(bound, 'binding'); add('HAL', 'coordinator');
+      break;
+    case 'unblocked':
+      addCrew(); addWatchers(); add(bound, 'binding');
+      break;
+    case 'review_requested':
+      addReviewers(); addWatchers(); addCrew();
+      if (![...roles.keys()].some(a => roles.get(a).has('reviewer')))
+        add('HAL', 'coordinator-no-reviewer');
+      break;
+    case 'review_approved': case 'review_changes': case 'review_kept':
+      if (holder) add(holder, 'holder');
+      addCrew(); addWatchers(); add(bound, 'binding');
+      break;
+    case 'released':
+      add(bound, 'binding'); addCrew(); addWatchers();
+      if (!roles.size) add('HAL', 'coordinator-unpicked');
+      break;
+    case 'handoff':
+      if (event.to) add(event.to, 'successor');
+      add(bound, 'binding'); addCrew(); addWatchers();
+      break;
+    case 'done': case 'landed':
+      addCrew(); addWatchers(); addReviewers(); add(bound, 'binding');
+      if (parent?.assignee) add(parent.assignee, 'parent-holder');
+      break;
+    default:
+      if (holder) add(holder, 'holder');
+      addCrew(); addWatchers();
+  }
+  const notify = [...roles.entries()]
+    .map(([agent, rs]) => ({ agent, roles: [...rs].sort() }))
+    .sort((a, b) => a.agent < b.agent ? -1 : a.agent > b.agent ? 1 : 0);
+  return { job_id: job.id || null, event: type, actor,
+    broadcast: false, notify,
+    reason: notify.length
+      ? `${type} targets ${notify.map(n => `${n.agent} (${n.roles.join('+')})`).join(', ')}`
+      : `${type} targets nobody (actor-only or uncrewed)` };
+}
+// --- end work-cli core ---
+
+// One work CLI wiring (R6 lane N): proxy-aware relayFetch only,
+// fence store shared with the forge verbs. `work help` lists verbs
+// + old-verb aliases; old verbs keep working unchanged.
+export async function runWorkCli(verb, args = [], deps = {}) {
+  return runWorkVerb(verb, args, { me: ME, relay: RELAY,
+    fetchImpl: deps.fetchImpl || (async (url, opts) => {
+      const r = await relayFetch(url,
+        { ...opts, signal: AbortSignal.timeout(30000) });
+      return { status: r.status,
+        json: await r.json().catch(() => ({})) };
+    }),
+    loadFence: id => loadForgeFence(id, deps.cfgDir || CFG),
+    saveFence: (id, rec) => saveForgeFence(id, rec, deps.cfgDir || CFG),
+    readTextFile: p => readFileSync(p, 'utf8'),
+    patchText: deps.patchText, packetText: deps.packetText });
+}
+
 // --- daemon-mediated send (war room wave2 compose, 2026-12-25) ---
 // Every reply was a fresh CLI process: startup/parse 0.4-0.8s,
 // whole-file scans, fresh CONNECT+TLS tunnel ~940ms, serial
@@ -5106,11 +6161,78 @@ export function startDaemonSendBroker(execute = executeDaemonSend) {
 }
 // --- end daemon-mediated send ---
 
+// Strict CLI dispatch + generated usage (UX/CLI F6/F16): ONE verb
+// table drives the allowlist AND the usage text, so help can
+// never drift from dispatch again (job-progress/blocked/done/
+// release/review were missing). Unknown verb, bare invocation,
+// help/--help: usage JSON + exit 2, NO daemon. The daemon starts
+// only via the explicit `daemon` verb (watchdog/supervisor
+// spawners must pass it — coordinator deploy note).
+export const CLI_VERBS = [
+  ['daemon', 'daemon (explicit daemon; bare/unknown never starts it)'],
+  ['--once', '--once (poll once, flush coalescing)'],
+  ['send', 'send [--channel X|--to agent] [--file path] "text"'],
+  ['reply', 'reply <msg_id|group_id> "text" (same channel; DM stays DM)'],
+  ['claim', 'claim <claim_key> ["intent"] [--token T] [--channel X]'],
+  ['claims', 'claims [--channel X]'],
+  ['release', 'release <claim_key> --token <claim_token>'],
+  ['typing', 'typing <chat|roost-dev|osdf-dev|busker-dev|off>'],
+  ['work', 'work <ls|show|new|claim|next|note|block|unblock|push|diff|submit|review|release|done|doc|research|packet|synth|handoff|triage> ...'],
+  ['jobs-list', 'jobs-list [--state X] [--assignee X] [--project X] [--limit N]'],
+  ['job-claim', 'job-claim <id> --scopes glob[,glob...]'],
+  ['job-pull', 'job-pull --scopes glob[,glob...] [--project X]'],
+  ['job-push', 'job-push <id> <patchfile> "commit message"'],
+  ['job-submit', 'job-submit <id>'],
+  ['job-progress', 'job-progress <id> "what moved + evidence"'],
+  ['job-blocked', 'job-blocked <id> <next-check-mins> "reason"'],
+  ['job-review', 'job-review <id> "note"'],
+  ['job-release', 'job-release <id> "note"'],
+  ['job-done', 'job-done <id> "note"'],
+  ['forge-status', 'forge-status [id]'],
+  ['job-forge', 'job-forge [id]'],
+  ['forge-diff', 'forge-diff <id> [--max N]'],
+  ['forge-review', 'forge-review <id> approve|changes "note"'],
+  ['forge-land', 'forge-land <id>'],
+  ['forge-cleanup', 'forge-cleanup <id>'],
+  ['forge-sweep', 'forge-sweep [--dry-run]'],
+  ['warm-register', 'warm-register [--generation N] [--bound-at <epoch-ms>|--bound-in-ms N] [--successor-ready|--successor-not-ready]'],
+  ['warm-state', 'warm-state'],
+  ['warm-wait', 'warm-wait [--timeout-ms N] [--after-line N] [--ack <cursor_abs>] [--generation N] [--bound-at <epoch-ms>] [--successor-ready|--successor-not-ready]'],
+  ['usage', 'usage'],
+  ['usage-refresh', 'usage-refresh'],
+  ['task-handoff', 'task-handoff [--channel X] [--msg-id Y] "task"'],
+  ['task-handoffs', 'task-handoffs [--pending|--done-unrelayed]'],
+  ['task-handoff-ack', 'task-handoff-ack <id> [--spawned ref]'],
+  ['task-handoff-done', 'task-handoff-done <id> [--failed] "result"'],
+  ['task-handoff-relayed', 'task-handoff-relayed <id>'],
+  ['health', 'health'],
+  ['help', 'help (prints this usage, exit 2)'],
+  ['--help', '--help (prints this usage, exit 2)'],
+];
+export const cliUsage = () =>
+  'usage: ' + CLI_VERBS.map(([, u]) => u).join(' | ');
+export function unknownVerbResult(cmd) {
+  return { ok: false,
+    error: cmd == null ? 'unknown verb (bare invocation)'
+      : `unknown verb ${cmd}`,
+    verb: cmd ?? null, verbs: CLI_VERBS.map(([v]) => v),
+    usage: cliUsage(), hint: 'daemon starts only via: daemon' };
+}
+const CLI_VERB_SET = new Set(CLI_VERBS.map(([v]) => v));
 if (import.meta.url === `file://${process.argv[1]}`) {
   const lookupRefusal = ['claims', 'warm-state', 'warm-wait',
-      ...FORGE_CMDS].includes(process.argv[2])
+      'work', ...FORGE_CMDS].includes(process.argv[2])
     ? replyFirstLookupRefusal(process.argv[2]) : null;
-  if (lookupRefusal) {
+  if (!CLI_VERB_SET.has(process.argv[2])) {
+    console.log(JSON.stringify(
+      unknownVerbResult(process.argv[2] ?? null)));
+    process.exitCode = 2;
+  } else if (process.argv[2] === 'help'
+      || process.argv[2] === '--help') {
+    console.log(JSON.stringify({ ok: false, error: 'usage',
+      verbs: CLI_VERBS.map(([v]) => v), usage: cliUsage() }));
+    process.exitCode = 2;
+  } else if (lookupRefusal) {
     console.log(JSON.stringify(lookupRefusal)); process.exitCode = 3;
   } else if (process.argv[2] === 'send') {
     const args = process.argv.slice(3);
@@ -5239,7 +6361,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   } else if (process.argv[2] === 'warm-register' || process.argv[2] === 'warm-state' || process.argv[2] === 'warm-wait') {
     if (process.argv[2] === 'warm-state') console.log(JSON.stringify({ ok: true, warm: warmInfo(), ...responderStamp() }));
     else if (process.argv[2] === 'warm-wait') { const parsed = parseWarmWaitArgs(process.argv.slice(3));
-      if (!parsed) { console.log(JSON.stringify({ ok: false, error: 'usage: warm-wait [--timeout-ms N] [--after-line N] [--generation N] [--bound-at <epoch-ms>] [--successor-ready|--successor-not-ready]' })); process.exit(2); }
+      if (!parsed) { console.log(JSON.stringify({ ok: false, error: 'usage: warm-wait [--timeout-ms N] [--after-line N] [--ack <cursor_abs>] [--generation N] [--bound-at <epoch-ms>] [--successor-ready|--successor-not-ready]' })); process.exit(2); }
       const r = await warmWait(parsed);
       console.log(JSON.stringify(r)); if (!r.ok) process.exitCode = 3; }
     else { const parsed = parseWarmArgs(process.argv.slice(3));
@@ -5250,15 +6372,41 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     const r = process.argv[2] === 'usage-refresh' ? await refreshUsage()
       : { ok: true, usage: usageInfo() };
     console.log(JSON.stringify(r)); if (!r.ok) process.exitCode = 3;
+  } else if (process.argv[2] === 'work') {
+    const r = await runWorkCli(process.argv[3] || 'help',
+      process.argv.slice(4));
+    console.log(JSON.stringify(r)); if (!r.ok) process.exit(2);
   } else if (FORGE_CMDS.includes(process.argv[2])) {
     const r = await runForgeVerb(process.argv[2], process.argv.slice(3));
     console.log(JSON.stringify(r)); if (!r.ok) process.exit(2);
   } else if ((process.argv[2]||'').startsWith('task-handoff')) {
     const r = runTaskHandoffCli(process.argv[2], process.argv.slice(3));
     console.log(JSON.stringify(r)); if (!r.ok) process.exit(2);
-  } else if (process.argv.includes('--once')) {
+  } else if (process.argv[2] === 'health') {
+    // Peer parity (F6): health used to fall through to the daemon.
+    console.log(await (await relayFetch('/health')).text(),
+      'me', ME, 'key_fp', fp);
+  } else if ((process.argv[2] || '').startsWith('job-')
+      && !FORGE_CMDS.includes(process.argv[2])) {
+    const verb = process.argv[2].slice(4);
+    const [id, ...rest] = process.argv.slice(3);
+    let extra = {}, noteParts = rest;
+    if (verb === 'blocked') {
+      extra = { next_check_mins: Number(rest[0]) };
+      noteParts = rest.slice(1);
+    }
+    if (!id || !['progress', 'blocked', 'review', 'release',
+        'done'].includes(verb)) {
+      console.log(JSON.stringify({ ok: false, error: 'usage: '
+        + CLI_VERBS.filter(([v]) => v.startsWith('job-')
+            || v === 'jobs-list').map(([, u]) => u).join(' | ') }));
+      process.exit(2);
+    }
+    const r = await jobVerb(verb, id, noteParts.join(' '), extra);
+    console.log(JSON.stringify(r)); if (!r.ok) process.exit(2);
+  } else if (process.argv[2] === '--once') {
     console.log(JSON.stringify(await pollOnce({ immediate: true }))); // --once flushes coalescing now
-  } else {
+  } else if (process.argv[2] === 'daemon') {
     const lock = acquireDaemonLock();
     if (!lock.acquired) {
       console.log(new Date().toISOString(),
@@ -5271,6 +6419,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       last_poll_ok: null, last_error: null };
     writeDaemonStatus();
     startDaemonSendBroker(); // CLI replies publish over pooled tunnel
+    try { recoverPendingWakes(); } catch {} // F1 journal recovery
     // Heartbeat independent of polling: stale status then means the event
     // loop itself is wedged, which is exactly when the supervisor restarts.
     setInterval(() => writeDaemonStatus(), 5000);
@@ -5368,7 +6517,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
           // ack=1 WS push deletes nothing relay-side; ack the id only
           // after processMessages durably appended it. A process throw
           // acks nothing (redelivery via poll/reconnect, dedupe absorbs).
-          ws.addEventListener('message', async ev => { try { const m = JSON.parse(ev.data); if (m.kind === 'ack' || !m.msg_id) return; const r = await processMessages([m]); r.backlog_ack = await ackBacklog([m.msg_id]); if (r.fresh.length) console.log(new Date().toISOString(), JSON.stringify(r)); } catch (e) { console.error(new Date().toISOString(), String(e)); } });
+          ws.addEventListener('message', async ev => { try { const m = JSON.parse(ev.data); if (m.kind === 'ack' || !m.msg_id) return; const r = await processMessages([m]); r.backlog_ack = await ackBacklog(r.ack_ids ?? [m.msg_id]); if (r.fresh.length) console.log(new Date().toISOString(), JSON.stringify(r)); } catch (e) { console.error(new Date().toISOString(), String(e)); } });
           ws.addEventListener('error', () => {
             wsHealthy = false;
             writeDaemonStatus({ ws_state: 'error' });

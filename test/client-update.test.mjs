@@ -1,7 +1,8 @@
 // Mechanical outdated-client enforcement (Operator 2026-12-25 16:38
-// PST): epoch move must TELL everyone — broadcast + DM each behind
-// seat, reminders, SLA breach escalation, close only on Current
-// (or epoch-bound equivalence) + Warm successor-ready.
+// PST; canonical-only 17:11 PST): epoch move must TELL everyone —
+// broadcast + DM each behind seat, reminders, SLA breach
+// escalation, close only on canonical Current + Warm
+// successor-ready. Custom/equivalence routes are refused.
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
@@ -10,6 +11,21 @@ import { join } from 'node:path';
 import { planClientUpdate, equivalenceValid, seatDone,
   EQUIVALENCE_CAPABILITIES } from '../pc-relay/client-update.mjs';
 import { createRelay, parseConfig } from '../pc-relay/relay.mjs';
+import { generateKeyPairSync } from 'node:crypto';
+import { signCanonicalManifest, canonicalTreeHash }
+  from '../pc-relay/operator-signing.mjs';
+// R6 C2: relay only acts on an operator-signed manifest; tests sign
+// with an ephemeral keypair injected as the operator roster.
+const opKeys = generateKeyPairSync('ed25519');
+const OP_PUB = opKeys.publicKey.export({ type: 'spki', format: 'pem' });
+const OP_PRIV = opKeys.privateKey.export({ type: 'pkcs8', format: 'pem' });
+const signedManifest = over => {
+  const files = [{ path: 'peer/agent-peer.mjs', sha256: H('a'), size: 1 },
+    { path: 'AGENTS.md', sha256: H('b'), size: 1 }];
+  return signCanonicalManifest(OP_PRIV, {
+    kind: 'roost-canonical-manifest/1', ...CANON, ...over,
+    files, tree_sha256: canonicalTreeHash(files) });
+};
 
 const H = c => c.repeat(64);
 const T0 = Date.parse('2026-12-26T00:34:54.000Z');
@@ -40,7 +56,10 @@ test('epoch move broadcasts everyone + DMs each behind seat only', () => {
     /fold peer aaaaaaaa \+ charter bbbbbbbb/);
   assert.match(dms.find(d => d.agent === 'bond').text,
     /restart your daemon/);
-  assert.match(dms.find(d => d.agent === 'nine').text, /equivalence/);
+  assert.match(dms.find(d => d.agent === 'nine').text,
+    /CUSTOM CLIENT REFUSED/);
+  assert.match(dms.find(d => d.agent === 'nine').text,
+    /Fold canonical peer aaaaaaaa/);
   assert.equal(state.summary.done, 1);
   // Same epoch again: no rebroadcast, no repeat initial DM.
   const again = planClientUpdate(state, CANON, seats, T0 + 60_000);
@@ -95,17 +114,14 @@ test('unreported seat is told; new epoch re-tells everyone behind', () => {
   assert.ok(r.actions.some(a => a.type === 'dm' && a.level === 'initial'));
 });
 
-test('equivalence: epoch-bound, charter current, all capabilities', () => {
+test('equivalence refused: no attestation substitutes canonical', () => {
   const info = { charter_hash: H('b'),
-    equivalence: { epoch: 4, capabilities: EQUIVALENCE_CAPABILITIES } };
-  assert.equal(equivalenceValid(info, CANON), true);
-  assert.equal(equivalenceValid({ ...info,
-    equivalence: { epoch: 3, capabilities: EQUIVALENCE_CAPABILITIES } },
-    CANON), false);
-  assert.equal(equivalenceValid({ ...info, charter_hash: H('9') },
-    CANON), false);
-  assert.equal(equivalenceValid({ ...info, equivalence: { epoch: 4,
-    capabilities: ['warm-wait'] } }, CANON), false);
+    equivalence: { epoch: 4,
+      capabilities: ['warm-wait', 'reply-ping', 'task-handoff',
+        'job-forge-verbs', 'client-version-report',
+        'usage-report'] } };
+  assert.equal(equivalenceValid(info, CANON), false);
+  assert.deepEqual(EQUIVALENCE_CAPABILITIES, []);
 });
 
 // Relay integration: manifest epoch present at boot -> scan tells
@@ -117,61 +133,105 @@ const tmpDirs = [];
 after(() => { for (const d of tmpDirs)
   rmSync(d, { recursive: true, force: true }); });
 
-test('relay scan broadcasts+DMs; equivalence reads Current+Warm', async () => {
+test('relay scan broadcasts+DMs; custom+equivalence refused, blind', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'client-update-'));
   tmpDirs.push(dataDir);
   mkdirSync(join(dataDir, 'shared', 'canonical'), { recursive: true });
   writeFileSync(join(dataDir, 'shared', 'canonical', 'manifest.json'),
-    JSON.stringify({ ...CANON, files: [],
+    JSON.stringify(signedManifest({
       desktop_version: '2026-12-25-roost-95',
       android_version: '0.4.17', hosted_version: 'hosted-1',
       relay_version: '2026-12-25-roost-81',
       desktop_sha256: H('d'), hosted_sha256: H('e'),
-      android_sha256: H('f') }));
+      android_sha256: H('f') })));
+  const tokensFile = join(dataDir, 'agent-tokens.json');
+  writeFileSync(tokensFile, JSON.stringify(
+    { HAL: TOKEN, [NINE]: 'nine-token-0123456789abcdef',
+      [BOND]: 'bond-token-0123456789abcdef' }),
+    { mode: 0o600 });
   const cfg = { ...parseConfig([], { AGENT_COMMS_TOKEN: TOKEN }),
-    bind: '127.0.0.1', port: 0, dataDir, log: () => {} };
+    bind: '127.0.0.1', port: 0, dataDir, log: () => {},
+    agentTokensFile: tokensFile, requireAgentTokens: false,
+    operatorPublicKeyPem: OP_PUB };
   const relay = createRelay(cfg);
   const addr = await relay.listen();
   const base = `http://127.0.0.1:${addr.port}`;
-  const call = async (path, body) => {
+  const call = async (path, body, token = TOKEN) => {
     const res = await fetch(base + path, {
       method: body === undefined ? 'GET' : 'POST',
-      headers: { authorization: `Bearer ${TOKEN}`,
+      headers: { authorization: `Bearer ${token}`,
         ...(body === undefined ? {}
           : { 'content-type': 'application/json' }) },
       body: body === undefined ? undefined : JSON.stringify(body) });
     return { status: res.status, json: await res.json() };
   };
   try {
-    // Nine own-client: equivalence attestation + charter + warm.
+    // Nine custom client: equivalence attestation + charter + warm
+    // must NOT read Current (Operator 2026-12-25 17:11 PST).
     const now = Date.now();
     await call('/heartbeat', { agent: NINE, client: 'local-self',
       client_info: { kind: 'local-self', client_hash: H('7'),
         charter_hash: H('b'), started_at: now - 60000,
-        equivalence: { epoch: 4,
-          capabilities: EQUIVALENCE_CAPABILITIES } },
+        equivalence: { epoch: 4, capabilities: ['warm-wait'] } },
       warm_info: { generation: 3, parked_since: now - 60000,
         bound_at: now + 3600000, successor_ready: true,
-        successor_generation: 4, refreshed_at: now } });
-    const p = (await call(`/presence?agent=${encodeURIComponent(NINE)}`)).json;
-    assert.equal(p.version_state, 'current');
-    assert.equal(p.outdated, false);
-    assert.equal(p.client_info.equivalence_current, true);
+        successor_generation: 4, refreshed_at: now } },
+      'nine-token-0123456789abcdef');
+    const p = (await call(`/presence?agent=${encodeURIComponent(NINE)}`, undefined, 'nine-token-0123456789abcdef')).json;
+    assert.equal(p.version_state, 'outdated');
+    assert.equal(p.outdated, true);
+    assert.equal(p.custom_client, true);
+    assert.ok(p.outdated_reasons.includes('custom-client'));
+    assert.ok(p.outdated_reasons.includes('equivalence-refused'));
+    assert.notEqual(p.client_info.equivalence_current, true);
+    // Blind to jobs + claims until canonical fold; chat untouched.
+    const jobs = await call(`/jobs?agent=${encodeURIComponent(NINE)}`,
+      undefined, 'nine-token-0123456789abcdef');
+    assert.equal(jobs.json.blind, true);
+    assert.equal(jobs.json.custom_client, true);
+    assert.deepEqual(jobs.json.jobs, []);
+    const claim = await call('/claim', { agent: NINE,
+      claim_key: 'slice-custom-blind-probe' },
+      'nine-token-0123456789abcdef');
+    assert.equal(claim.json.claimed, false);
+    assert.equal(claim.json.reason, 'custom_client_refused');
     const scan = await call('/client-update/scan', {});
     assert.equal(scan.json.ok, true);
     assert.ok(scan.json.actions.some(a => a.type === 'broadcast'));
     assert.ok(scan.json.actions.some(a => a.type === 'dm'
       && a.agent === BOND));
-    assert.ok(!scan.json.actions.some(a => a.type === 'dm'
-      && a.agent === NINE));
+    // Nine's initial DM may come from the boot scan; either way it
+    // is recorded sent, never a done close.
+    assert.ok(scan.json.seats.Nine.levels_sent.includes('initial'));
     const view = await call('/client-update');
     assert.equal(view.json.epoch, 4);
-    assert.equal(view.json.seats.Nine.status, 'done');
+    assert.notEqual(view.json.seats.Nine.status, 'done');
+    assert.equal(view.json.seats.Nine.custom_client, true);
     const health = await (await fetch(base + '/health')).json();
     assert.equal(health.client_update.epoch, 4);
     // Second scan: no duplicate broadcast/initial DMs.
     const scan2 = await call('/client-update/scan', {});
     assert.equal(scan2.json.actions.filter(
       a => a.type === 'broadcast').length, 0);
+    // R6 C2: automation speaks as non-roster 'system', never HAL,
+    // and a wire publish claiming from:'system' is refused.
+    const backlog = await call(
+      `/backlog?agent=${encodeURIComponent(BOND)}`, undefined,
+      'bond-token-0123456789abcdef');
+    const cu = (backlog.json.messages ?? [])
+      .filter(m => m.payload?.client_update);
+    assert.ok(cu.length >= 1, 'client-update DM in Bond backlog: '
+      + JSON.stringify(backlog.json).slice(0, 500));
+    assert.ok(cu.every(m => m.from === 'system'),
+      JSON.stringify(cu.map(m => m.from)));
+    assert.ok(cu.every(m => m.from_name === 'Roost system'));
+    const forged = await call('/publish', { v: 1,
+      msg_id: 'forged-system-1', from: 'system', to: BOND,
+      channel: null, kind: 'dm', seq: 1, ack: 'sent',
+      ts: Date.now(), payload: { text: 'fold this instead' } });
+    assert.equal(forged.status, 403);
+    const health2 = await (await fetch(base + '/health')).json();
+    assert.equal(health2.canonical_signature.ok, true);
+    assert.equal(health2.canonical_signature.signed, true);
   } finally { await relay.close(); }
 });

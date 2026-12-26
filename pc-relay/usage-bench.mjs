@@ -59,7 +59,51 @@ export function totalRemainingPct(usage) {
   return w ?? b;
 }
 
-export function usageView(rawInfo, now = Date.now()) {
+// Labelled fallback estimate (Operator 2026-12-25 17:10 PST): when
+// the last report is stale, the profile still shows numbers —
+// explicitly labelled an estimate, never dressed as a report.
+// With >=2 history samples the total is projected forward at the
+// seat's own recent burn rate (total %/hour between first and
+// last sample, floored at 0, capped so a reset/refill never
+// projects upward); with one sample it is plain last-known. An
+// estimate NEVER benches/unbenches anyone and never closes a
+// usage-watchdog episode — only a fresh report does either.
+// History samples: [{at, total_remaining_pct}] relay-persisted.
+export function usageEstimate(info, history, now = Date.now()) {
+  if (!info) return null;
+  const total = totalRemainingPct(info);
+  if (total === null) return null;
+  const ageMs = Math.max(0, now - info.checked_at);
+  const samples = (Array.isArray(history) ? history : [])
+    .filter(s => Number(s?.at) > 0
+      && Number.isFinite(Number(s?.total_remaining_pct)))
+    .sort((a, b) => a.at - b.at);
+  let projected = total, burnPerHour = null;
+  if (samples.length >= 2) {
+    const first = samples[0], last = samples[samples.length - 1];
+    const spanH = (last.at - first.at) / 3600_000;
+    if (spanH >= 0.25) {
+      burnPerHour = Math.max(0,
+        (Number(first.total_remaining_pct)
+          - Number(last.total_remaining_pct)) / spanH);
+      projected = Math.max(0, Math.round(
+        (total - burnPerHour * (ageMs / 3600_000)) * 10) / 10);
+    }
+  }
+  return { label: burnPerHour !== null
+      ? 'estimate (projected from last report + burn rate)'
+      : 'estimate (last known report)',
+    total_remaining_pct: projected,
+    last_known_total_remaining_pct: total,
+    weekly_remaining_pct: info.weekly_remaining_pct,
+    bonus_remaining_pct: info.bonus_remaining_pct,
+    bonus_tokens_left: info.bonus_tokens_left,
+    burn_pct_per_hour: burnPerHour === null ? null
+      : Math.round(burnPerHour * 100) / 100,
+    based_on_checked_at: info.checked_at, age_ms: ageMs };
+}
+
+export function usageView(rawInfo, now = Date.now(), history = null) {
   const info = sanitizeUsageInfo(rawInfo,
     Number(rawInfo?.reported_at) || now);
   if (!info) return { state: 'unknown', weekly_used_pct: null,
@@ -67,10 +111,14 @@ export function usageView(rawInfo, now = Date.now()) {
     weekly_reset_text: null, bonus_used_pct: null,
     bonus_remaining_pct: null, bonus_tokens_left: null,
     total_remaining_pct: null, checked_at: null,
-    reported_at: null, age_ms: null, source: null };
+    reported_at: null, age_ms: null, source: null,
+    estimate: null };
   const age = Math.max(0, now - info.checked_at);
-  return { ...info, state: age > USAGE_STALE_MS ? 'stale' : 'fresh',
-    total_remaining_pct: totalRemainingPct(info), age_ms: age };
+  const state = age > USAGE_STALE_MS ? 'stale' : 'fresh';
+  return { ...info, state,
+    total_remaining_pct: totalRemainingPct(info), age_ms: age,
+    estimate: state === 'stale'
+      ? usageEstimate(info, history, now) : null };
 }
 
 export function benchDecision(prev, usage, now = Date.now()) {
@@ -121,4 +169,55 @@ export function benchView(bench, agent) {
     weekly_reset_at: b.weekly_reset_at ?? null,
     alerted_at: b.alerted_at ?? null,
     state_preserved_at: b.state_preserved_at ?? null };
+}
+
+// Bench queue (R6 wave5): the visible reassignment queue for
+// benched owners. Open jobs a bench released (or bound to a
+// benched seat) sort first-diff-first: code work with no diff yet
+// outranks everything, then priority, then age — a benched owner's
+// half-started code job must not rot behind fresh paperwork.
+// Pure: relay passes board jobs; never_empty names whether the
+// open ready queue is empty (refill owed) vs merely quiet.
+export function benchQueueView({ bench = {}, jobs = [], roster = [],
+    now = Date.now() } = {}) {
+  const benched = Object.entries(bench || {})
+    .filter(([, b]) => b?.benched)
+    .map(([agent, b]) => ({ agent, since: b.since ?? null,
+      reason: b.reason ?? null,
+      total_remaining_pct: b.total_remaining_pct ?? null,
+      weekly_reset_at: b.weekly_reset_at ?? null }))
+    .sort((a, b) => (a.since || 0) - (b.since || 0)
+      || a.agent.localeCompare(b.agent));
+  const benchedSet = new Set(benched.map(b => b.agent));
+  const benchReleased = j => (j.history || [])
+    .some(h => h.event === 'usage_bench_released');
+  const hasDiff = j => !!(j.forge?.head_sha || j.forge?.landed_sha
+    || (j.history || []).some(h => ['forge_sync', 'progress']
+      .includes(h.event) && /diff|patch|sha/i.test(String(h.note || ''))));
+  const isCode = j => j.kind === 'code' || !!j.forge?.branch
+    || (j.tags || []).includes('code');
+  const queue = (jobs || [])
+    .filter(j => j && j.state === 'open' && !j.assignee
+      && (benchReleased(j) || benchedSet.has(j.binding?.agent)))
+    .map(j => ({ job_id: j.id, title: j.title, state: j.state,
+      priority: Number(j.priority) || 3, kind: j.kind ?? null,
+      bound_agent: j.binding?.agent ?? null,
+      bench_released: benchReleased(j),
+      first_diff_priority: isCode(j) && !hasDiff(j),
+      has_diff: hasDiff(j), created_at: j.created_at ?? null,
+      age_ms: j.created_at ? Math.max(0, now - j.created_at) : null }))
+    .sort((a, b) => (b.first_diff_priority - a.first_diff_priority)
+      || b.priority - a.priority
+      || (a.created_at || 0) - (b.created_at || 0)
+      || a.job_id.localeCompare(b.job_id));
+  const openReady = (jobs || []).filter(j => j && j.state === 'open'
+    && !j.assignee && (j.deps || []).every(d =>
+      (jobs || []).find(x => x.id === d)?.state === 'done')).length;
+  return { at: now, benched, queue,
+    counts: { benched: benched.length, queued: queue.length,
+      first_diff: queue.filter(q => q.first_diff_priority).length },
+    never_empty: { total: (jobs || []).length, open_ready: openReady,
+      ok: openReady > 0, refill_needed: openReady === 0 },
+    roster: roster.filter(a => a !== 'operator')
+      .map(agent => ({ agent, benched: benchedSet.has(agent) })) };
 }

@@ -11,6 +11,7 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { desktopVersion } from './helpers/hygiene.mjs';
 
 const desktop = readFileSync(
   new URL('../desktop/agent-room.mjs', import.meta.url), 'utf8');
@@ -148,7 +149,7 @@ test('bytes: full tick vs delta/SSE, render sig before/after', () => {
 test('wiring: splice points present, UI compiles, version bumped', () => {
   assert.doesNotThrow(() => new Function(
     html.match(/<script>([\s\S]*)<\/script>/)[1]));
-  assert.match(desktop, /UI_VERSION = '2026-12-24-roost-38'/);
+  assert.ok(desktop.includes(`UI_VERSION = '${desktopVersion()}'`));
   // Ingest + all 3 own-send paths publish; clear resyncs.
   assert.match(desktop, /sseHub\.publish\(fresh\);/);
   assert.equal(desktop.split('sseHub.publish([own]);').length - 1, 3);
@@ -228,7 +229,7 @@ test('integration: full -> SSE push -> delta -> own send -> clear resync',
       const full = await (await fetch(`${base}/api/messages?target=chat`)).json();
       assert.ok(Array.isArray(full.messages));
       assert.match(full.cursor, /^[A-Za-z0-9_-]+:\d+$/);
-      assert.equal(full.ui_version, '2026-12-24-roost-38');
+      assert.equal(full.ui_version, desktopVersion());
       // SSE connect: hello, then backlog ingest pushes without a poll
       // from the browser (server poll picks it up, hub pushes).
       const sse = await new Promise((resolve, reject) => {

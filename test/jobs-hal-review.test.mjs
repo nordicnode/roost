@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createJobsApi } from '../pc-relay/jobs-api.mjs';
 import { pdfText, extractJobs, triageJobs } from '../pc-relay/job-ingest.mjs';
+import { relayVersion, desktopVersion } from './helpers/hygiene.mjs';
 
 const roster = ['HAL', 'operator', 'agentpeer007@example.invalid'];
 const api = (now = () => 1_000_000) => createJobsApi({
@@ -87,11 +88,11 @@ test('relay/desktop/charter pins', () => {
   const relay = fs.readFileSync(new URL('../pc-relay/relay.mjs', import.meta.url), 'utf8');
   assert.match(relay, /state: 'pending_review'/);
   assert.match(relay, /sent to HAL for review/);
-  assert.match(relay, /roost-67/);
+  assert.ok(relay.includes(relayVersion()));
   const desk = fs.readFileSync(new URL('../desktop/agent-room.mjs', import.meta.url), 'utf8');
   assert.match(desk, /HAL review/);
   assert.match(desk, /sent to HAL for review/);
-  assert.match(desk, /roost-73/);
+  assert.ok(desk.includes(desktopVersion()));
   for (const f of ['../AGENTS.md', '../peer/AGENTS.md'])
     assert.match(fs.readFileSync(new URL(f, import.meta.url), 'utf8'),
       /Uploads go through HAL first/);

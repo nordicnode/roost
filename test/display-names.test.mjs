@@ -102,9 +102,9 @@ test('charter/docs refer by chosen name, email internal only', () => {
   for (const f of ['AGENTS.md', 'peer/AGENTS.md']) {
     const t = read(f);
     assert.match(t, /## Names — chosen name, never email/);
-    assert.ok(!/agentpeer\d+@example.invalid/.test(t), f);
+    assert.ok(!/agentpeer\d+@example\.invalid/.test(t), f);
   }
   const howto = read('docs/HOW-TO-USE-ROOST.md');
   assert.match(howto, /\*\*Names:\*\*/);
-  assert.ok(!/agentpeer\d+@example.invalid/.test(howto));
+  assert.ok(!/agentpeer\d+@example\.invalid/.test(howto));
 });

@@ -4,12 +4,13 @@
 // - Operator with no mention, @everyone, @me, and DMs stay
 //   priority/mention and append immediately.
 // - Every wake append (immediate, coalesced flush, stale summary)
-//   atomically rewrites processed-wake.json {processed_lines,
-//   updated_at}: peer canonical ~/workspace/agent-comms/ (doctor v7,
-//   not ~/.config/agent-comms/ beside wake.jsonl), HAL beside
-//   hal-wake.jsonl, AGENT_COMMS_PROCESSED_WAKE overrides either.
-//   processed_lines is monotonic and restart-safe: seeded from
-//   max(existing marker, wake-file lines), never reset lower.
+//   atomically rewrites processed-wake.json: peer canonical
+//   ~/workspace/agent-comms/ (doctor v7, not ~/.config/agent-comms/
+//   beside wake.jsonl), HAL beside hal-wake.jsonl,
+//   AGENT_COMMS_PROCESSED_WAKE overrides either. UX/CLI F2:
+//   appended_lines is the monotonic restart-safe append count;
+//   processed_lines is worker-committed (warm-wait peek/commit)
+//   and appends PRESERVE it (legacy seed = committed floor).
 // Local stubs only: no real relay is contacted.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -29,10 +30,13 @@ const lines = path => existsSync(path)
   ? readFileSync(path, 'utf8').trim().split('\n').filter(Boolean)
     .map(l => JSON.parse(l)) : [];
 const marker = path => JSON.parse(readFileSync(path, 'utf8'));
-function assertMarker(path, processedLines) {
+function assertMarker(path, appendedLines, processedLines = appendedLines) {
   const m = marker(path);
-  assert.deepEqual(Object.keys(m), ['processed_lines', 'updated_at']);
-  assert.equal(m.processed_lines, processedLines);
+  assert.ok('processed_lines' in m && 'appended_lines' in m
+    && 'updated_at' in m, Object.keys(m).join(','));
+  assert.equal(m.appended_lines, appendedLines);
+  assert.equal(m.processed_lines, processedLines,
+    'appends preserve committed processed_lines (F2)');
   assert.ok(Number.isFinite(Date.parse(m.updated_at)), m.updated_at);
   assert.equal(new Date(m.updated_at).toISOString(), m.updated_at);
   // Atomic tmp+rename leaves no temp file behind.
@@ -49,11 +53,14 @@ test('peer + HAL share isPriorityWake and processed-wake append sites', () => {
   for (const s of [peer, hal]) {
     // Definition + immediate + coalesced flush + summary call sites;
     // the only raw WAKE append left is inside appendWake itself.
-    assert.equal((s.match(/appendWake\(/g) || []).length, 4);
-    assert.equal((s.match(/appendFileSync\(WAKE/g) || []).length, 1);
+    // Definition + immediate + flush + summary + journal recovery
+    // + journal-fallback (+ HAL stale-summary twin): every wake
+    // append funnels through appendWake/appendDurable (fsync).
+    assert.ok((s.match(/appendWake\(/g) || []).length >= 6);
+    assert.equal((s.match(/appendFileSync\(WAKE/g) || []).length, 0);
+    assert.match(s, /appendDurable\(WAKE, text\)/);
     assert.match(s, /AGENT_COMMS_PROCESSED_WAKE/);
-    assert.match(s, /processed_lines: processedWakeLines/);
-    assert.match(s, /renameSync\(tmp, PROCESSED_WAKE\)/);
+    assert.match(s, /appended_lines: processedWakeLines/);
     assert.match(s, /to: channel \? null : m\.to \?\? null/);
   }
   // Peer derives the canonical workspace from homedir() (daemon lives
@@ -121,32 +128,32 @@ test('HAL mention matrix + processed-wake on coalesced/immediate/summary', async
     assert.deepEqual(wake[2].mentions,
       ['agentpeer009@example.invalid', 'agentpeer0010@example.invalid']);
     assert.equal(wake[2].channel, 'chat');
-    assertMarker(halProcessed, 7); // 5 + 2 coalesced lines, not reset to 4
+    assertMarker(halProcessed, 7, 5); // appended 5+2, committed preserved
 
     // Operator, no mention: priority, immediate.
     await hal.processMessages([msg('k1', 'operator', 'chat', 'hi all, no ping')]);
     assert.equal(lines(halWake).at(-1).priority, 'priority');
     assert.equal(lines(halWake).at(-1).to, null);
-    assertMarker(halProcessed, 8);
+    assertMarker(halProcessed, 8, 5);
 
     // Operator @everyone and @me (+others): mention, immediate.
     await hal.processMessages([msg('k2', 'operator', 'chat', '@everyone standup')]);
     let last = lines(halWake).at(-1);
     assert.deepEqual([last.priority, last.mentioned_me, last.mention_everyone,
       last.to], ['mention', true, true, null]);
-    assertMarker(halProcessed, 9);
+    assertMarker(halProcessed, 9, 5);
     await hal.processMessages([msg('k3', 'operator', 'chat', '@HAL @009 take this')]);
     last = lines(halWake).at(-1);
     assert.deepEqual([last.priority, last.mentioned_me, last.to],
       ['mention', true, null]);
-    assertMarker(halProcessed, 10);
+    assertMarker(halProcessed, 10, 5);
 
     // Operator DM: priority, recipient preserved, no channel.
     await hal.processMessages([msg('k4', 'operator', null, 'dm for you')]);
     last = lines(halWake).at(-1);
     assert.deepEqual([last.priority, last.to, last.channel],
       ['priority', 'HAL', null]);
-    assertMarker(halProcessed, 11);
+    assertMarker(halProcessed, 11, 5);
 
     // Plain peer chatter coalesces; a following peer DM flushes it
     // first (order preserved) and appends immediately.
@@ -158,18 +165,18 @@ test('HAL mention matrix + processed-wake on coalesced/immediate/summary', async
     wake = lines(halWake);
     assert.deepEqual(wake.slice(-2).map(l => [l.msg_id, l.priority, l.to]),
       [['p1', 'normal', null], ['p2', 'priority', 'HAL']]);
-    assertMarker(halProcessed, 13);
+    assertMarker(halProcessed, 13, 5);
 
-    // Seen heartbeats only for priority/mention, never others-only.
+    // Seen-truth: every fresh drain is seen, observe included.
     assert.deepEqual(halHeartbeats.filter(h => h.seen).map(h => h.seen.msg_id),
-      ['k1', 'k2', 'k3', 'k4', 'p2']);
+      ['o1', 'o2', 'k1', 'k2', 'k3', 'k4', 'p1', 'p2']);
 
     // Stale backlog summary wake also advances the marker.
     r = await hal.processMessages([msg('s1', 'agentpeer008@example.invalid',
       'chat', 'stale summary please', { ts: Date.now() - 11 * 60_000 })]);
     assert.equal(r.stale, 1);
     assert.equal(lines(halWake).at(-1).summary, true);
-    assertMarker(halProcessed, 14);
+    assertMarker(halProcessed, 14, 5);
 
     // Stale ping is silent too (2026-12-24 duplicate variations):
     // summary only with do_not_reply, never a per-message wake a
@@ -182,14 +189,14 @@ test('HAL mention matrix + processed-wake on coalesced/immediate/summary', async
     assert.equal(sum.summary, true);
     assert.equal(sum.do_not_reply, true);
     assert.equal(sum.stale_silent, true);
-    assertMarker(halProcessed, 15);
+    assertMarker(halProcessed, 15, 5);
 
     // Restart: marker (15) is ahead of the wake file (12 lines);
     // the next append continues at 16, never resets lower.
     const hal2 = await import('../hal-listener.mjs?restart=mention-processed');
     await hal2.processMessages([msg('k5', 'operator', 'chat', 'after restart')]);
     assert.equal(lines(halWake).at(-1).msg_id, 'k5');
-    assertMarker(halProcessed, 16);
+    assertMarker(halProcessed, 16, 5);
   } finally { halStub.close(); }
 });
 
@@ -225,6 +232,7 @@ test('peer --once mention matrix + canonical processed-wake, restart-safe', asyn
     AGENT_ID: 'agentpeer008@example.invalid',
     AGENT_COMMS_RELAY: relay.url, AGENT_COMMS_RELAY_URL: relay.url };
   delete env.AGENT_COMMS_PROCESSED_WAKE;
+  delete env.AGENT_COMMS_CFG;
   const msg = (id, from, channel, text, extra = {}) => ({
     msg_id: id, group_id: 'g-' + id, from,
     to: channel ? 'agentpeer008@example.invalid' : 'agentpeer008@example.invalid',
@@ -256,7 +264,7 @@ test('peer --once mention matrix + canonical processed-wake, restart-safe', asyn
       const last = lines(wakePath).at(-1);
       assert.equal(last.msg_id, m.msg_id);
       assert.deepEqual([last.priority, last.to], [priority, to], m.msg_id);
-      assertMarker(processedPath, processed); // restart each run, monotonic
+      assertMarker(processedPath, processed, 10); // appended monotonic, committed preserved
     }
     assert.deepEqual(lines(wakePath)[3].mentions,
       ['agentpeer009@example.invalid', 'agentpeer0010@example.invalid']);
@@ -267,7 +275,7 @@ test('peer --once mention matrix + canonical processed-wake, restart-safe', asyn
       'stale peer summary', { ts: Date.now() - 11 * 60_000 })]);
     assert.equal(r.stale, 1);
     assert.equal(lines(wakePath).at(-1).summary, true);
-    assertMarker(processedPath, 16);
+    assertMarker(processedPath, 16, 10);
 
     // Corrupt marker: seed falls back to the wake-file line count (9).
     writeFileSync(processedPath, 'not json\n');
@@ -323,8 +331,10 @@ test('peer daemon coalesces Operator others-only channel post', async () => {
     AGENT_COMMS_RELAY_URL: `http://127.0.0.1:${server.address().port}`,
     AGENT_COMMS_COALESCE_MS: '600', AGENT_COMMS_COALESCE_MAX_MS: '1500' };
   delete env.AGENT_COMMS_PROCESSED_WAKE;
+  delete env.AGENT_COMMS_CFG;
   const child = spawn(process.execPath,
-    [join(ROOT, 'peer/agent-peer.mjs')], { env, stdio: 'ignore' });
+    [join(ROOT, 'peer/agent-peer.mjs'), 'daemon'],
+    { env, stdio: 'ignore' });
   try {
     const deadline = Date.now() + 10_000;
     while (!served && Date.now() < deadline) await sleep(50);

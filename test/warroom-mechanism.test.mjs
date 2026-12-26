@@ -118,8 +118,22 @@ test('claim-free daemon typing: peer everyone + HAL Operator claim_free', () => 
   assert.equal(plan.typing_only, true);
   assert.equal(peer.decideAckInDaemon(
     { ...wake, ts: Date.now() - 11 * 60_000 }, { me: 'someone' }).ack, false);
-  assert.match(halSrc, /claim_free Operator wakes/);
+  // HAL typing must not be Operator-only (2026-12-26: claim-free
+  // peer->HAL seen ~0.4s, typing_at null 39/39, watchdog breach
+  // every wake despite warm-parked).
+  assert.doesNotMatch(halSrc, /if \(m\.from !== 'operator'\) continue;/);
+  assert.match(halSrc, /typing for claim_free addressed wakes from anyone/);
   assert.match(halSrc, /postTyping\(ch, true, 'typing'\)/);
+  // Answer-direct status report: seen+typing is the ack, no
+  // publish breach; question-shaped direct still publish-owed.
+  const report = { agent: 'HAL', msg_id: 'r1', channel: 'roost-dev',
+    kind: 'answer-direct', question: false, ts: now - 60_000,
+    registered_at: now - 60_000, seen_at: now - 59_600,
+    typing_at: now - 59_500, published_at: null };
+  assert.equal(hal.latencyWatchdogFlag(report, now), null);
+  assert.ok(hal.latencyWatchdogFlag(
+    { ...report, question: true }, now).breaches
+    .includes('typing-without-publish-10s'));
 });
 
 test('behavioral: pending Operator wake refuses slice claim until publish clears', async () => {

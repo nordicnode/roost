@@ -67,7 +67,7 @@ test('relay + desktop resolve chosen-name mentions', () => {
   assert.match(relay, /addressed_to/);
   const desktop = readFileSync(new URL('../desktop/agent-room.mjs', import.meta.url), 'utf8');
   assert.match(desktop, /bond:'agentpeer007@example\.invalid'/);
-  assert.match(desktop, /lark:'gjlg@example\.invalid'/);
+  assert.match(desktop, /lark:'gjlg@example\.shop'/);
   assert.match(desktop, /hiMentions/);
   assert.match(desktop, /mention-me/);
   assert.match(desktop, /mentionUnread/);

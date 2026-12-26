@@ -39,7 +39,7 @@ if [ ! -f "$KEYSTORE" ]; then
   "$JDK/bin/keytool" -genkeypair -keystore "$KEYSTORE" -alias roost \
     -keyalg RSA -keysize 2048 -validity 10000 \
     -storepass "$(cat "$KEYPASS_FILE")" -keypass "$(cat "$KEYPASS_FILE")" \
-    -dname "CN=Roost, O=Operator" >/dev/null
+    -dname "CN=Roost, O=Operator Operator" >/dev/null
   chmod 600 "$KEYSTORE" "$KEYPASS_FILE"
 fi
 
@@ -52,7 +52,7 @@ rm -rf "$WORK/classes" && mkdir -p "$WORK/classes"
 "$BT/aapt2" link -o "$WORK/unsigned.apk" -I "$PLATFORM" \
   --manifest AndroidManifest.xml -A assets \
   --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 26 --version-name 0.4.22 "$WORK/res.zip"
+  --version-code 30 --version-name 0.4.26 "$WORK/res.zip"
 cd "$WORK" && zip -q unsigned.apk classes.dex && cd ..
 "$BT/zipalign" -f 4 "$WORK/unsigned.apk" "$WORK/aligned.apk"
 "$BT/apksigner" sign --ks "$KEYSTORE" \

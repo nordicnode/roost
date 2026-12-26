@@ -180,6 +180,18 @@ test('push-patch refusals: out-of-scope rollback, bad fence, identity', () => {
     fenceToken: c.json.fence_token,
     patch: patchFor('src/.env', 'TOKEN=x'), message: 's' });
   assert.equal(sec.status, 403);
+  // 422 names the exact forge base/head/main so a canonical-base
+  // patch (Muse team-modes) is diagnosable, not a bare refusal.
+  const stale = forge.pushPatch({ jobId: 'job-guard', agent: 'Nord',
+    epoch: 1, fenceToken: c.json.fence_token,
+    patch: ['diff --git a/README.md b/README.md', '--- a/README.md',
+      '+++ b/README.md', '@@ -1 +1 @@', '-no such line', '+changed', '']
+      .join('\n'), message: 'stale base' });
+  assert.equal(stale.status, 422);
+  assert.match(stale.json.error, /canonical\/shared copies move independently/);
+  assert.ok(stale.json.base_sha && stale.json.head_sha
+    && stale.json.main_sha);
+  assert.deepEqual(stale.json.patch_files, ['README.md']);
   assert.equal(execFileSync('git', ['-C', wt, 'status', '--porcelain'],
     { encoding: 'utf8' }).trim(), '');
 });

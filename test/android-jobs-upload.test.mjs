@@ -9,12 +9,12 @@ import fs from 'node:fs';
 const html = fs.readFileSync(
   new URL('../android/assets/index.html', import.meta.url), 'utf8');
 
-test('jobs tab wired: nav, poll, filter, P5 badge label', () => {
-  assert.ok(html.includes('<button data-tab="jobs">Jobs</button>'));
+test('jobs wired: Work/More card, poll, filter, needs badge', () => {
+  assert.ok(html.includes('data-goto="jobs"')); // Work/More card
   assert.ok(html.includes("apiJson('/jobs?agent=operator')"));
   assert.ok(html.includes("tab === 'jobs'"));
-  assert.ok(html.includes("jobs: 'Jobs'"));
-  assert.ok(html.includes("Number(j.priority) >= 5"));
+  assert.ok(html.includes("work: 'Work'"));
+  assert.ok(html.includes("needsN")); // Work badge = needs-me
   assert.ok(html.includes('pollJobs().then(render)'));
   assert.ok(html.includes('}, 60000);'));
 });
@@ -39,8 +39,10 @@ test('jobsHtml escapes titles and shows upload above error', () => {
   const end = html.indexOf('function render() {', start);
   const src = html.slice(start, end);
   const fn = new Function('esc', 'displayName', 'apiJson', 'render',
-    src + '; return { jobsHtml, set: (l, e) => { jobsList = l; jobsError = e; } };')(
-    esc, x => String(x).split('@')[0], async () => ({ jobs: [] }), () => {});
+    'singleFlight',
+    src + '; return { jobsHtml, set: (l, e) => { jobsList = l; jobsError = e; jobsFilter = "all"; } };')(
+    esc, x => String(x).split('@')[0], async () => ({ jobs: [] }), () => {},
+    f => f);
   fn.set([{ id: 'job-a', title: '<b>Alpha</b>', priority: 5,
     state: 'open', assignee: null }], '');
   const out = fn.jobsHtml();

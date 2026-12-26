@@ -33,7 +33,7 @@ const lifecycleFile = home =>
 test('peer daemon logs daemon.start and daemon.stop with reason', async () => {
   const home = mkdtempSync(join(tmpdir(), 'lifecycle-peer-'));
   const file = lifecycleFile(home);
-  const child = spawn(process.execPath, [join(ROOT, 'peer/agent-peer.mjs')],
+  const child = spawn(process.execPath, [join(ROOT, 'peer/agent-peer.mjs'), 'daemon'],
     { env: envFor(home), stdio: 'ignore' });
   try {
     const start = await waitFor(

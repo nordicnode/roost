@@ -9,6 +9,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { desktopVersion } from './helpers/hygiene.mjs';
 
 const desktop = readFileSync(
   new URL('../desktop/agent-room.mjs', import.meta.url), 'utf8');
@@ -29,7 +30,7 @@ const { relayWsUrl } = extract(
 test('syntax clean, build stamp at roost-75', () => {
   execFileSync(process.execPath,
     ['--check', new URL('../desktop/agent-room.mjs', import.meta.url).pathname]);
-  assert.match(desktop, /UI_VERSION = '2026-12-25-roost-81'/);
+  assert.ok(desktop.includes(`UI_VERSION = '${desktopVersion()}'`));
 });
 
 test('backlog poll path is ack=1 (non-destructive), agent encoded', () => {
@@ -146,10 +147,15 @@ test('wiring: poll ack=1 -> ingest (save inside) -> ack exact ids', () => {
   // Ingest still saves durably when fresh messages land, and marks
   // dirty on push so a failed save blocks the ack (flush-or-no-ack).
   assert.match(desktop, /fresh\.push\(m\); state\.messages\.push\(m\); stateDirty = true;/);
-  assert.match(desktop, /if \(fresh\.length\) \{\n    save\(\);/);
+  assert.match(desktop, /if \(fresh\.length\) \{\n    pruneStateMessages\(\);\n    save\(\);/);
   assert.match(desktop, /stateDirty = false; \};/);
   // Seen-set dedupe absorbs redelivery after a failed ack.
-  assert.match(desktop, /if \(!m\?\.msg_id \|\| seen\.has\(m\.msg_id\)\) continue;/);
+  assert.match(desktop, /const candidates = \(messages \|\| \[\]\)\.filter\(m => m\?\.msg_id && !seen\.has\(m\.msg_id\)\);/);
+  // roost-104 CPU root fix: all-seen batches do zero dedupe work and
+  // shown keys are incremental, never rebuilt per batch.
+  assert.match(desktop, /if \(!candidates\.length\) return \[\];/);
+  assert.match(desktop, /let shownKeysCache = null;/);
+  assert.doesNotMatch(desktop, /const shownKeys = new Map\(\);\n  for \(const m of dedupeForDisplay\(state\.messages\)\)\n    for \(const \{ key \} of dedupeKeys\(m\)\) shownKeys\.set/);
 });
 
 test('wiring: WS frames acked after ingest; activity never acked', () => {

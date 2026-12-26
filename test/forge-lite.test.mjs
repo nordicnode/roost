@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createForge, globMatch } from '../pc-relay/forge-lite.mjs';
+import { sshKeygenSkip } from './helpers/hygiene.mjs';
 
 const git = (args, cwd) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
 function setup() {
@@ -32,7 +33,7 @@ test('glob scopes', () => {
   assert.equal(globMatch('src/*.mjs', 'src/a/b.mjs'), false);
   assert.equal(globMatch('docs/x.md', 'docs/x.md'), true);
 });
-test('forge-lite end to end: claim, signed in-scope, review, land, cleanup', () => {
+test('forge-lite end to end: claim, signed in-scope, review, land, cleanup', { skip: sshKeygenSkip }, () => {
   const { forge, key } = setup();
   const c = forge.claim({ jobId: 'job-feature', agent: 'Bond', scopes: ['src/**'], epoch: 3 });
   assert.equal(c.status, 201, JSON.stringify(c.json));
@@ -49,7 +50,7 @@ test('forge-lite end to end: claim, signed in-scope, review, land, cleanup', () 
   assert.equal(forge.cleanup({ jobId: 'job-feature' }).json.ok, true);
   assert.equal(forge.status().json.entries[0].state, 'landed');
 });
-test('refusals: out of scope, unsigned, stale epoch, direct main, secret', () => {
+test('refusals: out of scope, unsigned, stale epoch, direct main, secret', { skip: sshKeygenSkip }, () => {
   const { forge, key } = setup();
   let c = forge.claim({ jobId: 'job-a', agent: 'Bond', scopes: ['src/**'], epoch: 1 });
   commit(c.json.worktree_path, key, { 'etc/evil.txt': 'x\n' }, 'out');
@@ -65,7 +66,7 @@ test('refusals: out of scope, unsigned, stale epoch, direct main, secret', () =>
   assert.equal(forge.submit({ jobId: 'job-c', agent: 'Ten', epoch: 1, fenceToken: c.json.fence_token }).status, 403);
   assert.equal(forge.claim({ jobId: 'job-d', agent: 'Ten', scopes: ['**'], epoch: 1 }).status, 400);
 });
-test('conflict refused, format-patch lane', () => {
+test('conflict refused, format-patch lane', { skip: sshKeygenSkip }, () => {
   const { forge, key } = setup();
   const a = forge.claim({ jobId: 'job-one', agent: 'Bond', scopes: ['src/**'], epoch: 1 });
   const b = forge.claim({ jobId: 'job-two', agent: 'Nord', scopes: ['src/**'], epoch: 1 });

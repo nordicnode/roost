@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { createRelay, parseConfig } from '../pc-relay/relay.mjs';
 import { pdfText, extractJobs } from '../pc-relay/job-ingest.mjs';
 import zlib from 'node:zlib';
+import { jobSeedFixturePath } from './helpers/hygiene.mjs';
 
 const dirs = [];
 after(() => dirs.forEach(d => rmSync(d, { recursive: true, force: true })));
@@ -27,6 +28,7 @@ async function start() {
     dataDir: join(dir, 'data'), token: 'shared-0123456789abcdef',
     agentTokensFile: tokensFile, requireAgentTokens: true,
     roster: ['operator', 'HAL', 'bond', 'nord'],
+    jobsSeedPath: jobSeedFixturePath(), // committed fixture, not live seed
     desktopHealthUrl: 'off', log: () => {} });
   const relay = createRelay(cfg);
   const addr = await relay.listen();
@@ -52,15 +54,28 @@ test('idle peer nudged once, zero-occupancy busy peer nudged too, throttle dedup
       body: { agent: 'bond', key: 'slice-parked-local-self-bond',
         channel: 'roost-dev', ttl_ms: 1800000 } });
     const r1 = relay.notifyJobsAwareness('test');
-    assert.ok(r1.p5 > 0, `seed has open P5s, got ${r1.p5}`);
-    // Occupancy rule: nord holds a slice but 0 board jobs, so nudged too.
-    assert.deepEqual([...r1.nudged].sort(), ['bond', 'nord']);
+    assert.ok(r1.p5 > 0, `fixture seed has open P5s, got ${r1.p5}`);
+    // Enforcement auto-assigns both peers to the 3/3 cap during
+    // the scan; the parked (idle) bond still gets the board
+    // nudge, busy nord gets assignment DMs instead.
+    assert.deepEqual([...r1.nudged].sort(), ['bond']);
+    assert.equal(r1.occupancy.bond, 3);
+    assert.equal(r1.occupancy.nord, 3);
     const backlog = relay.state.backlog.bond ?? [];
     const nudge = backlog.find(m => m.payload?.jobs_nudge);
     assert.ok(nudge, 'bond backlog carries jobs_nudge DM');
-    assert.match(nudge.payload.text, /Job board occupancy: you hold 0 in_progress jobs/);
-    assert.ok((relay.state.backlog.nord ?? [])
-      .some(m => m.payload?.jobs_nudge?.occupancy_zero));
+    // D8: system identity (never a HAL DM), CLI verbs, local time.
+    assert.equal(nudge.from, 'system');
+    assert.equal(nudge.from_name, 'Roost system');
+    assert.match(nudge.payload.text, /as of .* PT/);
+    assert.match(nudge.payload.text, /job-pull --project/);
+    assert.doesNotMatch(nudge.payload.text, /POST \/jobs\/pull/);
+    assert.doesNotMatch(nudge.payload.text,
+      /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/);
+    const nordDm = (relay.state.backlog.nord ?? [])
+      .find(m => m.payload?.jobs_enforcement);
+    assert.ok(nordDm, 'nord backlog carries enforcement DM');
+    assert.equal(nordDm.from, 'system');
     // Throttle: immediate rescan nudges nobody again.
     assert.deepEqual(relay.notifyJobsAwareness('test').nudged, []);
   } finally { await relay.close(); }

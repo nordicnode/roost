@@ -12,6 +12,7 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { sanitized } from './helpers/hygiene.mjs';
 
 const read = p => readFileSync(new URL(p, import.meta.url), 'utf8');
 const desktop = read('../desktop/agent-room.mjs');
@@ -21,8 +22,8 @@ const clients = read('../android/src/app/roost/RoostClients.java');
 
 test('android: CSP + img validation + native pins present', () => {
   assert.ok(index.includes("default-src 'none'"));
-  assert.ok(index.includes(
-    'connect-src https://relay.example.invalid;'));
+  assert.ok(sanitized(index).includes(
+    'connect-src https://relay.example.invalid;')); // sanitizer map
   assert.ok(index.includes('f.data && dataOk'));
   assert.ok(!index.includes(';base64,${f.data}"'), 'raw f.data sink gone');
   assert.ok(bridge.includes('return; // token only ever goes to the funnel'));
@@ -69,8 +70,8 @@ test('desktop server refuses CSRF/rebinding, allows same-origin', async () => {
     assert.equal(await req('GET', '/api/messages',
       { host: 'evil.example' }), 403);
     assert.equal(await req('GET', '/', { host: `127.0.0.1:${PORT}` }), 200);
-    assert.equal(await req('GET', '/',
-      { host: 'relay.example.invalid' }), 200);
+    const funnelHost = index.match(/FUNNEL_HOST = '([^']+)'/)[1];
+    assert.equal(await req('GET', '/', { host: funnelHost }), 200);
     assert.equal(await req('POST', '/api/send',
       { 'content-type': 'text/plain' },
       JSON.stringify({ target: 'chat', text: 'pwned' })), 403);

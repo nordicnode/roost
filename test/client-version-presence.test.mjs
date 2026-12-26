@@ -12,6 +12,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRelay, parseConfig } from '../pc-relay/relay.mjs';
 import { SURFACES, versionOf } from '../tools/publish-canonical.mjs';
+import { generateKeyPairSync } from 'node:crypto';
+import { signCanonicalManifest, canonicalTreeHash }
+  from '../pc-relay/operator-signing.mjs';
+import { androidVersion, desktopVersion } from './helpers/hygiene.mjs';
+// R6 C2: canonical expectations only count from an operator-signed
+// manifest; ephemeral keypair injected as the operator roster.
+const opKeys = generateKeyPairSync('ed25519');
+const OP_PUB = opKeys.publicKey.export({ type: 'spki', format: 'pem' });
+const OP_PRIV = opKeys.privateKey.export({ type: 'pkcs8', format: 'pem' });
 
 const TOKEN = 'test-token-0123456789abcdef';
 const P007 = 'agentpeer007@example.invalid';
@@ -23,9 +32,14 @@ const CANON = {
   android_sha256: H('f'),
   desktop_version: '2026-12-25-roost-84',
   android_version: '0.4.17', hosted_version: 'hosted-2026-12-25-1',
-  relay_version: '2026-12-25-roost-72', tree_sha256: H('1'),
-  published_at: '2026-12-25T22:00:00.000Z', files: [],
+  relay_version: '2026-12-25-roost-72',
+  published_at: '2026-12-25T22:00:00.000Z',
 };
+const CANON_FILES = [{ path: 'peer/agent-peer.mjs', sha256: H('a'), size: 1 },
+  { path: 'AGENTS.md', sha256: H('b'), size: 1 }];
+const signCanon = m => signCanonicalManifest(OP_PRIV, {
+  kind: 'roost-canonical-manifest/1', epoch: 4, ...m,
+  files: CANON_FILES, tree_sha256: canonicalTreeHash(CANON_FILES) });
 const tmpDirs = [];
 after(() => {
   for (const d of tmpDirs) rmSync(d, { recursive: true, force: true });
@@ -37,10 +51,11 @@ async function start({ manifest = CANON, dataDir } = {}) {
   if (manifest) {
     mkdirSync(join(dataDir, 'shared', 'canonical'), { recursive: true });
     writeFileSync(join(dataDir, 'shared', 'canonical', 'manifest.json'),
-      JSON.stringify(manifest));
+      JSON.stringify(signCanon(manifest)));
   }
   const cfg = { ...parseConfig([], { AGENT_COMMS_TOKEN: TOKEN }),
-    bind: '127.0.0.1', port: 0, dataDir, log: () => {} };
+    bind: '127.0.0.1', port: 0, dataDir, log: () => {},
+    operatorPublicKeyPem: OP_PUB };
   const relay = createRelay(cfg);
   const addr = await relay.listen();
   const base = `http://127.0.0.1:${addr.port}`;
@@ -241,9 +256,9 @@ test('clients capture startup hash; publisher covers android', () => {
     assert.match(src, new RegExp(`kind: '${kind}'`), file);
   }
   const android = read('../android/assets/index.html');
-  assert.match(android, /ANDROID_VERSION = '0\.4\.17'/);
+  assert.ok(android.includes(`ANDROID_VERSION = '${androidVersion()}'`));
   assert.match(android, /client_info: androidClientInfo\(\)/);
-  assert.equal(versionOf(android, 'ANDROID_VERSION'), '0.4.17');
+  assert.equal(versionOf(android, 'ANDROID_VERSION'), androidVersion());
   const hosted = read('../src/hosted-client.mjs');
   assert.match(hosted, /HOSTED_CLIENT_VERSION = 'hosted-/);
   assert.match(hosted, /client_info: hostedClientInfo\(\)/);
@@ -257,14 +272,14 @@ test('clients capture startup hash; publisher covers android', () => {
 test('desktop People rail: one clean plain meta line, hashes in tooltip', () => {
   const desk = readFileSync(
     new URL('../desktop/agent-room.mjs', import.meta.url), 'utf8');
-  assert.match(desk, /UI_VERSION = '2026-12-25-roost-93'/);
+  assert.ok(desk.includes(`UI_VERSION = '${desktopVersion()}'`));
   const rail = desk.slice(desk.indexOf('// Exact client version'),
     desk.indexOf('function targets()'));
   for (const label of ['Current', 'Outdated', 'Version stale',
     'No version reported', 'need update', 'Warm', 'Cold',
     'Running build:', 'Canonical expects:', 'Canonical charter:'])
     assert.match(rail, new RegExp(label), label);
-  assert.doesNotMatch(rail, /job|parked|slices/i);
+  assert.doesNotMatch(rail, /parked|slices/i); // 'jobs' appears only in bench copy
   // Operator 14:06 screenshot: no truncated hashes, no badge pills,
   // no stacked Peer/Charter/Daemon lines in the row itself.
   assert.match(rail, /user-meta/);

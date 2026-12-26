@@ -4,6 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { androidVersion, androidBuildVersion } from './helpers/hygiene.mjs';
 
 const html = readFileSync(
   new URL('../android/assets/index.html', import.meta.url), 'utf8');
@@ -25,8 +26,8 @@ function helpers() {
 }
 
 test('version everywhere (0.4.9 fold on top)', () => {
-  assert.match(html, /<span class="ver">0\.4\.9<\/span>/);
-  assert.match(build, /--version-code 13 --version-name 0\.4\.9/);
+  assert.ok(html.includes(`id="app-ver">${androidVersion()}<`));
+  assert.ok(build.includes(`--version-name ${androidBuildVersion()}`));
 });
 
 test('Bond reader: summary, sections, section_key stable', () => {

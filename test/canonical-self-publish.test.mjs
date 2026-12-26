@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRelay, parseConfig } from '../pc-relay/relay.mjs';
+import { desktopVersion } from './helpers/hygiene.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const sha = p => createHash('sha256').update(readFileSync(p)).digest('hex');
@@ -56,5 +57,5 @@ test('desktop boot self-publish is wired with CAS', () => {
   assert.match(desk, /canonical self-publish/);
   assert.match(desk, /desktop\/agent-room\.mjs/);
   assert.match(desk, /if-match/);
-  assert.match(desk, /UI_VERSION = '2026-12-25-roost-93'/);
+  assert.ok(desk.includes(`UI_VERSION = '${desktopVersion()}'`));
 });

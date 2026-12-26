@@ -9,11 +9,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { desktopVersion } from './helpers/hygiene.mjs';
 
 const desk = readFileSync(new URL('../desktop/agent-room.mjs', import.meta.url), 'utf8');
 
 test('syntax pin roost-79, exact-id deep link wired, never stranded', () => {
-  assert.match(desk, /UI_VERSION = '2026-12-25-roost-81'/);
+  assert.ok(desk.includes(`UI_VERSION = '${desktopVersion()}'`));
   assert.match(desk, /jobId:id/);
   assert.match(desk, /query:'',who:'',source:'',minPriority:1/);
   assert.doesNotMatch(desk, /query:j\?j\.title:id/);

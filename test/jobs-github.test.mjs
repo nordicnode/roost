@@ -15,7 +15,7 @@ const issue = (n, extra = {}) => ({ title: `Issue ${n}`, detail: 'body',
     state: 'open', ...extra } });
 
 test('normalizeExternal validates + derives id/url', () => {
-  const e = normalizeExternal({ repo: 'Agentpeer/Roost', kind: 'pr', number: 7 });
+  const e = normalizeExternal({ repo: 'agentpeer/Roost', kind: 'pr', number: 7 });
   assert.equal(e.external_id, 'github:agentpeer/roost:pr:7');
   assert.equal(e.url, 'https://github.com/agentpeer/roost/pull/7');
   assert.throws(() => normalizeExternal({ repo: 'x', number: 1 }), /owner\/name/);
@@ -59,13 +59,14 @@ test('sync close-on-merge / not_planned / reopen, no clobber claim', () => {
   const jobs = a.handle('GET', '/jobs', 'HAL', {}, {}).json.jobs;
   const iss = jobs.find(j => j.external.number === 1);
   a.handle('POST', `/jobs/${iss.id}/claim`, 'agentpeer007@example.invalid', {});
-  // open re-sync with new title must not steal/release the claim
+  // open re-sync with new title must not steal/release the claim,
+  // and external text must not rewrite claimed work (R6 quarantine)
   a.handle('POST', '/jobs/github-sync', 'HAL',
     { items: [{ ...issue(1), title: 'Issue 1 renamed' }] });
   let j = a.handle('GET', `/jobs/${iss.id}`, 'HAL', {}, {}).json.job;
   assert.equal(j.state, 'in_progress');
   assert.equal(j.assignee, 'agentpeer007@example.invalid');
-  assert.equal(j.title, 'Issue 1 renamed');
+  assert.equal(j.title, 'Issue 1');
   // merge closes PR job; not_planned wontfix; reopen revives
   let r = a.handle('POST', '/jobs/github-sync', 'HAL', { items: [
     { title: 'PR', external: { repo: 'agentpeer/roost', kind: 'pr',
@@ -117,6 +118,7 @@ test('export request -> HAL approve only, linked refused', () => {
 test('pure module: normalize, rollups, plan, export marker', () => {
   const item = syncItemFromGitHub('agentpeer/roost',
     { number: 3, title: 'T', body: 'B', state: 'open',
+      author_association: 'COLLABORATOR', user: { login: 'agentpeer' },
       html_url: 'https://github.com/agentpeer/roost/pull/3',
       pull_request: {}, labels: [{ name: 'P5' }] },
     { checks: [{ status: 'completed', conclusion: 'failure' }],

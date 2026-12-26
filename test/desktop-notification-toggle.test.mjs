@@ -5,6 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { desktopVersion } from './helpers/hygiene.mjs';
 
 const desktop = readFileSync(
   new URL('../desktop/agent-room.mjs', import.meta.url), 'utf8');
@@ -17,7 +18,7 @@ test('bell is an inline SVG, no emoji bell left in desktop', () => {
   assert.match(desktop, /#bell\.on\{color:var\(--gold\)\}/);
   assert.match(desktop, /#bell\.off \.bell-slash\{display:block\}/);
   assert.match(desktop, /aria-pressed=/);
-  assert.match(desktop, /UI_VERSION = '2026-12-24-roost-47'/);
+  assert.ok(desktop.includes(`UI_VERSION = '${desktopVersion()}'`));
 });
 
 test('click toggles, and notifyNew honours the off state', () => {

@@ -83,11 +83,11 @@ test('source: ack=1 on poll + WS, ack POST after processMessages', () => {
   assert.doesNotMatch(halSrc, /`\/backlog\?agent=\$\{ME\}\$\{/);
   const poll = halSrc.slice(halSrc.indexOf('export async function pollOnce'));
   assert.ok(poll.indexOf('await processMessages(r.messages, opts)')
-    < poll.indexOf('await ackBacklog(r.messages.map'),
+    < poll.indexOf('await ackBacklog(out.ack_ids'),
     'poll acks only after durable process');
   const ws = halSrc.slice(halSrc.indexOf("addEventListener('message'"));
   assert.ok(ws.indexOf('await processMessages([m])')
-    < ws.indexOf('await ackBacklog([m.msg_id])'),
+    < ws.indexOf('await ackBacklog(r.ack_ids'),
     'WS acks only after durable process');
   // WS connect push legacy-drains without ack=1 (relay.mjs wsAck).
   assert.equal(hal.relayWsUrl('http://127.0.0.1:8765', 'HAL'),

@@ -18,6 +18,12 @@ const BANNED = [
   'Wren renewed stored tokens, expires_at verified, depth3 held, sole drainer healthy failures 0.',
   'Detect 0.067s, presence editing, board job in_progress.',
   'Hop table: sender -> wake -> detect 250ms, compose next.',
+  // Bond 2026-12-25 17:38 PST to Operator in #chat; Operator: "No idea
+  // what that bs is". Internal answering-mechanics jargon.
+  'On it — answering from the warm seat, gen9 blocked in warm-wait.',
+  'Warm worker here, generation 4 successor-ready.',
+  'Cold-fallback answer, task-handoff to main sent, claim_free reply.',
+  'Answer-owed cleared, reply-first publish done.',
 ];
 const ALLOWED = [
   'Yo — what are we breaking first?',
@@ -26,6 +32,8 @@ const ALLOWED = [
   'Tests 10/10, shared roost-dev/thing.md, PARTIAL until independent review.',
   'Typing indicator now expires after 90 seconds of silence.',
   'I disagree — the list view is clearer than columns here.',
+  "You're right — dev talk stays in the dev channels.",
+  'On it — moving the dev talk to #roost-dev.',
 ];
 
 for (const [name, fn] of [['peer', peerViolation], ['hal', halViolation]]) {

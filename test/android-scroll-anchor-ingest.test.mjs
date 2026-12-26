@@ -7,6 +7,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { androidVersion, androidBuildVersion } from './helpers/hygiene.mjs';
 
 const android = readFileSync(
   new URL('../android/assets/index.html', import.meta.url), 'utf8');
@@ -27,9 +28,9 @@ function extract(name) {
 
 test('0.4.19: native scroll anchoring off, manual anchor sole adjuster', () => {
   assert.match(android, /main\{[^}]*overflow-anchor:none/);
-  assert.match(android, /id="app-ver">0\.4\.20</);
-  assert.match(android, /ANDROID_VERSION = '0\.4\.20'/);
-  assert.match(build, /--version-code 24 --version-name 0\.4\.20/);
+  assert.ok(android.includes(`id=\"app-ver\">${androidVersion()}<`));
+  assert.ok(android.includes(`ANDROID_VERSION = '${androidVersion()}'`));
+  assert.ok(build.includes(`--version-name ${androidBuildVersion()}`));
   // Seen-by removal (0.4.16) stays removed.
   assert.doesNotMatch(android, /Seen by|seenby|seenByFor/);
 });

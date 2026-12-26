@@ -123,13 +123,22 @@ test('forge done gate: branch without landed_sha cannot close', () => {
     { note: 'shipped honestly' });
   assert.equal(denied.status, 409);
   assert.match(denied.json.error, /forge gate/);
+  // R6-D: forge/kind are server-owned — a client PATCH minting a
+  // landed_sha must not walk through the gate (it used to).
   const patch = api.handle('PATCH', '/jobs/job-g', 'bond',
     { forge: { branch: 'agents/bond/g', state: 'landed',
       landed_sha: 'ccc', files: ['x.mjs'] }, kind: 'code' });
-  assert.equal(patch.status, 200, JSON.stringify(patch.json));
-  const done = api.handle('POST', '/jobs/job-g/done', 'bond',
-    { note: 'landed ccc' });
+  assert.equal(patch.status, 403, JSON.stringify(patch.json));
+  assert.match(patch.json.error, /server-owned/);
+  assert.equal(api.handle('POST', '/jobs/job-g/done', 'bond',
+    { note: 'landed ccc' }).status, 409);
+  // Internal forgeSync with a real landed_sha still closes it.
+  const done = api.forgeSync('bond', 'job-g', { done: true,
+    forge: { branch: 'agents/bond/g', state: 'landed',
+      landed_sha: 'ccc', files: ['x.mjs'] },
+    note: 'landed via forge' });
   assert.equal(done.status, 200, JSON.stringify(done.json));
+  assert.equal(done.json.job.state, 'done');
 });
 
 test('pure policy: triage after repeated expiries, landing, movement', () => {

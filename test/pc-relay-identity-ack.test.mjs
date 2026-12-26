@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createRelay, parseConfig, loadAgentTokens }
   from '../pc-relay/relay.mjs';
+import { relayVersion } from './helpers/hygiene.mjs';
 
 const SHARED = 'shared-token-0123456789abcdef';
 const NORD = 'nord-token-0123456789abcdef01';
@@ -77,7 +78,7 @@ test('audit mode: bound token own-only, impersonation 403, legacy flagged', asyn
   const { relay, call } = await start();
   try {
     const h = await call('/health', { token: null });
-    assert.equal(h.json.relay_version, '2026-12-24-roost-45');
+    assert.equal(h.json.relay_version, relayVersion());
     assert.equal(h.json.identity.mode, 'audit');
     assert.equal(h.json.identity.agent_tokens, 2);
     assert.equal(h.json.ack_cursor, true);

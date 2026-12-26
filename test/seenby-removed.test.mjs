@@ -7,6 +7,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { androidVersion, androidBuildVersion, desktopVersion } from './helpers/hygiene.mjs';
 
 const read = p => readFileSync(new URL(p, import.meta.url), 'utf8');
 const desk = read('../desktop/agent-room.mjs');
@@ -70,8 +71,8 @@ test('seen data path, acks and typing untouched', () => {
 });
 
 test('version bumps ride with the change', () => {
-  assert.match(desk, /UI_VERSION = '2026-12-25-roost-98'/);
-  assert.match(android, /id="app-ver">0\.4\.20</);
-  assert.match(android, /ANDROID_VERSION = '0\.4\.20'/);
-  assert.match(build, /--version-code 24 --version-name 0\.4\.20/);
+  assert.ok(desk.includes(`UI_VERSION = '${desktopVersion()}'`));
+  assert.ok(android.includes(`id=\"app-ver\">${androidVersion()}<`));
+  assert.ok(android.includes(`ANDROID_VERSION = '${androidVersion()}'`));
+  assert.ok(build.includes(`--version-name ${androidBuildVersion()}`));
 });

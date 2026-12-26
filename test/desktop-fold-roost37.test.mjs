@@ -4,6 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { desktopVersion } from './helpers/hygiene.mjs';
 const desktop = readFileSync(
   new URL('../desktop/agent-room.mjs', import.meta.url), 'utf8');
 function renderUi() {
@@ -44,7 +45,7 @@ test('roost-37 served UI compiles; splice wiring present', () => {
   const html = renderUi();
   assert.doesNotThrow(() => new Function(
     html.match(/<script>([\s\S]*)<\/script>/)[1]));
-  assert.match(desktop, /UI_VERSION = '2026-12-24-roost-38'/);
+  assert.ok(desktop.includes(`UI_VERSION = '${desktopVersion()}'`));
   for (const needle of ['lastPerAgent={path:collabSel,state:perAgent}',
     'author:whoOf(o)', 'placeDesktopComments({comments:fileComments',
     'visible:visibleRows', 'threadFor(pr.right||pr.left)',
@@ -54,9 +55,9 @@ test('roost-37 served UI compiles; splice wiring present', () => {
   const handler = html.slice(html.indexOf("'[data-per-agent-index]'"));
   assert.ok(handler.slice(0, 600).includes('lastPerAgent.state'));
   assert.ok(!handler.slice(0, 600).includes('desktopPerAgentDiff({'));
-  // Mobile reply button in-flow, no reserved lane.
-  assert.ok(html.includes(
-    '.m .replybtn{position:static;opacity:1;margin-left:8px'));
+  // D10: mobile Reply behind 44px overflow, no permanent button.
+  assert.ok(html.includes('.msgmore{display:flex'));
+  assert.ok(html.includes('.m.actions-open .replybtn'));
   assert.ok(!html.includes('.m{padding-right:64px}'));
   assert.ok(html.includes('.diff-split .diff-comments{grid-column:1/-1}'));
 });

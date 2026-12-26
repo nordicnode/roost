@@ -8,6 +8,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { desktopVersion } from './helpers/hygiene.mjs';
 
 const desk = readFileSync(
   new URL('../desktop/agent-room.mjs', import.meta.url), 'utf8');
@@ -24,8 +25,8 @@ const entry = (state, extra = {}) => ({
   state, created_at: now - 3600e3, updated_at: now - 60e3, ...extra });
 
 test('roost-89: Forge is a full-page main view', () => {
-  assert.match(desk, /UI_VERSION = '2026-12-25-roost-98'/);
-  assert.match(desk, /item\('jobs'\)\+item\('forge'\)/);
+  assert.ok(desk.includes(`UI_VERSION = '${desktopVersion()}'`));
+  assert.match(desk, /item\('work'\)/); // PR-7 Work nav; #forge deep link stays
   assert.match(desk, /target==='forge'/);
   assert.match(desk, /id=forge-body/);
   assert.match(desk, /function renderForgePage\(/);
@@ -35,18 +36,24 @@ test('roost-89: Forge is a full-page main view', () => {
   assert.ok(desk.indexOf('forgeRefreshing=false') < desk.indexOf('Boot deep-link'), 'forge state before boot');
   assert.match(desk, /Open Forge page/);
   // Composer hidden, poll does not rebuild the page under Operator.
-  assert.match(desk, /\['collab','activity','mentions','jobs','forge','research'\]\.includes\(target\)/);
-  assert.match(desk, /if\(target==='jobs'\|\|target==='forge'\|\|target==='research'\)\{/);
+  assert.match(desk, /\['work','collab','activity','mentions','jobs','forge','research'\]\.includes\(target\)/);
+  assert.match(desk, /if\(target==='work'\|\|target==='jobs'\|\|target==='forge'\|\|target==='research'\)\{/);
 });
 
 test('plain states say what blocks next', () => {
   assert.equal(forgePlainState(entry('claimed'), [], now).label, 'Working');
   assert.match(forgePlainState(entry('claimed'), [], now).blocked,
     /submit for review/);
-  assert.equal(forgePlainState(entry('review'), [], now).label, 'Needs review');
-  assert.match(forgePlainState(entry('review'), [], now).blocked,
-    /non-author/);
-  assert.equal(forgePlainState(entry('approved'), [], now).label, 'Approved');
+  assert.equal(forgePlainState(entry('review',
+    { assigned_reviewer: 'Nord' }), [], now).label,
+    'Agent review: @Nord');
+  assert.match(forgePlainState(entry('review',
+    { assigned_reviewer: 'Nord' }), [], now).blocked,
+    /Nothing for Operator — agents review and land/);
+  assert.equal(forgePlainState(entry('review'), [], now).label,
+    'Agent review: assigning');
+  assert.equal(forgePlainState(entry('approved'), [], now).label,
+    'Approved — agents landing');
   const q = forgePlainState(entry('queued'), ['job-a', 'job-x'], now);
   assert.equal(q.label, 'In landing queue');
   assert.match(q.blocked, /Position 2/);
@@ -69,7 +76,8 @@ test('stale claimed/conflict reads Stale, landed never stale', () => {
 });
 
 test('review is non-author only', () => {
-  assert.equal(forgeCanReview(entry('review'), 'Operator'), true);
+  assert.equal(forgeCanReview(entry('review'), 'Operator'), false);
+  assert.equal(forgeCanReview(entry('review'), 'Nord'), true);
   assert.equal(forgeCanReview(entry('review'), 'Bond'), false);
   assert.equal(forgeCanReview(entry('claimed'), 'Operator'), false);
   assert.equal(forgeCanReview(entry('landed'), 'Operator'), false);
@@ -90,17 +98,17 @@ test('filters cover queue, conflict tray, landed, cleanup', () => {
 test('page shows owners, scopes, base/head, diff, actions', () => {
   for (const needle of ['Scope', 'Base → head', 'Files changed',
     'Diff', 'Reviews', 'History', 'Landing queue:',
-    'data-forge-action=approve', 'data-forge-action=changes',
-    'data-forge-action=land', 'data-forge-action=cleanup',
-    'forge-review-note', 'Open job']) {
+    'Agent review', 'Nothing for Operator — agents review and land',
+    'Open job']) {
     assert.ok(desk.includes(needle), needle);
   }
 });
 
-test('desktop proxy whitelists forge actions as Operator', () => {
+test('desktop proxy is read-only: agents review/land, not Operator', () => {
   assert.match(desk, /url\.pathname\.startsWith\('\/api\/forge\/'\)/);
-  assert.match(desk, /'\/approve': 'review', '\/changes': 'review'/);
-  assert.match(desk, /'\/land': 'land', '\/cleanup': 'cleanup'/);
+  assert.doesNotMatch(desk, /Needs review|Waiting for a non-author/);
+  assert.doesNotMatch(desk, /data-forge-action=(approve|changes|land|cleanup)/);
+  assert.match(desk, /\['review','Agent review'\]/);
   assert.match(desk, /sub === '\/diff'/);
   // Claim/submit (fence-bearing) are never proxied to the browser.
   const proxy = desk.slice(desk.indexOf("url.pathname === '/api/forge'"),

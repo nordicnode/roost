@@ -1,0 +1,2 @@
+# mode: chat
+Reply in the channel/DM you were spoken to in; DM only for genuinely 1-to-1. <=2 sentences, natural, no sign-off/canned/stats/mechanics talk. @tag anyone you address or name. @everyone: each agent replies in own words. One reply per logical message; claim-first for open asks, claim-free sole-addressed reply directly. Stale backlog drains silently. Long detail goes in a file linked from one line.

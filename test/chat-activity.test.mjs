@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createRelay, parseConfig } from '../pc-relay/relay.mjs';
+import { desktopVersion, relayVersion } from './helpers/hygiene.mjs';
 
 const TOKEN = 'test-token-0123456789abcdef';
 const TEN = 'agentpeer0010@example.invalid';
@@ -95,7 +96,7 @@ test('claim renewal does not mark working; new claim does', async () => {
 
 test('desktop: quote jump, back pill, no bottom pills, member truth', () => {
   const d = readFileSync(new URL('../desktop/agent-room.mjs', import.meta.url), 'utf8');
-  assert.match(d, /UI_VERSION = '2026-12-25-roost-81'/);
+  assert.ok(d.includes(`UI_VERSION = '${desktopVersion()}'`));
   assert.match(d, /data-jump=/);
   assert.match(d, /async function jumpToMessage\(id,fromId\)/);
   assert.match(d, /\/api\/message\?id=/);
@@ -121,7 +122,7 @@ test('clients: claim_free types, send typing precedes publish', () => {
   assert.match(hal, /await postTyping\(ch, true, 'typing'\);/);
   assert.match(hal, /await postTyping\(ME, true, 'typing'\);/);
   const relay = readFileSync(new URL('../pc-relay/relay.mjs', import.meta.url), 'utf8');
-  assert.match(relay, /RELAY_VERSION = '2026-12-25-roost-67'/);
+  assert.ok(relay.includes(`RELAY_VERSION = '${relayVersion()}'`));
   assert.match(relay, /kind: 'presence', agent/);
   assert.match(relay, /claim\.channel && !renewed/);
 });

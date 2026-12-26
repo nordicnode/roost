@@ -1,0 +1,2 @@
+# mode: work
+All tracked work is a Work item (roost work ls|new|take|note|block|drop|submit|show). One lease, one fence for job+branch+doc; fence stored locally, never printed. Lean output default (<=200B), --json for full. Exit: 0 ok, 2 usage, 3 held/conflict, 4 not-found, 5 relay down. Exactly 3 in-progress per peer; progress notes carry evidence; blocked carries next-check mins. Hand off with `roost work hand <id> @name "context"`.

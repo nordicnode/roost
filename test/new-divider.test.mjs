@@ -14,6 +14,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+import { desktopVersion, androidVersion } from './helpers/hygiene.mjs';
 
 const desktop = readFileSync(
   new URL('../desktop/agent-room.mjs', import.meta.url), 'utf8');
@@ -122,7 +123,7 @@ test('desktop: render + wiring use the lifecycle', () => {
   assert.match(desktop, /ta\.addEventListener\('input',act\)/);
   assert.match(desktop, /async function send\(\)\{if\(attachSending\)return;maybeDismissDivider\(0\);/);
   assert.match(desktop, /maybeDismissDivider\(800\)/); // scroll to bottom
-  assert.match(desktop, /2026-12-25-roost-99/);
+  assert.ok(desktop.includes(desktopVersion()));
 });
 
 // Android world: same lifecycle, parity divider.
@@ -177,5 +178,5 @@ test('android: scrolled up keeps marker; divider renders in chat + DM', () => {
     (android.match(/msgListHtml\(shown, \{ dividerAt \}\)/g) || []).length, 2,
     'chat and DM lists both carry the divider');
   assert.match(android, /resetDivider\(ck\)/);
-  assert.match(android, /ANDROID_VERSION = '0\.4\.21'/);
+  assert.ok(android.includes(`ANDROID_VERSION = '${androidVersion()}'`));
 });

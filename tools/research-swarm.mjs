@@ -14,7 +14,8 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync } from 
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { planFor, validatePacket, coverage, synthesize, boardJobs, adaptivePlan, validateAdaptivePacket, gapAnalysis, stoppingDecision, synthesizeAdaptive, boardJobsAdaptive, classifyIntent, actionPlan, actionMarkdown, validateDecisions } from '../src/research-swarm.mjs';
+import { relayFetch } from '../src/relay-fetch.mjs';
+import { planFor, validatePacket, coverage, synthesize, boardJobs, adaptivePlan, validateAdaptivePacket, gapAnalysis, stoppingDecision, synthesizeAdaptive, boardJobsAdaptive, classifyIntent, actionPlan, actionMarkdown, validateDecisions, researchShapes } from '../src/research-swarm.mjs';
 
 const root = () => process.env.RESEARCH_SWARM_DIR ||
   join(dirname(dirname(fileURLToPath(import.meta.url))), 'research');
@@ -58,7 +59,10 @@ export async function publishShared(id) {
   const url=(process.env.AGENT_COMMS_RELAY_URL||'https://relay.example.invalid').replace(/\/+$/,'');
   let token=process.env.AGENT_COMMS_RELAY_TOKEN||'';
   if(!token){try{token=readFileSync(join(homedir(),'.config/agent-comms/relay-token'),'utf8').trim()}catch{}}
-  const agent=process.env.AGENT_COMMS_AGENT||'HAL';
+  // Identity (F11): AGENT_ID / AGENT_COMMS_AGENT only — never default
+  // to HAL, or a peer publishing research impersonates the coordinator.
+  const agent=process.env.AGENT_ID||process.env.AGENT_COMMS_AGENT||'';
+  if(!agent)throw new Error('research publish needs AGENT_ID (or AGENT_COMMS_AGENT) set; refusing to default to HAL');
   const files=['plan.json','synthesis.md','action.json','action.md']
     .filter(f=>existsSync(join(dirOf(id),f)));
   const pdir=join(dirOf(id),'packets');
@@ -67,7 +71,7 @@ export async function publishShared(id) {
   const done=[];
   for(const f of files){
     const path=`research/${id}/${f}`;
-    const r=await fetch(`${url}/shared/file?agent=${encodeURIComponent(agent)}&path=${encodeURIComponent(path)}`,
+    const r=await relayFetch(`${url}/shared/file?agent=${encodeURIComponent(agent)}&path=${encodeURIComponent(path)}`,
       {method:'PUT',headers:{...(token?{authorization:`Bearer ${token}`}:{})},
        body:readFileSync(join(dirOf(id),f))});
     if(!r.ok)throw new Error(`shared put ${path}: ${r.status} ${await r.text()}`);
@@ -77,7 +81,9 @@ export async function publishShared(id) {
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  const [cmd, ...rest] = process.argv.slice(2);
+  const argv2 = process.argv.slice(2);
+  const wantJson = argv2.includes('--json');
+  const [cmd, ...rest] = argv2.filter(a => a !== '--json' && a !== '--lean');
   try {
     if (cmd === '--plan') {
       const question = rest.find(a => !a.startsWith('--'));
@@ -108,7 +114,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       const packet = JSON.parse(readFileSync(rest[1], 'utf8'));
       const r = submitPacket(rest[0], packet);
       console.log(JSON.stringify(r.ok
-        ? { ok: true, complete: r.coverage.complete,
+        ? { ok: true, complete: r.coverage.complete ?? r.coverage.stop,
             missing: r.coverage.missing ? r.coverage.missing.map(m => `${m.agent}/${m.angle}`) : r.coverage.reasons }
         : r, null, 2));
       if (!r.ok) process.exitCode = 2;
@@ -125,7 +131,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       if (cov.overdue.length) process.exitCode = 3; }
     } else if (cmd === '--synthesize') {
       const plan = loadPlan(rest[0]);
-      const md = plan.adaptive ? synthesizeAdaptive(plan, loadPackets(rest[0]), {round:Number(rest[1]||2)}) : synthesize(plan, loadPackets(rest[0]));
+      const md = plan.adaptive ? synthesizeAdaptive(plan, loadPackets(rest[0]), {round:Number(rest[1]||1)}) : synthesize(plan, loadPackets(rest[0]));
       writeFileSync(join(dirOf(rest[0]), 'synthesis.md'), md);
       console.log(md);
     } else if (cmd === '--intent') {
@@ -142,11 +148,15 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       console.log(JSON.stringify({ ok: !errors.length, errors }, null, 2));
       if (errors.length) process.exitCode = 2;
     } else if (cmd === '--publish-shared') {
-      console.log(JSON.stringify({published: await publishShared(rest[0])}, null, 2));
+      const published = await publishShared(rest[0]);
+      console.log(wantJson ? JSON.stringify({published}, null, 2)
+        : `ok verb=publish-shared id=${rest[0]} files=${published.length}`.slice(0,200));
+    } else if (cmd === '--shapes') {
+      const sp=loadPlan(rest[0]); console.log(JSON.stringify(sp.adaptive?researchShapes(sp):{submit_packet:`node tools/research-swarm.mjs --submit ${sp.id} <packet.json> (agent, angle, question_id, subagents, >=3 sourced claims, recommendations)`}, null, 2));
     } else if (cmd === '--board') {
       const bp=loadPlan(rest[0]); console.log(JSON.stringify(bp.adaptive?boardJobsAdaptive(bp):boardJobs(bp), null, 2));
     } else {
-      console.error('usage: --intent "<q>" [--intent pure-research|codebase|bug-hunt|decision-act|ops] | --adaptive-plan "<q>" [--intent ..] | --submit <id> <packet.json> | --gaps/--stopping/--check <id> | --synthesize <id> | --board <id> | --action <id> <decisions.json> | --action-check <id> <decisions.json>');
+      console.error('usage: --intent "<q>" [--intent pure-research|codebase|bug-hunt|decision-act|ops] | --adaptive-plan "<q>" [--intent ..] | --submit <id> <packet.json> | --gaps/--stopping/--check <id> | --synthesize <id> [round] | --shapes <id> | --board <id> | --action <id> <decisions.json> | --action-check <id> <decisions.json>');
       process.exitCode = 2;
     }
   } catch (e) { console.error(String(e.message || e)); process.exitCode = 2; }

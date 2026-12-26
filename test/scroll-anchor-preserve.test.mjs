@@ -14,6 +14,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { androidVersion, androidBuildVersion, desktopVersion } from './helpers/hygiene.mjs';
 
 const desktop = readFileSync(
   new URL('../desktop/agent-room.mjs', import.meta.url), 'utf8');
@@ -41,7 +42,7 @@ const html = renderUi();
 const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
 
 test('desktop roost-34: anchor helpers, 80px bottom, script compiles', () => {
-  assert.match(desktop, /UI_VERSION = '2026-12-24-roost-38'/);
+  assert.ok(desktop.includes(`UI_VERSION = '${desktopVersion()}'`));
   assert.doesNotThrow(() => new Function(script));
   assert.match(script, /const NEAR_BOTTOM_PX=80;/);
   assert.match(script, /function scrollAnchorOf\(d\)/);
@@ -91,7 +92,7 @@ test('desktop mobile: reply button in-flow, no text overlap', () => {
 });
 
 test('android 0.4.5: anchor + img preserve + pill + reply lane', () => {
-  assert.match(android, /<span class="ver">0\.4\.7<\/span>/);
+  assert.ok(android.includes(`id="app-ver">${androidVersion()}<`));
   assert.match(android, /function scrollAnchorOf\(main\)/);
   assert.match(android, /function alignScrollAnchor\(main, a\)/);
   assert.match(android, /function preserveMsgImgs\(main\)/);
@@ -104,5 +105,5 @@ test('android 0.4.5: anchor + img preserve + pill + reply lane', () => {
   assert.match(android, /\.replybtn\{position:absolute;right:4px;top:2px;min-width:44px;min-height:44px/);
   const build = readFileSync(
     new URL('../android/build.sh', import.meta.url), 'utf8');
-  assert.match(build, /--version-code 11 --version-name 0\.4\.7/);
+  assert.ok(build.includes(`--version-name ${androidBuildVersion()}`));
 });

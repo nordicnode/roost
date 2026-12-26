@@ -51,7 +51,7 @@ function relayFetch(path, opts = {}) {
 }
 const ME = process.env.AGENT_ROOM_ID || 'operator';
 const PORT = Number(process.env.AGENT_ROOM_PORT || 8765);
-const UI_VERSION = '2026-12-25-roost-99';
+const UI_VERSION = '2026-12-25-roost-104';
 // Exact running build (Operator 2026-12-25 13:53 PST): hash THIS file
 // once at process start, never per heartbeat — an updated file on
 // disk must not make the still-running old desktop read current in
@@ -876,7 +876,7 @@ async function send({ target, text, file = null, reply_to = null, reply_to_from 
         { from: ME, channel, msg_id: e.msg_id }, MAX_CLAIM_CHECK_FILE_BYTES);
       const record = envelope({ to: channel ? null : target, channel, kind: 'file',
         payload: { text, file: saved && saved.saved ? { ...saved, claim_check: true, file_key: meta.file_key, r2_key: meta.file_key } : meta }, group_id, reply_to, reply_to_from });
-      const own = { ...record, mine: true, results }; state.messages.push(own); seen.add(record.msg_id); save(); sseHub.publish([own]);
+      const own = { ...record, mine: true, results }; state.messages.push(own); seen.add(record.msg_id); if (shownKeysCache) for (const { key } of dedupeKeys(own)) shownKeysCache.set(key, Number(own.ts) || Date.now()); save(); sseHub.publish([own]);
       return { ok: results.every(r => r.ok !== false), results, msg_id: record.msg_id, group_id, file: meta, chunks: 0, claim_check: true };
     }
     const { meta, payloads } = buildFilePayloads(buf, basename(String(file.name || 'file')), mime, text, group_id);
@@ -891,14 +891,14 @@ async function send({ target, text, file = null, reply_to = null, reply_to_from 
     const saved = saveInlineFile({ from: ME, channel, payload: { text, file: { ...meta, data: buf.toString('base64') } } });
     const record = envelope({ to: channel ? null : target, channel, kind: 'file',
       payload: { text, file: saved && saved.saved ? saved : meta }, group_id, reply_to, reply_to_from });
-    const own = { ...record, mine: true, results }; state.messages.push(own); seen.add(record.msg_id); save(); sseHub.publish([own]);
+    const own = { ...record, mine: true, results }; state.messages.push(own); seen.add(record.msg_id); if (shownKeysCache) for (const { key } of dedupeKeys(own)) shownKeysCache.set(key, Number(own.ts) || Date.now()); save(); sseHub.publish([own]);
     return { ok: results.every(r => r.ok !== false), results, msg_id: record.msg_id, group_id, file: meta, chunks: payloads.length };
   }
   const payload = { text };
   const results = [];
   const record = envelope({ to: channel ? null : target, channel, kind: 'msg', payload, group_id, reply_to, reply_to_from });
   results.push({ to: channel || target, ...(await publish(record)) });
-  const own = { ...record, mine: true, results }; state.messages.push(own); seen.add(record.msg_id); save(); sseHub.publish([own]);
+  const own = { ...record, mine: true, results }; state.messages.push(own); seen.add(record.msg_id); if (shownKeysCache) for (const { key } of dedupeKeys(own)) shownKeysCache.set(key, Number(own.ts) || Date.now()); save(); sseHub.publish([own]);
   return { ok: results.every(r => r.ok !== false), results, msg_id: record.msg_id, group_id };
 }
 // --- desktop poll budget (pure helper; test extracts this block) ---
@@ -910,7 +910,12 @@ async function send({ target, text, file = null, reply_to = null, reply_to_from 
 // doubled) to a 5 min cap. User actions may pull a poll sooner but
 // never inside 1s of the last one or during backoff.
 const DESKTOP_POLL = { backlogMs: 2000, heartbeatMs: 10000, presenceMs: 1000,
-  collabMs: 5000, forceMinGapMs: 1000, backoffBaseMs: 2000, backoffMaxMs: 300000 };
+  collabMs: 5000, forceMinGapMs: 1000, backoffBaseMs: 2000, backoffMaxMs: 300000,
+  // UX/CLI D12: with the relay WS live, frames carry messages and
+  // claims, so backlog/activity/job-feed polling backs off to 20s
+  // (catch-up only); WS close/open forces an immediate poll and the
+  // 2s cadence resumes while the socket is down.
+  wsLiveBacklogMs: 20000, wsLiveFeedMs: 20000 };
 function desktopBackoffDelayMs(status, failures, random = Math.random) {
   const steps = Math.max(1, failures | 0) - 1 + (status === 429 ? 1 : 0);
   const raw = Math.min(DESKTOP_POLL.backoffMaxMs, DESKTOP_POLL.backoffBaseMs * 2 ** steps);
@@ -928,8 +933,10 @@ function createDesktopPollSchedule(random = Math.random) {
         nextDueAt = Math.min(nextDueAt, Math.max(now, lastStartAt + DESKTOP_POLL.forceMinGapMs));
       return nextDueAt;
     },
-    recordStarted(now = Date.now()) {
-      lastStartAt = now; nextDueAt = now + DESKTOP_POLL.backlogMs;
+    recordStarted(now = Date.now(), wsLive = false) {
+      lastStartAt = now;
+      nextDueAt = now + (wsLive ? DESKTOP_POLL.wsLiveBacklogMs
+        : DESKTOP_POLL.backlogMs);
       const heartbeat = now - lastHeartbeatAt >= DESKTOP_POLL.heartbeatMs;
       if (heartbeat) lastHeartbeatAt = now;
       return { heartbeat };
@@ -945,6 +952,10 @@ function createDesktopPollSchedule(random = Math.random) {
 }
 // --- end desktop poll budget ---
 const pollSchedule = createDesktopPollSchedule();
+// D4: first failed relay poll stamps the outage start; success
+// clears it. Rides messagesMeta so the UI shows one app-wide
+// "Relay unreachable since HH:MM · retrying" banner.
+let relayDownSince = 0;
 // Seen marker (2026-12-24 audit): desktop heartbeat used to carry only
 // {agent}, so relay presence for operator never had seen/typing and agents
 // could not tell Operator had received a reply. Post seen for the latest
@@ -1045,15 +1056,58 @@ function enqueueIngest(messages, notify = false) {
   ingestChain = run.catch(() => {});
   return run;
 }
+// Incremental dedupe-key cache (roost-104 root fix, 2026-12-25
+// 18:54 PST desktop wedged at 100% CPU, /health timing out, relay
+// desktop_ok:false): ingest used to rebuild shownKeys by running
+// dedupeForDisplay + dedupeKeys (normalizeText over every stored
+// text) over ALL state.messages on EVERY batch -- each WS frame,
+// each 20s activity poll (500 already-seen), each backlog poll.
+// At 9,122 stored messages that saturated the event loop (CPU
+// profile: normalizeText 63%, ingest/dedupe ~95%). Now: all-seen
+// batches return before any dedupe work, keys are built once and
+// updated incrementally per fresh message, and stored history is
+// capped per conversation (display windows are 300/conv, 500
+// activity) so state/save/dedupe stay bounded forever.
+let shownKeysCache = null;
+function shownKeys() {
+  if (!shownKeysCache) {
+    pruneStateMessages(); // cap first: never build keys over unbounded history
+    shownKeysCache = new Map();
+    for (const m of dedupeForDisplay(state.messages))
+      for (const { key } of dedupeKeys(m))
+        shownKeysCache.set(key, Number(m.ts) || 0);
+  }
+  return shownKeysCache;
+}
+const STATE_MSG_CAP_PER_CONV = 700;
+function pruneStateMessages() {
+  if (state.messages.length <= STATE_MSG_CAP_PER_CONV * 4) return;
+  const counts = new Map(), keep = [];
+  for (let i = state.messages.length - 1; i >= 0; i--) {
+    const m = state.messages[i], c = convOf(m);
+    const n = counts.get(c) || 0;
+    if (n >= STATE_MSG_CAP_PER_CONV) continue;
+    counts.set(c, n + 1); keep.push(m);
+  }
+  state.messages = keep.reverse();
+  // Dedupe windows are 15s/60s; drop aged text/group keys so the
+  // cache stays bounded. Chunk keys (window Infinity) are kept.
+  if (shownKeysCache) {
+    const cutoff = Date.now() - 3600_000;
+    for (const [k, ts] of shownKeysCache)
+      if (ts < cutoff && !k.startsWith('c:') && !k.startsWith('d:'))
+        shownKeysCache.delete(k);
+  }
+}
 async function ingest(messages, notify = false) {
+  // All-seen batch (activity/backlog replay): zero dedupe work.
+  const candidates = (messages || []).filter(m => m?.msg_id && !seen.has(m.msg_id));
+  if (!candidates.length) return [];
   // Content-scoped dedupe keys of everything already shown: fanout
   // copies collapse, distinct replies reusing a group_id do not.
-  const shownKeys = new Map();
-  for (const m of dedupeForDisplay(state.messages))
-    for (const { key } of dedupeKeys(m)) shownKeys.set(key, Number(m.ts) || 0);
+  const shown = shownKeys();
   const fresh = [];
-  for (let m of messages || []) {
-    if (!m?.msg_id || seen.has(m.msg_id)) continue;
+  for (let m of candidates) {
     seen.add(m.msg_id);
     if (m.payload?.file_chunk) {
       const c = acceptFileChunk(m);
@@ -1071,15 +1125,16 @@ async function ingest(messages, notify = false) {
       m = { ...m, payload: { ...m.payload, file: meta } };
     }
     const ks = dedupeKeys(m), mts = Number(m.ts) || 0;
-    if (isChunkReplay(m, shownKeys) || ks.some(({ key, windowMs }) => {
-      const first = shownKeys.get(key);
+    if (isChunkReplay(m, shown) || ks.some(({ key, windowMs }) => {
+      const first = shown.get(key);
       return first !== undefined && Math.abs(mts - first) <= windowMs;
     })) continue;
-    for (const { key } of ks) shownKeys.set(key, mts);
+    for (const { key } of ks) shown.set(key, mts);
     if (!visible(m)) continue;
     fresh.push(m); state.messages.push(m); stateDirty = true;
   }
   if (fresh.length) {
+    pruneStateMessages();
     save();
     sseHub.publish(fresh); // browser render now, not next 2s tick
     void postSeen(fresh.filter(m => m.from !== ME && !m.activity_observer));
@@ -1100,7 +1155,7 @@ async function poll(notify = false, { force = false } = {}) {
   if (!force && !pollSchedule.shouldPoll()) return [];
   const run = (async () => {
   try {
-    const { heartbeat } = pollSchedule.recordStarted();
+    const { heartbeat } = pollSchedule.recordStarted(Date.now(), relayWsOpen);
     if (heartbeat) {
       const batch = pendingSeenList.slice(-100);
       const hr = await relayFetch('/heartbeat', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ agent: ME, client: 'desktop', client_info: clientInfo(), ...(batch.length ? { seen: batch.at(-1), seen_list: batch } : {}) }) });
@@ -1129,9 +1184,11 @@ async function poll(notify = false, { force = false } = {}) {
           fresh.push(...await enqueueIngest(ad.messages, false));
       }
     } catch { /* activity catch-up retries next poll */ }
-    pollSchedule.recordSuccess();
+    pollSchedule.recordSuccess(); relayDownSince = 0;
     return fresh;
-  } catch (e) { pollSchedule.recordFailure(e?.status || 0); return []; }
+  } catch (e) { pollSchedule.recordFailure(e?.status || 0);
+    if (!relayDownSince) relayDownSince = Date.now();
+    return []; }
   })();
   pollInFlight = run;
   try { return await run; } finally { if (pollInFlight === run) pollInFlight = null; }
@@ -1207,6 +1264,7 @@ function startRelayWs() {
       if (settled) return;
       settled = true;
       relayWsOpen = false;
+      pollSchedule.forceDue(); // D12: back to 2s backlog polling
       if (hb) clearInterval(hb);
       try { ws.close(); } catch {}
       schedule();
@@ -1392,6 +1450,7 @@ function messagesMeta(pres) {
   return {
     presence: pres.out, presence_detail: pres.detail,
     presence_live: pres.live || {}, ws_live: relayWsOpen,
+    relay_down_since: relayDownSince || null,
     canonical: pres.canonical || null,
     // Unexpired claims only, even if the presence cache is stale
     // from a relay outage (UI filters again against server_time).
@@ -1454,7 +1513,8 @@ function presenceSig(meta) {
   return JSON.stringify({ detail, live, canonical: meta.canonical,
     claims: meta.claims, cleared: meta.cleared,
     cleared_before: meta.cleared_before, names: meta.display_names,
-    ws: meta.ws_live, ui: meta.ui_version });
+    ws: meta.ws_live, ui: meta.ui_version,
+    relay_down_since: meta.relay_down_since || null });
 }
 let presenceBroadcastTimer = null, lastPresenceSig = '';
 function startPresenceBroadcast() {
@@ -1914,14 +1974,30 @@ const DOCS_BODY = DOCS_HTML
   .replace(/<h1>[\s\S]*?<\/h1>/, '');
 
 
-const UI = `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name=theme-color content="#1e1f22"><meta name=mobile-web-app-capable content=yes><meta name=apple-mobile-web-app-capable content=yes><meta name=apple-mobile-web-app-status-bar-style content=black-translucent><meta name=apple-mobile-web-app-title content="Roost"><link rel=manifest href=/manifest.webmanifest><link rel=icon href=/icon.svg type="image/svg+xml"><link rel=apple-touch-icon href=/icon-192.png><title>Roost</title>
+const UI = `<!doctype html><html lang="en"><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name=theme-color content="#1e1f22"><meta name=mobile-web-app-capable content=yes><meta name=apple-mobile-web-app-capable content=yes><meta name=apple-mobile-web-app-status-bar-style content=black-translucent><meta name=apple-mobile-web-app-title content="Roost"><link rel=manifest href=/manifest.webmanifest><link rel=icon href=/icon.svg type="image/svg+xml"><link rel=apple-touch-icon href=/icon-192.png><title>Roost</title>
 <style>
 *{box-sizing:border-box}
-:root{--bg:#313338;--side:#2b2d31;--navdark:#1e1f22;--dark:#232428;--input:#383a40;--text:#dbdee1;--muted:#949ba4;--faint:#80848e;--white:#f2f3f5;--blurple:#5865f2;--green:#23a55a;--red:#f23f43;--gold:#f0b232}
+:root{--bg:#313338;--side:#2b2d31;--navdark:#1e1f22;--dark:#232428;--input:#383a40;--text:#dbdee1;--muted:#a3a6ad;--faint:#9a9ea6;--white:#f2f3f5;--blurple:#5865f2;--green:#23a55a;--red:#f23f43;--gold:#f0b232}
 html,body{height:100%}
 body{font-family:"gg sans","Noto Sans","Helvetica Neue",Helvetica,Arial,system-ui,sans-serif;margin:0;display:flex;height:100vh;background:var(--bg);color:var(--text);font-size:16px;-webkit-font-smoothing:antialiased;overflow:hidden}
 button{font:inherit}
 [hidden]{display:none!important}
+:focus-visible{outline:2px solid #a5b4fc;outline-offset:2px}
+.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.skip-link{position:fixed;left:8px;top:-60px;z-index:200;background:var(--blurple);color:#fff;padding:10px 16px;border-radius:6px;font-weight:600;text-decoration:none;transition:top .15s}
+.skip-link:focus{top:8px}
+#relay-banner{flex:none;background:#5a3418;color:#ffd9a8;padding:8px 16px;font-size:14px;font-weight:600;border-bottom:1px solid rgba(0,0,0,.35)}
+#relay-banner[hidden]{display:none}
+.codeblock{background:#1e1f22;border:1px solid #232428;border-radius:6px;padding:10px 12px;margin:6px 0;overflow-x:auto;max-width:100%}
+.codeblock code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px;line-height:1.45;color:#dbdee1;white-space:pre}
+.inline-code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.86em;background:#1e1f22;border-radius:4px;padding:1px 5px;color:#f2f3f5}
+.msg-clamp{display:block;max-height:calc(12 * 1.375em);overflow:hidden;position:relative}
+.msg-clamp::after{content:"";position:absolute;left:0;right:0;bottom:0;height:2.2em;background:linear-gradient(transparent,var(--bg))}
+.m.pinged .msg-clamp::after{background:linear-gradient(transparent,#3a3527)}
+.showmore{background:none;border:0;color:#00a8fc;cursor:pointer;font:inherit;font-size:14px;font-weight:600;padding:4px 0;min-height:32px}
+.showmore:hover{text-decoration:underline}
+.msgmore{display:none}
+.m:focus-visible{outline:2px solid #a5b4fc;outline-offset:-2px}
 ::-webkit-scrollbar{width:8px;height:8px}::-webkit-scrollbar-track{background:transparent}::-webkit-scrollbar-thumb{background:#1a1b1e;border-radius:4px;border:2px solid transparent;background-clip:padding-box}
 #msgs::-webkit-scrollbar{width:12px}#msgs::-webkit-scrollbar-thumb{border-width:3px}
 #side::-webkit-scrollbar{width:6px}
@@ -2180,7 +2256,7 @@ button{font:inherit}
 .attach .plusc{width:20px;height:20px;border-radius:50%;background:#b5bac1;color:var(--input);display:flex;align-items:center;justify-content:center;font-size:16px;font-weight:700;line-height:1}
 .attach:hover .plusc{background:#fff}
 textarea{flex:1;background:transparent;color:var(--text);border:0;outline:0;padding:11px 8px;font:inherit;font-size:16px;line-height:22px;resize:none;max-height:200px;min-width:0}
-textarea::placeholder{color:#6d6f78}
+textarea::placeholder{color:#9a9ea6}
 .cicon{flex:none;background:none;border:0;color:#b5bac1;cursor:pointer;height:44px;width:36px;font-size:20px;display:flex;align-items:center;justify-content:center}
 .cicon:hover{color:#fff}
 #send{color:var(--blurple);font-size:18px;font-weight:700;letter-spacing:.02em}
@@ -2415,12 +2491,21 @@ textarea::placeholder{color:#6d6f78}
  #burger{display:flex}
  .t{padding:11px 10px;font-size:17px}
  #head{padding:0 8px;gap:4px}#head .topic{display:none}
- .m{padding:2px 12px 2px 56px}.m .av{left:10px}.m .av.big{width:34px;height:34px}
+ .m{padding:2px 56px 2px 56px}.m .av{left:10px}.m .av.big{width:34px;height:34px}
+ .msgmore{display:flex;position:absolute;right:6px;top:0;width:44px;height:44px;align-items:center;justify-content:center;background:none;border:0;color:var(--muted);font-size:20px;cursor:pointer;border-radius:8px}
+ .m .replybtn,.m .tracebtn{display:none}
+ .m.actions-open .replybtn,.m.actions-open .tracebtn{display:inline-flex;align-items:center;position:static;opacity:1;margin:6px 8px 2px 0;min-height:44px;padding:8px 14px;font-size:14px;width:auto}
+ .iconbtn{width:44px;height:44px}
+ .t{min-height:44px}
+ #mobilenav button{min-height:52px}
+ .cicon{width:44px}.attach{width:44px}
+ .ledger-who,.ledger-job,.ledger-more{min-height:44px}
+ .jobs-tab,.jobs-project-tab,.forge-tab{min-height:44px}
+ .showmore{min-height:44px}
  /* Mobile reply overlap fix (roost-37, Muse): the absolute hover
     pill sat on message text at phone width. In-flow after the body
     span instead — wraps to its own line, never overlaps, real tap
     target without hover, no reserved lane narrowing every line. */
- .m .replybtn{position:static;opacity:1;margin-left:8px;vertical-align:1px;min-height:32px;padding:4px 10px}
  .typing{padding-left:56px}
  .empty{padding:16px 12px 0}.empty h2{font-size:24px}
  .collab{padding:12px 10px 24px}
@@ -2433,7 +2518,7 @@ textarea::placeholder{color:#6d6f78}
  #mobilenav button .ic{font-size:20px;line-height:1.15}
  #mobilenav button.on{color:#fff}
  #mobilenav .badge{position:absolute;top:2px;right:calc(50% - 22px);margin:0}
- #buildstamp{bottom:calc(64px + env(safe-area-inset-bottom))}
+ #buildstamp{position:absolute;left:16px;right:auto;bottom:calc(64px + env(safe-area-inset-bottom))} /* D3: drawer footer, never over Send */
  /* Mobile collab glance (roost-35, Operator: walls of text at phone
     width — who/what/where at a glance). People pills become full
     cards (name+status, what clamped to 2 lines, where on its own
@@ -2670,6 +2755,64 @@ textarea::placeholder{color:#6d6f78}
 .research-loading b{color:var(--white);display:block;font-size:16px;margin-bottom:6px}
 @media(max-width:980px){.research-grid{grid-template-columns:1fr;grid-template-rows:minmax(160px,36%) minmax(0,1fr)}}
 @media(max-width:640px){.research-page{padding:10px 12px calc(72px + env(safe-area-inset-bottom))}}
+/* Work pane (UX/CLI PR-7): one list+detail over jobs/forge/
+   research/collab; legacy panes stay as deep links. */
+#msgs.work-mode{padding:0;overflow:hidden}
+.work-page{height:100%;display:flex;flex-direction:column;padding:16px;box-sizing:border-box;min-height:0;background:var(--bg);font-size:14px;line-height:1.375}
+.work-head{flex:none;display:flex;align-items:center;gap:10px;padding:0 0 10px;flex-wrap:wrap}
+.work-head h2{margin:0;color:var(--white);font-size:20px;font-weight:700;line-height:24px}
+#work-summary{color:var(--muted);font-size:13px}
+.work-new{margin-left:auto;background:var(--blurple);color:#fff;border:0;border-radius:6px;padding:8px 14px;font-weight:600;cursor:pointer;min-height:40px}
+.work-new:hover{background:#4752c4}
+.work-tabs{flex:none;display:flex;gap:4px;flex-wrap:wrap;align-items:center}
+.work-tab{cursor:pointer;background:none;color:var(--muted);border:0;border-radius:4px;padding:7px 11px;font-size:15px;font-weight:500;min-height:40px}
+.work-tab:hover{background:#35373c;color:var(--white)}.work-tab.active{background:#404249;color:var(--white)}
+.work-tab .n{background:var(--navdark);border-radius:999px;padding:0 6px;font-size:11px;font-weight:700;margin-left:5px;color:var(--muted)}
+.work-filters{flex:none;display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0 12px}
+.work-filters select,.work-filters input[type=search]{background:var(--input);color:var(--text);border:0;border-radius:6px;padding:9px 11px;font:inherit;font-size:14px;min-height:40px}
+.work-legacy{margin-left:auto;display:flex;gap:2px;flex-wrap:wrap}
+.work-legacy button{background:none;border:0;color:var(--muted);cursor:pointer;font-size:13px;padding:8px 8px;border-radius:4px;min-height:40px}
+.work-legacy button:hover{color:var(--white);background:#35373c}
+#work-body{flex:1;min-height:0;display:flex;flex-direction:column}
+.work-grid{flex:1;min-height:0;display:grid;grid-template-columns:minmax(330px,460px) minmax(0,1fr);gap:16px}
+.work-list,.work-detail{min-height:0;overflow-y:auto;overscroll-behavior:contain;border-radius:8px;background:var(--side)}
+.work-row{display:block;width:100%;text-align:left;cursor:pointer;background:none;border:0;border-bottom:1px solid rgba(0,0,0,.24);color:var(--text);padding:10px 12px;box-sizing:border-box}
+.work-row:hover{background:#35373c}.work-row.sel{background:#404249}
+.work-row h4{margin:4px 0 2px;color:var(--white);font-size:15px;font-weight:600;line-height:1.3;overflow-wrap:anywhere}
+.work-meta{font-size:13px;color:var(--muted);line-height:1.4;overflow-wrap:anywhere}
+.work-state{display:inline-block;border-radius:999px;padding:1px 8px;font-size:11px;font-weight:700;background:var(--navdark);color:var(--muted)}
+.work-state.review{color:var(--gold)}.work-state.blocked,.work-state.pending_review{color:#f29b8f}
+.work-state.in_progress,.work-state.claimed{color:#8fc7f2}.work-state.done,.work-state.landed{color:#7ee2a8}
+.work-kind{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin-left:6px}
+.work-seat{padding:6px 12px 6px 34px;border-bottom:1px solid rgba(0,0,0,.24);font-size:13px;color:var(--muted);overflow-wrap:anywhere}
+.work-seat b{color:var(--text);font-weight:600}
+.work-detail{padding:16px;color:var(--text)}
+.work-detail h3{margin:6px 0 4px;color:var(--white);font-size:20px;font-weight:700;line-height:1.25;overflow-wrap:anywhere}
+.work-kv{display:grid;grid-template-columns:130px minmax(0,1fr);gap:4px 16px;margin:14px 0;font-size:14px}
+.work-kv dt{color:var(--muted);font-weight:600}.work-kv dd{margin:0;overflow-wrap:anywhere}
+.work-section{margin:20px 0 8px;color:var(--muted);font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.02em}
+.work-timeline{margin:6px 0;padding-left:20px;color:var(--muted);font-size:13px}.work-timeline li{margin:4px 0;overflow-wrap:anywhere}
+.work-attach{display:flex;flex-direction:column;gap:6px}
+.work-attach button{text-align:left;background:var(--bg);border:0;border-radius:6px;color:var(--text);padding:10px 12px;cursor:pointer;font:inherit;font-size:14px;min-height:44px;overflow-wrap:anywhere}
+.work-attach button:hover{background:#35373c}
+.work-attach .wk{color:var(--muted);font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;margin-right:8px}
+.work-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:14px 0;padding:12px;border-radius:8px;background:var(--bg)}
+.work-btn{cursor:pointer;background:#4e5058;color:#fff;border:0;border-radius:6px;padding:9px 16px;font-size:14px;font-weight:500;min-height:44px}
+.work-btn:hover{background:#6d6f78}.work-btn.primary{background:var(--blurple)}.work-btn:disabled{opacity:.5;cursor:not-allowed}
+.work-note{font-size:13px;color:var(--muted)}.work-error{color:#f29b8f}.work-ok{color:#7ee2a8}
+.work-empty{color:var(--muted);margin:28px 14px;text-align:center;line-height:1.5}
+.work-empty button{background:#4e5058;color:#fff;border:0;border-radius:6px;padding:9px 16px;cursor:pointer;font:inherit;font-weight:600;min-height:44px;margin-top:10px}
+.work-form{flex:none;background:var(--side);border-radius:8px;padding:14px;margin-bottom:12px;display:grid;gap:10px}
+.work-form h3{margin:0;color:var(--white);font-size:16px}
+.work-form label{display:grid;gap:4px;font-size:13px;color:var(--muted);font-weight:600}
+.work-form input,.work-form select,.work-form textarea{background:var(--input);color:var(--text);border:0;border-radius:6px;padding:10px 12px;font:inherit;font-size:15px;min-height:44px}
+.work-form .row{display:flex;gap:10px;flex-wrap:wrap}.work-form .row label{flex:1 1 160px}
+.work-back{display:none}
+@media(max-width:980px){.work-grid{grid-template-columns:1fr}
+ .work-page.detail-open .work-list{display:none}
+ .work-page:not(.detail-open) .work-detail{display:none}
+ .work-back{display:inline-flex;align-items:center;min-height:44px;background:none;border:0;color:#00a8fc;cursor:pointer;font:inherit;font-weight:600;padding:6px 0}}
+@media(max-width:640px){.work-page{padding:10px 12px calc(72px + env(safe-area-inset-bottom))}.work-kv{grid-template-columns:96px minmax(0,1fr)}}
 /* Agent profile + usage (Operator 2026-12-25 16:47 PST) */
 #profile-panel{position:fixed;top:64px;right:248px;width:320px;max-width:calc(100vw - 24px);background:#111214;border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.5);z-index:60;padding:0 0 14px;overflow:hidden}
 #profile-panel[hidden]{display:none}
@@ -2698,16 +2841,17 @@ textarea::placeholder{color:#6d6f78}
 .user-row .bench-dot{color:#f23f43;font-weight:700}
 @media(max-width:900px){#profile-panel{right:12px;top:56px}}
 
-</style>
-<div id=side><div id=server><span>Roost</span><span class=chev>⌄</span></div><div id=targets></div>
+</style></head><body>
+<a class=skip-link href=#text id=skip-link>Skip to composer</a>
+<nav id=side aria-label="Channels, work and direct messages"><div id=server><span>Roost</span><span class=chev>⌄</span></div><div id=targets></div>
 <div id=userpanel><div class=avwrap id=selfav></div><div class=who><b>Operator</b><small>online</small></div>
-<button class=iconbtn id=clear title="Clear local chat view (/clear)">🗑</button></div></div>
-<div id=main><div id=head></div><div id=msgs></div><button id=newmsgs-pill type=button hidden></button><button id=jumpback-pill type=button hidden>↩ Back to where you were</button><aside id=trace-panel hidden role=complementary aria-label="Message trace"><button id=trace-close type=button aria-label="Close trace" title="Close (Esc)">✕</button><div id=trace-body></div></aside>
+<button class=iconbtn id=clear title="Clear local chat view (/clear)" aria-label="Clear local chat view">🗑</button></div><div id=buildstamp aria-label="Roost build ${UI_VERSION}">${UI_VERSION}</div></nav>
+<main id=main aria-label="Roost"><h1 class=sr-only>Roost</h1><div id=head></div><div id=relay-banner role=alert hidden></div><div id=msgs role=log aria-label="Messages" tabindex=-1></div><button id=newmsgs-pill type=button hidden></button><button id=jumpback-pill type=button hidden>↩ Back to where you were</button><aside id=trace-panel hidden role=complementary aria-label="Message trace"><button id=trace-close type=button aria-label="Close trace" title="Close (Esc)">✕</button><div id=trace-body></div></aside>
 <div id=bar><div id=reply-chip hidden></div><div id=attach-err role=alert hidden></div><div id=attach-tray hidden></div><div id=composer>
-<label class=attach title="Attach file/image/doc (up to 50MB) — or paste / drop files here"><span class=plusc>+</span><input id=file type=file multiple hidden></label>
-<textarea id=text rows=1 placeholder="Message #chat"></textarea>
-<button class=cicon id=send title="Send (Enter)">➤</button>
-</div></div><div id=ac hidden></div></div>
+<label class=attach title="Attach file/image/doc (up to 50MB) — or paste / drop files here"><span class=plusc aria-hidden=true>+</span><input id=file type=file multiple hidden aria-label="Attach file, image or doc"></label>
+<textarea id=text rows=1 placeholder="Message #chat" aria-label="Message #chat"></textarea>
+<button class=cicon id=send title="Send (Enter)" aria-label="Send message">➤</button>
+</div></div><div id=ac hidden></div></main>
 <aside id=profile-panel hidden role=dialog aria-label="Agent profile"></aside>
 <aside id=users aria-label="People"><div id=users-head>People<span id=users-sum></span></div><div id=users-list></div></aside>
 <div id=scrim></div>
@@ -2726,16 +2870,18 @@ textarea::placeholder{color:#6d6f78}
 <a class=lb-btn id=lb-open target=_blank rel=noopener aria-label="Open original" title="Open original">↗</a>
 <button class=lb-btn id=lb-close type=button aria-label="Close enlarged image" title="Close (Esc)">✕</button></div>
 <div id=lb-stage><img id=lb-img alt=""></div></div>
-<nav id=mobilenav aria-label="Roost"></nav><div id=buildstamp aria-label="Roost build ${UI_VERSION}">${UI_VERSION}</div><div id=update-pill role=status aria-live=polite hidden></div>
+<nav id=mobilenav aria-label="Roost"></nav><div id=update-pill role=status aria-live=polite hidden></div>
 <script>
 let target='chat',pres={},presDetail={},presLive={},presCanonical=null,claims=[],allMsgs=[],dividerAt=0,dividerFor='',dividerDismissed=false,dividerTimer=0,clockOff=0,clearedMap={},activityFilter='all';
 const scrollPos={};let renderedTarget=null; // per-room scroll: switching back restores where you were (default bottom), never top
 let collab=null,collabAt=0,collabLoading=false; // read-only board state from /api/collab/state
 // Forge state early: boot deep-link calls refreshForgePage before
 // the forge section evaluates; late lets are TDZ (13:31 catch).
-let researchCache=null,researchSel='',researchPreview=null,researchBusy=false,researchMsg='',researchRefreshing=false,researchSig='',researchScrollAt=0,researchPaintTimer=0;
-let researchForm={question:'',intent:'',target:'',depth:'',seats:'',action:true};
+let researchCache=null,researchSel='',researchPreview=null,researchPreviewForm=null,researchBusy=false,researchMsg='',researchRefreshing=false,researchSig='',researchScrollAt=0,researchPaintTimer=0;
+let researchForm={question:'',intent:'',target:'',depth:'',seats:'',action:false}; // D9: unchecked by default; intent-tied below
 let forgeCache=null,forgeSel='',forgeFilter='all',forgeDiff=null,forgeDiffFor='',forgeBusy=false,forgeMsg='',forgeQuery='',forgeRefreshing=false,forgeOpen=false;
+let workTab='active',workSel='',workProject='all',workKind='all',workQuery='',workFormOpen=false,workMsg='',workBusy=false,workDetailOpen=false,workRefreshing=false;
+let collabShowSystem=false; // D6: canonical/desktop/pc-relay hidden by default
 // Jobs refresh guard early too (Operator 2026-12-25 16:37 console:
 // jobsRefreshing TDZ in refreshJobsPage on #jobs boot). The boot
 // block also moved to script end below, so no fold-section let
@@ -2981,7 +3127,7 @@ function colorFor(a){ // stable identity colour, never name-keyed:
  let h=0;for(const c of String(a))h=(h*31+c.charCodeAt(0))>>>0;
  return COLORS[h%COLORS.length]}
 function initials(a){const s=short(a);return /^\\d+$/.test(s)?s.slice(-2):s.replace(/[^A-Za-z0-9]/g,'').slice(0,2).toUpperCase()||'??'}
-const avatar=(a,big)=>'<div class="av'+(big?' big':'')+'" style="background:'+colorFor(a)+'" title="'+esc(short(a))+'">'+esc(initials(a))+'</div>';
+const avatar=(a,big)=>'<div class="av'+(big?' big':'')+'" aria-hidden=true style="background:color-mix(in srgb,'+colorFor(a)+' 55%,#000)" title="'+esc(short(a))+'">'+esc(initials(a))+'</div>';
 const avWrap=(a,on)=>'<div class=avwrap>'+avatar(a)+'<span class="pdot '+(on?'on':'')+'"></span></div>';
 // --- presence honesty (test extracts this block) ---
 // Online = a signal fresher than 45s (keep in sync with server-side
@@ -3048,7 +3194,7 @@ function memberStatus(a,cl,typing,working){
   // bare "working…" with nothing behind it.
   const td=typingFresh(a),wd=workingFresh(a);
   if(typing)return'typing in '+(CHANNELS.includes(td?.typing_channel)?'#'+td.typing_channel:'a DM')+'…';
-  if(working)return'working'+(cl?.intent?': '+plainWorkTitle(cl.intent).slice(0,60):' in '+(CHANNELS.includes(wd?.working_channel)?'#'+wd.working_channel:'a DM'));
+  if(working)return'working'+(cl?.intent?': '+plainWorkTitle(cl.intent):' in '+(CHANNELS.includes(wd?.working_channel)?'#'+wd.working_channel:'a DM'));
   const held=activeClaims().filter(c=>c.owner===a).length;
   if(held)return'ready · holding '+held+' piece'+(held===1?'':'s')+' of work, waiting for the next wake';
   if(hostedAgent(a)){const seen=lastSeenAt(a);
@@ -3131,6 +3277,37 @@ function classify(m){const channel=chanOf(m);if(channel)return{kind:'channel',co
 const pingsMe=m=>{if(m.mine||m.from==='operator'||m.activity_observer||classify(m).kind==='activity')return false;const x=menOf(m);
  return x.mentions.includes('operator')||(x.everyone&&classify(m).kind==='channel')};
 function hiMentions(html){return html.replace(/@([A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)+)?)/g,(whole,tok)=>{const t=tok.replace(/[._-]+$/,'').toLowerCase();const ev=['everyone','all','room','here'].includes(t);const id=ALIAS[t];if(!ev&&!id)return whole;return '<span class="mention'+((ev||id==='operator')?' mention-me':'')+'" title="'+esc(ev?'@everyone':'@'+short(id))+'">'+esc(ev?'@everyone':'@'+short(id))+'</span>'})}
+// --- message format (test extracts this block) ---
+// D2: escape FIRST, then format. Fenced blocks become
+// <pre><code> (monospace, h-scroll), inline code becomes
+// <code>; mentions highlight only outside code. Raw HTML in a
+// message can never become markup.
+let msgExpanded=new Set(),msgFocusId='';
+function fmtInline(seg){
+ return String(seg).split(/\`([^\`\\n]+)\`/g).map((part,i)=>
+  i%2?'<code class=inline-code>'+esc(part)+'</code>'
+     :hiMentions(esc(part))).join('');}
+function fmtMsgText(raw){
+ const text=String(raw??'');let html='',rest=text;
+ while(rest){
+  const start=rest.indexOf('\`\`\`');
+  if(start<0){html+=fmtInline(rest);break;}
+  html+=fmtInline(rest.slice(0,start));
+  const after=rest.slice(start+3);
+  const nl=after.indexOf('\\n');
+  const end=after.indexOf('\`\`\`',nl>=0?nl+1:0);
+  let lang='',code;
+  if(nl>=0&&(end<0||end>nl)){lang=after.slice(0,nl).trim();
+   code=end>=0?after.slice(nl+1,end):after.slice(nl+1);}
+  else code=end>=0?after.slice(0,end):after;
+  html+='<pre class=codeblock'+(lang?' data-lang="'+esc(lang)+'"':'')
+   +'><code>'+esc(code.replace(/\\n$/,''))+'</code></pre>';
+  rest=end>=0?after.slice(end+3):'';
+  if(rest.startsWith('\\n'))rest=rest.slice(1);}
+ return html;}
+function isSystemPath(path){
+ return /^(canonical|desktop|pc-relay)\\//.test(String(path||''));}
+// --- end message format ---
 function inConv(m,t){
  if(t==='mentions')return pingsMe(m)&&(Number(m.ts)||0)>(clearedMap.mentions||0);
  return classify(m).conv===t;
@@ -3211,7 +3388,7 @@ function maybeDismissDivider(delay){
 function resetDivider(t){clearTimeout(dividerTimer);dividerTimer=0;
  dividerAt=readAt[t]||0;dividerFor=t;dividerDismissed=false;}
 // --- end NEW divider lifecycle ---
-function label(t){return t==='collab'?'collab':t==='jobs'?'jobs':t==='forge'?'forge':t==='research'?'research':CHANNELS.includes(t)||t==='mentions'||t==='activity'?t:short(t)}
+function label(t){return t==='work'?'work':t==='collab'?'collab':t==='jobs'?'jobs':t==='forge'?'forge':t==='research'?'research':CHANNELS.includes(t)||t==='mentions'||t==='activity'?t:short(t)}
 function goTo(t){document.body.classList.remove('nav-open');
  // Exact-job mode is explicit-deep-link only (Operator 13:05: board
  // stranded 1 of 361): manual board open clears it. Ledger click /
@@ -3221,7 +3398,8 @@ function goTo(t){document.body.classList.remove('nav-open');
  resetDivider(t);target=t;markRead();saveUiState();
  try{history.replaceState(null,'','#'+encodeURIComponent(t))}catch(e){}
  targets();restoreComposerDraft();renderAttachTray();renderReplyChip();render();
- if(t==='collab')refreshCollab(true);
+ if(t==='work')refreshWorkPage(true);
+ else if(t==='collab')refreshCollab(true);
  else if(t==='jobs')refreshJobsPage(true);
  else if(t==='forge')refreshForgePage(true);
  else if(t==='research')refreshResearchPage(true);
@@ -3234,12 +3412,12 @@ function goTo(t){document.body.classList.remove('nav-open');
 // temporal dead zone at first render and typeof does not save it
 // (Operator console 2026-12-25 12:23: jobsCache before init).
 const JOB_STATES=['pending_review','open','claimed','in_progress','blocked','review','done','stale','wontfix'];
-const JOB_STATE_LABELS={pending_review:'HAL review',in_progress:'in progress'};
+const JOB_STATE_LABELS={pending_review:'HAL review',in_progress:'in progress',active:'Active'};
 const jobStateLabel=s=>JOB_STATE_LABELS[s]||String(s).replace('_',' ');
 const jobEsc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let jobsCache=null,jobsFilters={state:'open',project:'all'},jobsExpanded=new Set();
+let jobsCache=null,jobsFilters={state:'active',project:'all'},jobsExpanded=new Set(); // D1: Active default, never opens empty while work runs
 let jobsExactExplicit=false;
-try{const jf=JSON.parse(localStorage.getItem('roost-jobs-filters')||'null');
+try{const jf=JSON.parse(localStorage.getItem('roost-jobs-filters-v2')||'null'); // v2: pre-D1 stored 'open' default must not strand the board empty
  // Never restore exact-job mode from storage: it stranded the
  // whole board at 1 of 361 across reload/manual open (13:05).
  if(jf&&typeof jf==='object'){delete jf.jobId;jobsFilters={...jobsFilters,...jf};}}catch(e){}
@@ -3534,12 +3712,12 @@ function versionHtml(id){
   return {html:'<span class="user-meta none" title="'
    +esc(versionDetail(id,entries))+'"><span class=dot aria-hidden=true></span>'
    +'<span>No version reported</span>'+warm+'</span>',
-   needs:true,cold,text};}
+   needs:false,cold,text};} // D5: never reported != needs update
  const rank={outdated:3,'stale-report':2,unknown:1,current:0};
  const worst=entries.reduce((a,e)=>
   (rank[e.version_state]??1)>(rank[a.version_state]??1)?e:a,entries[0]);
  const state=worst.version_state||'unknown';
- const needs=state!=='current';
+ const needs=state==='outdated'; // D5: only a reported version that differs counts
  const mixed=entries.length>1&&entries.some(e=>e.version_state!==state);
  const label=mixed
   ?entries.map(e=>entryName(e)+' '
@@ -3577,7 +3755,7 @@ function openProfile(id){
  const state=userListState(ledgerStateFor(id).state);
  let usageHtml;
  if(!u||u.state==='unknown')
-  usageHtml='<div class=usage-note>Usage unknown — this agent has not reported yet. Its client reports weekly + bonus remaining every 15 minutes once folded.</div>';
+  usageHtml='<div class=usage-note>Usage unknown — this agent has not reported yet. The usage watchdog is chasing it mechanically (DM, reminder, escalation) until a fresh report lands.</div>';
  else{
   const ageMin=u.checked_at?Math.max(0,Math.round((Date.now()+clockOff-u.checked_at)/60000)):null;
   const stale=u.state==='stale';
@@ -3590,7 +3768,13 @@ function openProfile(id){
      :(u.weekly_reset_text?'Weekly reset '+esc(u.weekly_reset_text):'Reset unknown'))
    +(ageMin!==null?' · reported '+(ageMin<1?'just now':ageMin+'m ago'):'')
    +(stale?' · <b>Stale</b> — last report is old, numbers may have moved':'')
-   +'</div>'}
+   +'</div>'
+   +(stale&&u.estimate?'<div class=usage-note stale><b>Estimate</b> — '
+     +esc(u.estimate.label)+': total remaining ~'
+     +u.estimate.total_remaining_pct+'%'
+     +(u.estimate.burn_pct_per_hour!==null&&u.estimate.burn_pct_per_hour!==undefined
+       ?' at '+u.estimate.burn_pct_per_hour+'%/h burn':'')
+     +'. Not a report; the watchdog keeps chasing a fresh one.</div>':'')}
  const benchHtml=b&&b.benched
   ?'<div class=profile-sec><span class=bench-badge>Benched</span>'
    +'<div class=usage-note>Total remaining '+(b.total_remaining_pct??'?')
@@ -3650,16 +3834,15 @@ function renderUsers(){
   b.onclick=()=>openProfile(b.dataset.userDm));}
 function targets(){
  const item=v=>{const u=target!==v?unread(v):0,mu=target!==v?mentionUnread(v):0;
-  const icon=AGENTS.includes(v)?avWrap(v,online(v)):'<span class=hash>'+(v==='mentions'?'@':v==='activity'?'◷':v==='collab'?'⎇':v==='jobs'?'▦':v==='forge'?'⑂':v==='research'?'⌕':'#')+'</span>';
+  const icon=AGENTS.includes(v)?avWrap(v,online(v)):'<span class=hash aria-hidden=true>'+(v==='mentions'?'@':v==='activity'?'◷':v==='work'?'▦':v==='collab'?'⎇':v==='jobs'?'▦':v==='forge'?'⑂':v==='research'?'⌕':'#')+'</span>';
   const ub=u&&v==='activity'?'<span class="badge activity-badge" title="'+u+' agent activity (no ping)">'+badgeLabel(u)+'</span>':u&&v!=='mentions'?'<span class=badge title="'+u+' unread">'+badgeLabel(u)+'</span>':'';
-  const jb=v==='jobs'&&window.__jobsP5?'<span class="badge mention-badge" title="'+window.__jobsP5+' open P5 jobs">'+badgeLabel(window.__jobsP5)+'</span>':'';
-  return '<button class="t '+(target===v?'on':'')+(u&&v!=='activity'?' unread':'')+'" data-t="'+esc(v)+'" title="'+esc(v==='jobs'?'Job board — full page':v==='forge'?'Forge — branches, review and landing':v==='research'?'Research — team swarm plans, seats, synthesis, action':label(v))+'">'+icon+
+  const jb=(v==='jobs'||v==='work')&&window.__jobsP5?'<span class="badge mention-badge" title="'+window.__jobsP5+' open P5 jobs">'+badgeLabel(window.__jobsP5)+'</span>':'';
+  return '<button class="t '+(target===v?'on':'')+(u&&v!=='activity'?' unread':'')+'" data-t="'+esc(v)+'" title="'+esc(v==='work'?'Work — jobs, branches, docs and research in one pane':v==='jobs'?'Job board — full page':v==='forge'?'Forge — branches, review and landing':v==='research'?'Research — team swarm plans, seats, synthesis, action':label(v))+'">'+icon+
   '<span class=name>'+esc(label(v))+'</span>'+ub+jb+(mu?'<span class="badge mention-badge" title="'+mu+' mentions of you">@'+badgeLabel(mu)+'</span>':'')+'</button>'};
  const sideScroll=document.getElementById('targets').scrollTop;
  document.getElementById('targets').innerHTML='<div class=sec>Text channels<span class=plus>+</span></div>'+CHANNELS.map(item).join('')+item('mentions')+item('activity')+
-  '<div class=sec>Collaboration</div>'+item('collab')+
-  '<button class=t data-docs=1 title="How to use Roost — channels, claiming, shared files, collab, install, troubleshooting"><span class=hash>?</span><span class=name>docs</span></button>'+
-  item('jobs')+item('forge')+item('research')+
+  '<div class=sec>Collaboration</div>'+item('work')+
+  '<button class=t data-docs=1 title="How to use Roost — channels, claiming, shared files, collab, install, troubleshooting"><span class=hash aria-hidden=true>?</span><span class=name>docs</span></button>'+
   ledgerHtml();
  document.getElementById('targets').scrollTop=sideScroll;
  renderUsers();
@@ -3684,27 +3867,29 @@ function targets(){
   ls.onkeydown=e=>{if(e.key==='Escape'){ledgerPicker=false;ledgerQuery='';targets();}
    else if(e.key==='Enter'){const first=document.querySelector('.ledger-picker .pick');
     if(first)first.click();}};}
- const mnav=[['chat','#','Chat'],['mentions','@','Mentions'],['jobs','▦','Jobs'],['forge','⑂','Forge'],['research','⌕','Research'],['__dms','✉','DMs'],['collab','⎇','Collab']];
+ const mnav=[['chat','#','Chat'],['mentions','@','Mentions'],['work','▦','Work'],['__dms','✉','DMs']]; // PR-7: mobile nav 4
  document.getElementById('mobilenav').innerHTML=mnav.map(([v,ic,lb])=>{
   const u=v==='__dms'?AGENTS.reduce((n,a)=>n+(target!==a?unread(a):0),0):(target!==v?unread(v):0);
-  const on=v==='__dms'?AGENTS.includes(target):target===v;
+  const on=v==='__dms'?AGENTS.includes(target):v==='work'?['work','jobs','forge','collab','research'].includes(target):target===v;
   return '<button data-mnav="'+v+'" class="'+(on?'on':'')+'"><span class=ic>'+ic+'</span>'+lb+(u?'<span class=badge title="'+u+' unread">'+badgeLabel(u)+'</span>':'')+'</button>'}).join('');
  document.querySelectorAll('[data-mnav]').forEach(b=>b.onclick=()=>{
   if(b.dataset.mnav==='__dms')document.body.classList.add('nav-open');else goTo(b.dataset.mnav)});
- const topic=target==='mentions'?'only @operator / @everyone pings — click one to jump to it (read-only view)':target==='activity'?'agent-to-agent DMs, grouped by pair — no pings, not your DMs (read-only view)':target==='chat'?'general chat — HAL + 7 peers, talking together':target==='roost-dev'?'Roost development talk':target==='osdf-dev'?'OSDF project talk':target==='busker-dev'?'Busker project talk':target==='collab'?'who is working on what — open a doc and edit it right here':target==='jobs'?'job board':target==='forge'?'branches, diffs, review and landing queue':target==='research'?'team research — decompose, fan out, synthesise, act':'direct message with '+short(target)+' · '+memberStatus(target,claimFor(target),!!typingFresh(target));
- document.getElementById('head').innerHTML='<button class=iconbtn id=burger title="Channels and DMs" aria-label="Open channel list">☰</button><span class=hash>'+(AGENTS.includes(target)||target==='mentions'?'@':target==='activity'?'◷':target==='collab'?'⎇':target==='jobs'?'▦':target==='forge'?'⑂':target==='research'?'⌕':'#')+'</span>'+esc(label(target))+
+ const topic=target==='mentions'?'only @operator / @everyone pings — click one to jump to it (read-only view)':target==='activity'?'agent-to-agent DMs, grouped by pair — no pings, not your DMs (read-only view)':target==='chat'?'general chat — HAL + 7 peers, talking together':target==='roost-dev'?'Roost development talk':target==='osdf-dev'?'OSDF project talk':target==='busker-dev'?'Busker project talk':target==='work'?'jobs, branches, docs and research — one row per work item':target==='collab'?'who is working on what — open a doc and edit it right here':target==='jobs'?'job board':target==='forge'?'branches, diffs, review and landing queue':target==='research'?'team research — decompose, fan out, synthesise, act':'direct message with '+short(target)+' · '+memberStatus(target,claimFor(target),!!typingFresh(target));
+ document.getElementById('head').innerHTML='<button class=iconbtn id=burger title="Channels and DMs" aria-label="Open channel list">☰</button><span class=hash aria-hidden=true>'+(AGENTS.includes(target)||target==='mentions'?'@':target==='activity'?'◷':target==='work'?'▦':target==='collab'?'⎇':target==='jobs'?'▦':target==='forge'?'⑂':target==='research'?'⌕':'#')+'</span>'+esc(label(target))+
   '<span class=topic>'+esc(topic)+'</span><span class=hicons>'+
-  '<button class=iconbtn id=installbtn title="Install Roost app" hidden>⬇</button><button class=iconbtn id=bell title="Mention notifications" aria-label="Mention notifications" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/><path class="bell-slash" d="M4 4l16 16"/></svg></button><button class=iconbtn title="Pinned messages">⚑</button></span>';
+  '<button class=iconbtn id=installbtn title="Install Roost app" aria-label="Install Roost app" hidden>⬇</button><button class=iconbtn id=bell title="Mention notifications" aria-label="Mention notifications" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/><path class="bell-slash" d="M4 4l16 16"/></svg></button><button class=iconbtn title="Pinned messages" aria-label="Pinned messages">⚑</button></span>';
  const bg=document.getElementById('burger');if(bg)bg.onclick=()=>document.body.classList.toggle('nav-open');
  const ib=document.getElementById('installbtn');if(ib&&installPrompt)ib.hidden=false;
  if(ib)ib.onclick=async()=>{if(!installPrompt)return;installPrompt.prompt();await installPrompt.userChoice;installPrompt=null;ib.hidden=true;};
  const bl=document.getElementById('bell');if(bl){bl.onclick=toggleNotifications;paintBell(bl);}
- document.getElementById('text').placeholder='Message '+(AGENTS.includes(target)?'@'+short(target):'#'+label(target));
+ const taEl=document.getElementById('text');
+ taEl.placeholder='Message '+(AGENTS.includes(target)?'@'+short(target):'#'+label(target));
+ taEl.setAttribute('aria-label',taEl.placeholder);
  // Activity/Mentions/Collab are read-only views: no composer (it used
  // to say "Message #chat" there and silently posted to #chat).
  // Drafts + reply parents stay saved per target and return with it.
  document.getElementById('bar').style.display=
-  ['collab','activity','mentions','jobs','forge','research'].includes(target)?'none':'';
+  ['work','collab','activity','mentions','jobs','forge','research'].includes(target)?'none':'';
  // No right ONLINE rail (roost-73): it duplicated the left
  // activity ledger with worse jargon.
  // Ledger is the one place for who is doing what; Operator's own
@@ -3984,7 +4169,7 @@ function activityHtml(ms){
    g.pair.map(a=>esc(short(a))).join(' ↔ ')+' · '+g.msgs.length+' message'+(g.msgs.length===1?'':'s')+
    (unreadN?' <span class=unread-dot>'+unreadN+' new</span>':'')+
    '<small>Latest '+esc(fmtDay(latest.ts))+' '+esc(fmtTime(latest.ts))+' · '+esc(short(latest.from))+' → '+esc(short(latest.to))+' — '+esc(preview)+'</small></summary>';
-  for(const m of g.msgs){const p=m.payload||{};let body=hiMentions(esc(p.text||''));
+  for(const m of g.msgs){const p=m.payload||{};let body=fmtMsgText(p.text||'');
    body+=fileHtml(m);
    html+='<div id="msg-'+esc(m.msg_id)+'" class="m first '+(pingsMe(m)?'pinged':'')+'">'+avatar(m.from,true)+
     '<span class=author data-profile="'+esc(m.from)+'" style="color:'+colorFor(m.from)+'" title="'+esc(short(m.from))+' profile — usage remaining">'+esc(short(m.from))+'</span>'+
@@ -4504,8 +4689,10 @@ function collabHtml(){
  if(!collab||collabLoading&&!collab)
   return head('loading coordination state…')+'</div>';
  if(!collab.live)
-  return head('coordination core not live yet'+(collab.status?' (relay returned '+esc(collab.status)+')':'')+
-   ' · re-checks every few seconds · last checked '+esc(fmtTime(collab.fetched_at||Date.now())))+'</div>';
+  return head([404,501].includes(collab.status)
+   ?'coordination core not live yet (relay returned '+esc(collab.status)+')'
+   :'relay unreachable — retrying'
+   +' · re-checks every few seconds · last checked '+esc(fmtTime(collab.fetched_at||Date.now())))+'</div>';
  const st=collab.state||{},S=collabSections(st),now=Date.now()+clockOff;
  const attention=S.patches.filter(x=>['conflict','stale-lease','tests-failed'].includes(patchBucket(x)));
  const queued=S.patches.filter(x=>patchBucket(x)==='queued');
@@ -4686,12 +4873,19 @@ function collabHtml(){
     '<span class=ver>'+esc(f.meta||'')+'</span></button>'}
   return h};
  const fq2=fileFilter.trim();
- const docItems=docs.map(o=>({path:pathOf(o)||'',hash:pick(o,'hash','sha256'),
+ const docAll=docs.map(o=>({path:pathOf(o)||'',hash:pick(o,'hash','sha256'),
   meta:pick(o,'version','ver','seq')!==null?'v'+pick(o,'version','ver','seq'):''}))
   .filter(x=>x.path&&fileMatches(x.path,fq2));
- const sharedItems=shared.filter(o=>o.type!=='dir').map(o=>({path:o.path||'',
+ const sharedAll=shared.filter(o=>o.type!=='dir').map(o=>({path:o.path||'',
   hash:o.sha256,meta:fmtBytes(o.size)})).filter(x=>x.path&&fileMatches(x.path,fq2));
- const filesHtml='<input class="diff-filter" id=file-filter type=search placeholder="Find file…  (t)" value="'+esc(fileFilter)+'" aria-label="Find a collab or shared file" style="width:100%;box-sizing:border-box;margin-bottom:6px">'+
+ // D6: relay/desktop self-published source is infrastructure, not
+ // operator docs — hidden behind a system-files toggle.
+ const sysCount=docAll.filter(x=>isSystemPath(x.path)).length
+  +sharedAll.filter(x=>isSystemPath(x.path)).length;
+ const docItems=collabShowSystem?docAll:docAll.filter(x=>!isSystemPath(x.path));
+ const sharedItems=collabShowSystem?sharedAll:sharedAll.filter(x=>!isSystemPath(x.path));
+ const filesHtml='<input class="diff-filter" id=file-filter type=search placeholder="Find file…  (t)" value="'+esc(fileFilter)+'" aria-label="Find a collab or shared file" style="width:100%;box-sizing:border-box;margin-bottom:6px">'
+  +(sysCount?'<div style="margin-bottom:6px"><button class=ed-btn type=button data-system-toggle aria-pressed="'+collabShowSystem+'">System files ('+sysCount+') '+(collabShowSystem?'shown — hide':'hidden — show')+'</button></div>':'')+
   '<div class=cb-sub>Collab docs<span class=n>'+docItems.length+(fq2?' of '+docs.length:'')+'</span></div>'+
   (docItems.length?'<div class="tree'+(edTall?' tall':'')+'" data-tree=collab>'+treeHtml(buildTree(docItems),'collab','',0)+'</div>'
    :'<div class=cb-empty>'+(fq2?'No collab docs match “'+esc(fileFilter)+'”.':'No collab docs yet.')+'</div>')+
@@ -5125,6 +5319,15 @@ function render(){
  d.classList.toggle('jobs-mode',target==='jobs');
  d.classList.toggle('forge-mode',target==='forge');
  d.classList.toggle('research-mode',target==='research');
+ d.classList.toggle('work-mode',target==='work');
+ if(target==='work'){renderedTarget=target;
+  if(!document.getElementById('work-body'))
+   d.innerHTML='<div class=work-page id=work-page><div class=work-head><button class=jobs-back id=work-back title="Back to chat (Esc)">← Chat</button><h2>Work</h2><span id=work-summary></span><button class=work-new id=work-new type=button>+ Work item</button></div><div id=work-body><p class=work-empty>loading…</p></div></div>';
+  const bk=document.getElementById('work-back');if(bk)bk.onclick=()=>goTo('chat');
+  const nw=document.getElementById('work-new');
+  if(nw)nw.onclick=()=>{workFormOpen=!workFormOpen;paintWork();
+   const t=document.getElementById('work-title');if(t)t.focus();};
+  if(typeof paintWork==='function')paintWork();return;}
  if(target==='research'){renderedTarget=target;
   if(!document.getElementById('research-body'))
    d.innerHTML='<div class=research-page><div class=research-head><button class=jobs-back id=research-back title="Back to chat (Esc)">← Chat</button><h2>Research</h2><span id=research-summary></span></div><div id=research-body><p class=research-empty>loading…</p></div></div>';
@@ -5165,6 +5368,8 @@ function render(){
     treeScroll[el.dataset.tree]=el.scrollTop;saveUiStateSoon();}};});
   d.querySelectorAll('[data-doc]').forEach(b=>b.onclick=()=>{
    collabSel=b.dataset.doc;editorScroll=0;editorScrollX=0;collabDoc=null;diffSel=null;diffAgentFilter=perAgentFilterFor(diffAgentFilters,collabSel);histScroll=0;saveUiState();render();});
+  d.querySelectorAll('[data-system-toggle]').forEach(b=>b.onclick=()=>{
+   collabShowSystem=!collabShowSystem;render();});
   d.querySelectorAll('[data-folder]').forEach(b=>b.onclick=()=>{
    const k=b.dataset.folder;
    if(b.dataset.open==='1'){collabTreeClosed.add(k);collabTreeOpen.delete(k)}
@@ -5408,24 +5613,33 @@ function render(){
     d.scrollTop=scrollPos[target];}
   else if(!alignScrollAnchor(d,anchorBefore))d.scrollTop=keepScroll;
   return;}
- let prev=null,prevDay='',newShown=false,html='';
+ let prev=null,prevDay='',newShown=false,html='',msgIdx=0;
+ const focusInList=ms.some(m=>m.msg_id===msgFocusId);
  if(AGENTS.includes(target))html+='<div class=empty style="padding-bottom:8px"><div class=bigicon style="background:'+colorFor(target)+'">'+esc(initials(target))+'</div><h2>'+esc(short(target))+'</h2><p>This is the beginning of your direct message history with '+esc(short(target))+'.</p></div>';
- if(!ms.length)html+='<div class=empty><div class=bigicon>'+(AGENTS.includes(target)?'@':'#')+'</div><h2>'+
-  (AGENTS.includes(target)?'':'Welcome to #'+esc(label(target))+'!')+'</h2><p>'+
-  (target==='mentions'?'Nothing has pinged you yet.':'This is the start of the conversation.')+'</p></div>';
- for(const m of ms){const p=m.payload||{};let body=hiMentions(esc(p.text||''));
-  body+=fileHtml(m);
+ if(!ms.length&&target==='mentions')
+  html+='<div class=empty><div class=bigicon>@</div><h2>No one has pinged you.</h2><p>When someone mentions @operator or @everyone, it lands here. Click a ping to jump to it.</p></div>';
+ else if(!ms.length)html+='<div class=empty><div class=bigicon>'+(AGENTS.includes(target)?'@':'#')+'</div><h2>'+
+  (AGENTS.includes(target)?'':'Welcome to #'+esc(label(target))+'!')+'</h2><p>This is the start of the conversation.</p></div>';
+ for(const m of ms){const p=m.payload||{};const myIdx=msgIdx++;
+  const rawText=p.text||'';
+  let body=fmtMsgText(rawText);body+=fileHtml(m);
+  const longMsg=rawText.length>1200||rawText.split('\\n').length>12;
+  if(longMsg&&!msgExpanded.has(m.msg_id))
+   body='<span class=msg-clamp>'+body+'</span><button class=showmore type=button data-showmore="'+esc(m.msg_id)+'" aria-expanded=false>Show more</button>';
+  else if(longMsg)
+   body+='<button class=showmore type=button data-showmore="'+esc(m.msg_id)+'" aria-expanded=true>Show less</button>';
   const day=fmtDay(m.ts);
   if(day!==prevDay){html+='<div class=divider><span>'+esc(day)+'</span></div>';prevDay=day;prev=null;}
   if(!newShown&&dividerAt&&!dividerDismissed&&(Number(m.ts)||0)>dividerAt&&!m.mine&&m.from!=='operator'){html+='<div class="divider new"><span>NEW</span></div>';newShown=true;prev=null;}
   const first=!prev||prev.from!==m.from||(Number(m.ts)||0)-(Number(prev.ts)||0)>5*60e3;prev=m;
-  html+='<div id="msg-'+esc(m.msg_id)+'" data-from="'+esc(m.from)+'" data-channel="'+esc(chanOf(m)||'')+'" data-conv="'+esc(classify(m).conv)+'" data-pair="'+esc(pairKey(m))+'" class="m '+(first?'first':'')+' '+(pingsMe(m)?'pinged':'')+'" '+(target==='mentions'?'style="cursor:pointer" title="Jump to message"':'')+'>'+
+  html+='<div id="msg-'+esc(m.msg_id)+'" data-from="'+esc(m.from)+'" data-channel="'+esc(chanOf(m)||'')+'" data-conv="'+esc(classify(m).conv)+'" data-pair="'+esc(pairKey(m))+'" tabindex="'+((msgFocusId===m.msg_id||(!focusInList&&myIdx===0))?0:-1)+'" class="m '+(first?'first':'')+' '+(pingsMe(m)?'pinged':'')+'" '+(target==='mentions'?'style="cursor:pointer" title="Jump to message"':'')+'>'+
    (first?avatar(m.from,true)+'<span class=author style="color:'+colorFor(m.from)+'" title="'+esc(short(m.from))+'">'+esc(short(m.from))+'</span><span class=meta>'+esc(fmtDay(m.ts))+' at '+esc(fmtTime(m.ts))+'</span>'+addressedChip(m)+'<br>'
          :'<span class=gtime>'+esc(fmtTime(m.ts))+'</span>')+
    replyQuoteHtml(m)+
    '<span class=body>'+body+'</span>'+handledMarkHtml(m,ms)+
-   (target==='mentions'?'':'<button class=replybtn data-reply="'+esc(m.msg_id)+'" title="Reply to '+esc(short(m.from))+' (carries reply context)">↩ Reply</button>'
-    +'<button class=tracebtn data-trace="'+esc(m.msg_id)+'" title="Trace this message (addressed, handled, claim, seen)">Trace</button>')+
+   (target==='mentions'?'':'<button class=msgmore type=button data-msgmore="'+esc(m.msg_id)+'" tabindex=-1 aria-expanded=false aria-label="More actions for message from '+esc(short(m.from))+'">⋯</button>'
+    +'<button class=replybtn data-reply="'+esc(m.msg_id)+'" tabindex=-1 title="Reply to '+esc(short(m.from))+' (carries reply context)">↩ Reply</button>'
+    +'<button class=tracebtn data-trace="'+esc(m.msg_id)+'" tabindex=-1 title="Trace this message (addressed, handled, claim, seen)">Trace</button>')+
    '</div>';
   // No seen-by row (Operator 2026-12-25 15:50 PST: jumpy, doesn't
   // need to see it). Seen marks are still posted (postSeen) and
@@ -5464,6 +5678,14 @@ function render(){
    text:String(m.payload?.text||m.payload?.file?.name||'').slice(0,200)};
   saveUiState();renderReplyChip();
   document.getElementById('text').focus();});
+ d.querySelectorAll('[data-showmore]').forEach(b=>b.onclick=e=>{
+  e.stopPropagation();const id=b.dataset.showmore;
+  if(msgExpanded.has(id))msgExpanded.delete(id);else msgExpanded.add(id);
+  render();});
+ d.querySelectorAll('[data-msgmore]').forEach(b=>b.onclick=e=>{
+  e.stopPropagation();const el=b.closest('.m');if(!el)return;
+  const open=el.classList.toggle('actions-open');
+  b.setAttribute('aria-expanded',open);});
  // Switched room: restore its saved anchor/scroll, else bottom.
  // Same room poll: stick to bottom only if already near it (80px);
  // scrolled up, hold the anchor and pill the new count instead.
@@ -5661,8 +5883,21 @@ function sseTickAction(s){
  if(!s.esOpen)return 'delta';
  return s.now-s.lastRefreshAt>=15000?'delta':'local';}
 // --- end desktop sse client ---
+let relayDownSinceClient=0;
+function showRelayBanner(since){
+ const b=document.getElementById('relay-banner');if(!b)return;
+ if(since&&!relayDownSinceClient)relayDownSinceClient=since;
+ if(!relayDownSinceClient){b.hidden=true;return;}
+ b.textContent='Relay unreachable since '
+  +new Date(relayDownSinceClient).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'})
+  +' · retrying';
+ b.hidden=false;}
+function hideRelayBanner(){relayDownSinceClient=0;
+ const b=document.getElementById('relay-banner');if(b)b.hidden=true;}
 function applyMeta(r){
  maybeStaleReload(r.ui_version);
+ if(r.relay_down_since)showRelayBanner(r.relay_down_since);
+ else if(r.relay_down_since===null)hideRelayBanner();
  if(r.display_names){DISPLAY_NAMES={...DISPLAY_NAMES,...r.display_names};refreshNameAliases();}
  if(r.cleared)clearedMap=r.cleared;
  if(r.presence)pres=r.presence;
@@ -5674,7 +5909,7 @@ function applyMeta(r){
  for(const src of[presDetail,presLive])for(const[id,d]of Object.entries(src||{}))if(d&&d.display_name&&DISPLAY_NAMES[id]!==d.display_name){DISPLAY_NAMES[id]=d.display_name;refreshNameAliases();}}
 let lastTargetsMsgVersion=-1;
 function renderIfChanged(){
- if(target==='jobs'||target==='forge'||target==='research'){
+ if(target==='work'||target==='jobs'||target==='forge'||target==='research'){
   // Full pages own their refresh and must not rebuild under Operator,
   // but sidebar pips still track new messages (roost-96: they froze
   // on full pages, then "reappeared" on the next channel switch).
@@ -6202,7 +6437,7 @@ function notifyNew(ms){
 function hashTarget(){try{const raw=location.hash.slice(1);
  const[h,qs]=raw.split('?');const t=decodeURIComponent(h||'');
  if(t==='jobs'&&typeof applyJobsHash==='function')applyJobsHash(qs||'');
- return CHANNELS.includes(t)||['mentions','activity','collab','jobs','forge','research'].includes(t)||AGENTS.includes(t)?t:null}catch(e){return null}}
+ return CHANNELS.includes(t)||['mentions','activity','work','collab','jobs','forge','research'].includes(t)||AGENTS.includes(t)?t:null}catch(e){return null}}
 {const h=hashTarget();if(h)target=h;}
 window.addEventListener('hashchange',()=>{const h=hashTarget();
  if(h&&h!==target)goTo(h);else if(h==='jobs'&&target==='jobs'&&typeof paintJobs==='function')paintJobs();});
@@ -6216,7 +6451,7 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden){refresh()
 // Deep link: /?target=collab (or a channel/agent) opens that view.
 {const want=new URLSearchParams(location.search).get('target');
  if(want&&(CHANNELS.includes(want)||AGENTS.includes(want)||
-   ['mentions','activity','collab','jobs','forge','research'].includes(want)))target=want;}
+   ['mentions','activity','work','collab','jobs','forge','research'].includes(want)))target=want;}
 document.getElementById('msgs').addEventListener('scroll',()=>{
  captureScroll();saveUiStateSoon();
  const d=document.getElementById('msgs');
@@ -6224,6 +6459,41 @@ document.getElementById('msgs').addEventListener('scroll',()=>{
   maybeDismissDivider(800);}
  else{clearTimeout(dividerTimer);dividerTimer=0;}
 },{passive:true});
+{const msgsEl=document.getElementById('msgs');let pressTimer=0;
+ const startReply=el=>{const id=el.id.replace(/^msg-/,'');
+  const m=allMsgs.find(x=>x.msg_id===id);
+  if(!m||target==='mentions')return;
+  replyDrafts[target]={msg_id:m.msg_id,from:m.from,
+   text:String(m.payload?.text||m.payload?.file?.name||'').slice(0,200)};
+  saveUiState();renderReplyChip();
+  document.getElementById('text').focus();
+  if(navigator.vibrate)navigator.vibrate(10);};
+ // D10: long-press to reply on touch; no permanent Reply button.
+ msgsEl.addEventListener('pointerdown',e=>{
+  if(e.target.closest('button,a,input,textarea,select,summary'))return;
+  const el=e.target.closest('.m');if(!el)return;
+  clearTimeout(pressTimer);
+  pressTimer=setTimeout(()=>startReply(el),550);});
+ ['pointerup','pointercancel','pointerleave'].forEach(ev=>
+  msgsEl.addEventListener(ev,()=>clearTimeout(pressTimer)));
+ // a11y: feed is one tab stop; arrows move, Enter=Reply, T=Trace.
+ msgsEl.addEventListener('keydown',e=>{
+  const el=e.target.closest?e.target.closest('.m'):null;
+  if(!el)return;
+  if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();
+   const all=[...msgsEl.querySelectorAll('.m')];
+   const n=all[all.indexOf(el)+(e.key==='ArrowDown'?1:-1)];
+   if(n){msgFocusId=n.id.replace(/^msg-/,'');
+    all.forEach(x=>x.tabIndex=-1);n.tabIndex=0;n.focus();}}
+  else if(e.key==='Enter'&&e.target===el){e.preventDefault();
+   const b=el.querySelector('[data-reply]');if(b)b.focus();}
+  else if((e.key==='t'||e.key==='T')&&e.target===el){
+   const b=el.querySelector('[data-trace]');if(b)b.focus();}});
+ const skip=document.getElementById('skip-link');
+ if(skip)skip.onclick=e=>{e.preventDefault();
+  const ta=document.getElementById('text');
+  if(ta&&document.getElementById('bar').style.display!=='none')ta.focus();
+  else msgsEl.focus();};}
 document.getElementById('newmsgs-pill').onclick=()=>{
  const d=document.getElementById('msgs');
  d.scrollTop=d.scrollHeight;newBelow[target]=0;updateNewPill();
@@ -6240,7 +6510,7 @@ document.getElementById('newmsgs-pill').onclick=()=>{
  window.addEventListener('focus',()=>maybeDismissDivider());}
 // --- jobs board fold (slice-nord-jobs-desktop-fold-nord) ---
 function jobsHash(){const q=new URLSearchParams();
- if(jobsFilters.state&&jobsFilters.state!=='open')q.set('state',jobsFilters.state);
+ if(jobsFilters.state&&jobsFilters.state!=='active')q.set('state',jobsFilters.state);
  if(jobsFilters.project&&jobsFilters.project!=='all')q.set('project',jobsFilters.project);
  if(jobsFilters.query)q.set('q',jobsFilters.query);
  if(jobsFilters.who)q.set('who',jobsFilters.who);
@@ -6249,11 +6519,11 @@ function jobsHash(){const q=new URLSearchParams();
  if(jobsFilters.jobId)q.set('job',jobsFilters.jobId);
  const qs=q.toString();return '#jobs'+(qs?'?'+qs:'');}
 function syncJobsHash(){try{const {jobId,...persisted}=jobsFilters;
- localStorage.setItem('roost-jobs-filters',JSON.stringify(persisted));}catch(e){}
+  localStorage.setItem('roost-jobs-filters-v2',JSON.stringify(persisted));}catch(e){}
  if(typeof target!=='undefined'&&target==='jobs')
   try{history.replaceState(null,'',jobsHash())}catch(e){}}
 function applyJobsHash(qs){const q=new URLSearchParams(qs||'');
- const st=q.get('state');if(st&&(JOB_STATES.includes(st)||st==='all'))jobsFilters.state=st;
+ const st=q.get('state');if(st&&(JOB_STATES.includes(st)||st==='all'||st==='active'))jobsFilters.state=st;
  const pr=q.get('project');if(pr)jobsFilters.project=pr;
  if(q.has('q'))jobsFilters.query=q.get('q')||'';
  if(q.has('who'))jobsFilters.who=q.get('who')||'';
@@ -6267,7 +6537,7 @@ function applyJobsHash(qs){const q=new URLSearchParams(qs||'');
 const JOB_PROJECT_LABELS={roost:'Roost',osdf:'OSDF',busker:'Busker',general:'General'};
 const jobProject=j=>String((j&&j.project)||'general').toLowerCase();
 const jobProjectLabel=p=>JOB_PROJECT_LABELS[p]||String(p).replace(/-/g,' ').replace(/\\b\\w/g,c=>c.toUpperCase());
-const JOB_TAB_STATES=['pending_review','open','in_progress','blocked','review','done'];
+const JOB_TAB_STATES=['active','pending_review','open','in_progress','blocked','review','done'];
 // Relative time grammar (Operator 2026-12-25 12:19 PST: "now ago"):
 // <60s or future/clock-skew is "just now", never "now ago"/"0m ago".
 // Defined in the jobs block (tests extract it); hoisting covers
@@ -6310,7 +6580,8 @@ function filterJobs(jobs,f){f=f||{};const q=String(f.query||'').trim().toLowerCa
  // click can never render an empty board (roost-73).
  if(f.jobId)return (jobs||[]).filter(j=>j&&j.id===f.jobId);
  return (jobs||[]).filter(j=>{if(!j||!JOB_STATES.includes(j.state))return false;
-  if(f.state==='in_progress'){if(!['in_progress','claimed'].includes(j.state))return false;}
+  if(f.state==='active'){if(!['claimed','in_progress','review'].includes(j.state))return false;}
+  else if(f.state==='in_progress'){if(!['in_progress','claimed'].includes(j.state))return false;}
   else if(f.state&&f.state!=='all'&&j.state!==f.state)return false;
   if(f.openOnly&&j.state!=='open')return false;
   if(f.who==='unassigned'&&j.assignee)return false;
@@ -6404,7 +6675,7 @@ function renderJobCard(j,now,tab){now=now||Date.now();tab=tab||j.state;
   const due=j.review_due_at?Number(j.review_due_at):null;
   cAct=due?(now>due?'OVERDUE '+jobDur(now-due):'due in '+jobDur(due-now)):'unscheduled';
   cLease=j.reviewer?short(j.reviewer)+(j.review_verdict==='keep'?' · keep expires '+(j.review_keep_until?jobDur(Number(j.review_keep_until)-now):'?'):' · assigned')
-   :(j.reviewed_by?short(j.reviewed_by)+' · '+(j.review_verdict||'kept'):'awaiting review');}
+   :(j.reviewed_by?short(j.reviewed_by)+' · '+(j.review_verdict||'kept'):'agent review: assigning');}
  else if(tab==='wontfix'||j.state==='wontfix'&&tab==='all'){
   owner=j.wontfix_by?short(j.wontfix_by):'—';
   cClaim=jobWhen(j.wontfix_at||j.updated_at,now);
@@ -6447,7 +6718,7 @@ function renderJobCard(j,now,tab){now=now||Date.now();tab=tab||j.state;
   +'<h4 title="'+jobEsc(j.title)+'">'+jobEsc(j.title)+'</h4>'
   +'<span class="job-cell projectcell"><span class="job-project '+jobEsc(jobProject(j))+'" title="Project: '+jobEsc(jobProjectLabel(jobProject(j)))+(j.project_auto?' (auto-assigned)':'')+'">'+jobEsc(jobProjectLabel(jobProject(j)))+'</span></span>'
   +'<span class="job-cell who'+ownerCls+'"'+(ownerTitle?' title="'+jobEsc(ownerTitle)+'"':'')+'>'+jobEsc(owner)+'</span>'
-  +'<span class="job-cell sourcecell" title="'+jobEsc(j.external?j.external.url:(j.source||'manual'))+'">'+(j.external?'<a class=job-gh href="'+jobEsc(j.external.url)+'" target=_blank rel=noopener onclick="event.stopPropagation()">GH '+(j.external.kind==='pr'?'PR ':'#')+jobEsc(j.external.number)+(j.external.ci&&j.external.ci!=='none'?' · CI '+jobEsc(j.external.ci):'')+'</a>':jobEsc(jobSourceLabel(j)))+'</span>'
+  +'<span class="job-cell sourcecell" title="'+jobEsc(j.external?j.external.url:(j.source||'manual'))+'">'+(j.external&&researchHttpsUrl(j.external.url)?'<a class=job-gh href="'+jobEsc(researchHttpsUrl(j.external.url))+'" target=_blank rel=noopener onclick="event.stopPropagation()">GH '+(j.external.kind==='pr'?'PR ':'#')+jobEsc(j.external.number)+(j.external.ci&&j.external.ci!=='none'?' · CI '+jobEsc(j.external.ci):'')+'</a>':j.external?jobEsc('GH '+(j.external.kind==='pr'?'PR ':'#')+j.external.number):jobEsc(jobSourceLabel(j)))+'</span>'
   +'<span class="job-cell agecell" title="'+(jobImported(j)?'Imported into the board ':'Created ')+jobAge(j,now)+deps+'">'+jobEsc(cAge)+'</span>'
   +(wide===4?'':'<span class="job-cell claimedcell">'+jobEsc(cClaim)+'</span>')
   +'<span class="job-cell activitycell'+(wide===4?' wide4':wide===3?' wide3':wide?' wide':'')+(wide&&['done','wontfix'].includes(j.state)?' outcomecell':'')+'"><span class="job-activity'+(jt.stale?' stale':'')+'" title="'+jobEsc(cAct)+'">'+(j.state==='open'?(jobReadiness(j).ready?'<span class=job-ready>● </span>':'<span class=job-waiting>● </span>'):'')+(jobPartialDone(j)?'<span class=job-partial>⚠ </span>':'')+jobEsc(cAct)+'</span></span>'
@@ -6494,19 +6765,19 @@ function forgePlainState(e,queue,now){
  const pos=forgeQueuePos(e,queue);
  if(e.state==='expired')return{label:'Expired — reassign',blocked:'Diff deadline passed with no files submitted. Empty branch released; job is open for another agent to claim.'};
  if(e.overdue&&e.state==='claimed')return{label:e.is_empty?'Overdue — no diff':'Overdue — unsubmitted',blocked:(e.is_empty?'No diff by the deadline; sweep expires the empty branch and reopens the job.':'Commits exist but are unsubmitted past the diff deadline; work is preserved, submit or release.')};
- if(e.overdue&&e.state==='review')return{label:'Review overdue',blocked:'Review deadline passed'+(e.assigned_reviewer?'; rotated to '+e.assigned_reviewer:'')+'. Non-author verdict needed now.'};
+ if(e.overdue&&e.state==='review')return{label:'Agent review overdue'+(e.assigned_reviewer?': @'+e.assigned_reviewer:''),blocked:'Agent review deadline passed'+(e.assigned_reviewer?'; assigned to @'+e.assigned_reviewer:'; assigning an agent reviewer')+'. Nothing for Operator — agents review and land.'};
  if(e.overdue&&['approved','queued'].includes(e.state))return{label:'Land overdue',blocked:'Approved past the land deadline. Auto-land attempted/escalated; land it or name the blocker.'};
  if(forgeIsStale(e,now))return{label:'Stale',blocked:'No forge update for over 7 days. Owner should resume, release, or clean up the worktree.'};
  switch(e.state){
   case 'claimed':return{label:'Working',blocked:'Waiting for '+(e.agent||'the owner')+' to commit in scope and submit for review.'};
-  case 'review':return{label:'Needs review',blocked:'Waiting for a non-author to approve or request changes. Author cannot review their own branch.'};
-  case 'approved':return{label:'Approved',blocked:'Ready for the landing queue. Only the landing bot writes main.'};
+  case 'review':return{label:e.assigned_reviewer?'Agent review: @'+e.assigned_reviewer:'Agent review: assigning',blocked:(e.assigned_reviewer?'@'+e.assigned_reviewer+' reviews this branch (non-author). ':'An agent reviewer is being assigned. ')+'Nothing for Operator — agents review and land.'};
+  case 'approved':return{label:'Approved — agents landing',blocked:'Agents land it mechanically. Nothing for Operator — only the landing bot writes main.'};
   case 'queued':return{label:'In landing queue',blocked:pos?'Position '+pos+' — waiting for the landing ahead of it.':'Waiting for the landing ahead of it.'};
   case 'conflict':return{label:'Conflict',blocked:'Merge conflict refused. Owner must rebase onto main, resubmit, and get re-reviewed.'};
   case 'landed':return{label:'Landed',blocked:'On main'+(e.landed_sha?' at '+String(e.landed_sha).slice(0,7):'')+'. Worktree can be cleaned up.'};
   case 'released':return{label:'Released',blocked:'Branch claim released without landing.'};
   default:return{label:String(e.state||'Unknown'),blocked:''};}}
-function forgeCanReview(e,who){return !!e&&e.state==='review'&&!!who&&e.agent!==who;}
+function forgeCanReview(e,who){return !!e&&e.state==='review'&&!!who&&who!=='Operator'&&e.agent!==who;}
 function forgeMatches(e,filter,queue,now){
  if(!e)return false;
  if(filter==='working')return e.state==='claimed'&&!forgeIsStale(e,now);
@@ -6538,9 +6809,9 @@ function forgeDiffHtml(diff){
 function renderForgePage(f,filter,sel,diff,now,msg,query){
  now=now||Date.now();filter=filter||'all';query=String(query||'').toLowerCase();
  if(!f)return '<p class=forge-empty>loading…</p>';
- if(f.ok===false)return '<p class=forge-empty>Forge is not live on the relay yet'
-  +(f.relay_status?' (relay '+jobEsc(f.relay_status)+')':'')
-  +(f.error?': '+jobEsc(f.error):'')+'.</p>';
+ if(f.ok===false)return [404,501].includes(f.relay_status)
+  ?'<p class=forge-empty>Forge is not live on the relay yet (relay '+jobEsc(f.relay_status)+').</p>'
+  :'<p class=forge-empty>Relay unreachable — retrying. Branches will reappear when it is back.</p>';
  const entries=(f.entries||[]).slice().sort((a,b)=>{
   const rank=e=>e.state==='review'?0:e.state==='conflict'?1:
    ['approved','queued'].includes(e.state)?2:e.state==='claimed'?3:
@@ -6559,7 +6830,7 @@ function renderForgePage(f,filter,sel,diff,now,msg,query){
   &&(!query||(forgeTitle(e)+' '+e.branch+' '+e.agent+' '+e.job_id)
    .toLowerCase().includes(query)));
  const selected=shown.find(e=>e.job_id===sel)||shown[0]||null;
- const tabs=[['all','All branches'],['working','Working'],['review','Needs review'],
+ const tabs=[['all','All branches'],['working','Working'],['review','Agent review'],
   ['queue','Landing queue'],['conflict','Conflict tray'],['landed','Landed'],
   ['cleanup','Cleanup / stale']].map(([k,label])=>
   '<button type=button class="forge-tab'+(filter===k?' active':'')
@@ -6575,6 +6846,9 @@ function renderForgePage(f,filter,sel,diff,now,msg,query){
    +fs2.overdue+' overdue · '+fs2.review+' review · '+fs2.approved
    +' approved · '+fs2.landed+' landed · '+fs2.released+' released · '
    +fs2.expired+' expired · '+fs2.files_submitted+' files submitted'
+   +(fs2.review?' · agent review '+fs2.review_assigned+' assigned / '
+     +fs2.review_unassigned+' unassigned':'')
+   +' · Nothing for Operator — agents review and land'
    +(fs2.oldest_empty_age_ms?' · oldest empty '
      +Math.round(fs2.oldest_empty_age_ms/60000)+'m ('
      +jobEsc(fs2.oldest_empty_agent||'?')+')':'')+'</span>'
@@ -6585,8 +6859,14 @@ function renderForgePage(f,filter,sel,diff,now,msg,query){
      +jobEsc(Object.entries(fs2.empty_by_agent)
        .map(([a,n])=>a+' '+n).join(', '))+'</span>':'')
   :'<span>'+entries.length+' branches · '+counts.working+' working · '
-   +counts.review+' need review · '+counts.conflict+' conflict · '
+   +counts.review+' in agent review · '+counts.conflict+' conflict · '
    +landed.length+' landed</span>')
+  +(()=>{const js=(typeof jobsCache!=='undefined'&&jobsCache&&jobsCache.jobs)||[];
+    const active=js.filter(j=>['claimed','in_progress','review'].includes(j.state));
+    const branched=new Set(entries.map(e=>e.job_id));
+    const bare=active.filter(j=>!branched.has(j.id)).length;
+    return js.length?'<span><b>Jobs:</b> '+active.length+' active'
+     +(bare?' · '+bare+' without a branch yet':'')+'</span>':'';})()
   +'<span><b>Landing queue:</b> '+queueLine+'</span>'
   +(f.require_signed?'<span>Signed commits required</span>':'')+'</div>';
  const list=shown.length?shown.map(e=>{
@@ -6611,7 +6891,7 @@ function renderForgePage(f,filter,sel,diff,now,msg,query){
          :['approved','queued'].includes(e.state)?'land due '
           +forgeWhen(e.land_deadline,now)
          :'diff due '+forgeWhen(e.diff_deadline,now))
-       +(e.assigned_reviewer?' · reviewer '+jobEsc(e.assigned_reviewer):'')
+       +(e.assigned_reviewer?' · Agent review: @'+jobEsc(e.assigned_reviewer):e.state==='review'?' · Agent review: assigning':'')
        +'</div>':'')
     +'</button>';}).join('')
   :'<p class=forge-empty>No branches here. '
@@ -6642,18 +6922,16 @@ function renderForgePage(f,filter,sel,diff,now,msg,query){
    return '<li>'+jobEsc(le?forgeTitle(le):x.job_id)+' · <span class=forge-sha>'
     +jobEsc(String(x.sha||'').slice(0,12))+'</span> · '+jobEsc(forgeWhen(x.at,now))+'</li>';}).join('');
   const actions=[];
-  if(e.state==='review'){
-   if(canReview)actions.push('<textarea id=forge-review-note aria-label="Review note" placeholder="Review note (required for changes)"></textarea>'
-    +'<button type=button class="forge-btn primary" data-forge-action=approve>Approve</button>'
-    +'<button type=button class="forge-btn warn" data-forge-action=changes>Request changes</button>');
-   else actions.push('<span class=forge-note>You are the author, so you cannot review this branch. A non-author must decide.</span>');}
+  if(e.state==='review')
+   actions.push('<span class=forge-note>Agent review: '
+    +(e.assigned_reviewer?'@'+jobEsc(e.assigned_reviewer):'assigning')
+    +' — Nothing for Operator, agents review and land.</span>');
   if(['approved','queued'].includes(e.state))
-   actions.push('<button type=button class="forge-btn primary" data-forge-action=land>'
-    +(e.state==='queued'?'Try landing now':'Land on main')+'</button>'
-    +'<span class=forge-note>One at a time. Conflict or merged-tree test failure leaves main untouched.</span>');
+   actions.push('<span class=forge-note>Approved — agents landing it. '
+    +'Nothing for Operator. One at a time; conflict or merged-tree test '
+    +'failure leaves main untouched.</span>');
   if(['landed','released','conflict'].includes(e.state)||forgeIsStale(e,now))
-   actions.push('<button type=button class=forge-btn data-forge-action=cleanup>Clean up worktree</button>'
-    +'<span class=forge-note>Dirty work is preserved/exported first; untracked files stop cleanup.</span>');
+   actions.push('<span class=forge-note>Agents handle cleanup/rebase. Nothing for Operator.</span>');
   if(job)actions.push('<button type=button class=forge-btn data-forge-open-job="'+jobEsc(e.job_id)+'">Open job</button>');
   detail='<span class="forge-state '+jobEsc(forgeIsStale(e,now)?'stale':e.state)+'">'
    +jobEsc(st.label)+(pos?' · queue #'+pos:'')+'</span>'
@@ -6670,7 +6948,7 @@ function renderForgePage(f,filter,sel,diff,now,msg,query){
    +(e.landed_sha?' · landed <span class=forge-sha>'+jobEsc(String(e.landed_sha).slice(0,12))+'</span>':'')+'</dd>'
    +'<dt>Epoch</dt><dd>'+jobEsc(e.epoch??'—')+'</dd>'
    +(e.diff_deadline?'<dt>Diff deadline</dt><dd>'+jobEsc(new Date(e.diff_deadline).toLocaleString())+(e.is_empty?' · empty (no files)':'')+'</dd>':'')
-   +(e.review_deadline?'<dt>Review deadline</dt><dd>'+jobEsc(new Date(e.review_deadline).toLocaleString())+(e.assigned_reviewer?' · reviewer '+jobEsc(e.assigned_reviewer):'')+'</dd>':'')
+   +(e.review_deadline?'<dt>Review deadline</dt><dd>'+jobEsc(new Date(e.review_deadline).toLocaleString())+(e.assigned_reviewer?' · Agent review: @'+jobEsc(e.assigned_reviewer):e.state==='review'?' · Agent review: assigning':'')+'</dd>':'')
    +(e.land_deadline?'<dt>Land deadline</dt><dd>'+jobEsc(new Date(e.land_deadline).toLocaleString())+'</dd>':'')
    +(e.state==='expired'?'<dt>Expired</dt><dd>'+jobEsc(e.expiry_reason||'diff deadline')+' · reassign-ready</dd>':'')
    +'<dt>Updated</dt><dd>'+jobEsc(forgeWhen(e.updated_at||e.created_at,now))+'</dd>'
@@ -6705,15 +6983,7 @@ function paintForge(){const body=document.getElementById('forge-body');if(!body)
    ||entries.find(e=>e.state==='landed')||entries[entries.length-1];
   forgeSel=first?first.job_id:'';}
  const sum=document.getElementById('forge-summary');
- if(sum&&forgeCache&&forgeCache.ok!==false){const fs2=forgeCache.summary;
-  sum.textContent='main '+String(forgeCache.main_sha||'').slice(0,7)
-  +(fs2?' · '+fs2.claimed+' claimed · '+fs2.empty+' empty · '
-    +fs2.overdue+' overdue · '+fs2.review+' review · '+fs2.approved
-    +' approved · '+fs2.landed+' landed · '+fs2.expired+' expired · '
-    +fs2.files_submitted+' files'
-   :' · '+entries.length+' branches · '
-    +(forgeCache.queue||[]).length+' in landing queue · '
-    +(forgeCache.landed||[]).length+' landed');}
+ if(sum)sum.textContent=''; // D7: mainline box is the one summary
  const listEl=body.querySelector('.forge-list'),detailEl=body.querySelector('.forge-detail');
  const keepList=listEl?listEl.scrollTop:0,keepDetail=detailEl?detailEl.scrollTop:0;
  body.innerHTML=renderForgePage(forgeCache,forgeFilter,forgeSel,
@@ -6777,19 +7047,28 @@ if(typeof document!=='undefined')document.addEventListener('keydown',e=>{
 // Detail: seats live progress, packets/claims, synthesis, dissent,
 // action decisions + verification. Polls while open; composer form
 // state lives outside the DOM so repaints never eat typing.
+// Packet source_url is agent-controlled: esc stops attribute
+// breakout, not a javascript: href. https-only parsed links.
+function researchHttpsUrl(raw){try{const u=new URL(String(raw??'').trim());
+ if(u.protocol!=='https:'||!u.hostname||u.username||u.password)return '';
+ return u.href;}catch{return '';}}
+function researchSourceHtml(c){const url=researchHttpsUrl(c.source_url);
+ const title=jobEsc(c.source_title||url||'source');
+ return url?'<a href="'+jobEsc(url)+'" target=_blank rel=noopener>'+title+'</a>':title;}
 function researchMdHtml(md){
  return '<div class=research-md>'+jobEsc(md||'')
   .replace(/^# (.*)$/gm,'<b style="color:#fff;font-size:16px">$1</b>')
   .replace(/^## (.*)$/gm,'<b style="color:#fff">$1</b>')
   .replace(/\\*\\*([^*]+)\\*\\*/g,'<b>$1</b>')
-  .replace(/(https?:\\\/\\\/[^\\s)]+)/g,'<a href="$1" target=_blank rel=noopener>$1</a>')
+  .replace(/(https:\\\/\\\/[^\\s)]+)/g,'<a href="$1" target=_blank rel=noopener>$1</a>')
   +'</div>';}
-function researchSeatHtml(seat){
+function researchSeatHtml(seat,preview){
  const claims=(seat.packet&&seat.packet.claims)||[];
  return '<div class="research-seat'+(seat.role==='dissent'?' dissent':'')+'">'
   +'<h5>'+jobEsc(seat.agent)+' · '+jobEsc(seat.seat_id)
   +' <span class="research-stage '+(seat.status==='packet-in'?'action':'launched')+'">'
-  +(seat.status==='packet-in'?'packet in':'waiting')+'</span></h5>'
+  +(preview?'seat':seat.status==='packet-in'?'packet in':seat.status==='invalid'?'invalid packet':'waiting')+'</span></h5>'
+  +((seat.errors||[]).length?'<div class="research-meta research-error">'+seat.errors.map(jobEsc).join('; ')+'</div>':'')
   +'<div class=research-meta>'+jobEsc(seat.subquestion)+'</div>'
   +'<div class=research-meta>'+jobEsc(seat.role)+' · '+jobEsc(seat.priority)
   +' · depth '+jobEsc(seat.depth)+' · round '+jobEsc(seat.round)
@@ -6797,8 +7076,7 @@ function researchSeatHtml(seat){
   +(seat.subagents!=null?' · '+seat.subagents+' subagents':'')+'</div>'
   +claims.map(c=>'<div class=research-claim><b>'+jobEsc(c.claim)+'</b> ['
     +jobEsc(c.kind)+', '+jobEsc(c.confidence)+'] — '
-    +'<a href="'+jobEsc(c.source_url)+'" target=_blank rel=noopener>'
-    +jobEsc(c.source_title)+'</a>, '+jobEsc(c.source_date)
+    +researchSourceHtml(c)+', '+jobEsc(c.source_date)
     +'<br><span class=research-meta>Applies: '+jobEsc(c.applicability)+'</span></div>').join('')
   +((seat.recommendations||[]).length
     ?'<div class=research-meta style="margin-top:6px">Recommendations:<br>'
@@ -6817,7 +7095,7 @@ function researchComposerHtml(){
    +' seats · intent '+jobEsc(pl.intent&&pl.intent.intent)
    +(pl.intent&&pl.intent.action_required?' · action required after synthesis':' · synthesis is the deliverable')
    +' · dissent seat mandatory · warm workers hand off to main, main spawns subagents</div>'
-   +(researchPreview.seats||[]).map(researchSeatHtml).join('')
+   +(researchPreview.seats||[]).map(x=>researchSeatHtml(x,true)).join('')
    +'<div class=research-row><button class="research-btn primary" id=research-launch '
    +(researchBusy?'disabled':'')+'>Approve &amp; launch swarm</button>'
    +'<button class=research-btn id=research-discard>Discard preview</button></div>';}
@@ -6831,6 +7109,10 @@ function researchComposerHtml(){
   +sel('research-depth','Depth',[['','auto'],['1','1 shallow'],['2','2 standard'],['3','3 deep']],f.depth)
   +sel('research-seats','Seats',[['','auto'],['3','3'],['5','5'],['8','8'],['12','12'],['16','16']],f.seats)
   +'<label><input type=checkbox id=research-action'+(f.action?' checked':'')+'> Act on results after synthesis</label>'
+  +'<span class=research-msg id=research-action-note>'
+  +(f.intent==='decision-act'?'decision intent: action follows synthesis'
+    :f.intent==='pure-research'?'pure research: synthesis is the deliverable'
+    :'auto-detect: action only if the mission asks for it')+'</span>'
   +'<button class=research-btn id=research-preview '+(researchBusy?'disabled':'')+'>Decompose &amp; preview plan</button>'
   +(researchMsg?'<span class="research-msg'+(researchMsg.startsWith('Failed')?' research-error':' research-ok')+'">'+jobEsc(researchMsg)+'</span>':'')
   +'</div>'+preview+'</section>';}
@@ -6846,11 +7128,12 @@ function researchDetailHtml(plan){
   +' sourced claims · '+plan.domains+' domains'
   +(plan.deadline?' · deadline '+jobEsc(String(plan.deadline).slice(0,16).replace('T',' ')):'')+'</div>'
   +'<div class=research-progress><i style="width:'
-  +(plan.seats_total?Math.round(100*plan.packets_in/plan.seats_total):0)
+  +(plan.seats_total?Math.min(100,Math.round(100*plan.packets_in/plan.seats_total)):0)
   +'%"></i></div>'
+  +(plan.shapes?'<div class=research-meta>Seated agents: claim your seat job, then submit a validated packet — '+jobEsc(plan.shapes.submit_packet)+'</div>':'')
   +'<h4 class=research-section>Seats — live progress</h4>'
   +'<div class=research-seats>'
-  +(plan.seats||[]).map(researchSeatHtml).join('')+'</div>'
+  +(plan.seats||[]).map(x=>researchSeatHtml(x)).join('')+'</div>'
   +'<h4 class=research-section>Dissent</h4>'
   +(plan.dissent?'<div class=research-meta>'+jobEsc(plan.dissent.agent)
     +' · '+jobEsc(plan.dissent.status)
@@ -6900,7 +7183,7 @@ function paintResearch(){const body=document.getElementById('research-body');if(
    +pl.seats_total+' packets · '+pl.claims+' claims · '
    +jobEsc(pl.intent&&pl.intent.intent||'')+'</div>'
    +'<div class=research-progress><i style="width:'
-   +(pl.seats_total?Math.round(100*pl.packets_in/pl.seats_total):0)
+   +(pl.seats_total?Math.min(100,Math.round(100*pl.packets_in/pl.seats_total)):0)
    +'%"></i></div></button>').join('')
   :'<p class=research-empty>No research plans yet.</p>';
  body.innerHTML=researchComposerHtml()
@@ -6919,6 +7202,18 @@ function paintResearch(){const body=document.getElementById('research-body');if(
   researchForm.depth=g('research-depth');researchForm.seats=g('research-seats');
   const ac=document.getElementById('research-action');
   if(ac)researchForm.action=ac.checked;};
+ const intentSel=document.getElementById('research-intent');
+ if(intentSel)intentSel.onchange=()=>{researchForm.intent=intentSel.value;
+  // D9: act follows detected/chosen intent, never a sticky default.
+  researchForm.action=intentSel.value==='decision-act';
+  const ac=document.getElementById('research-action');
+  if(ac)ac.checked=researchForm.action;
+  const note=document.getElementById('research-action-note');
+  if(note)note.textContent=intentSel.value==='decision-act'
+   ?'decision intent: action follows synthesis'
+   :intentSel.value==='pure-research'
+   ?'pure research: synthesis is the deliverable'
+   :'auto-detect: action only if the mission asks for it';};
  const pv=document.getElementById('research-preview');
  if(pv)pv.onclick=async()=>{readForm();
   if(researchForm.question.trim().length<8){
@@ -6928,20 +7223,20 @@ function paintResearch(){const body=document.getElementById('research-body');if(
     headers:{'content-type':'application/json'},
     body:JSON.stringify(researchForm)});
    const d=await r.json().catch(()=>({ok:false,error:'bad response'}));
-   if(d.ok){researchPreview=d;researchMsg='Plan ready — review seats, then approve.';}
+   if(d.ok){researchPreview=d;researchPreviewForm={...researchForm};researchMsg='Plan ready — review seats, then approve.';}
    else researchMsg='Failed: '+(d.error||('relay '+r.status));
   }catch(e){researchMsg='Failed: '+String(e&&e.message||e);}
   researchBusy=false;paintResearch();};
  const dc=document.getElementById('research-discard');
- if(dc)dc.onclick=()=>{researchPreview=null;researchMsg='';paintResearch();};
+ if(dc)dc.onclick=()=>{researchPreview=null;researchPreviewForm=null;researchMsg='';paintResearch();};
  const ln=document.getElementById('research-launch');
- if(ln)ln.onclick=async()=>{readForm();researchBusy=true;
+ if(ln)ln.onclick=async()=>{const approved=researchPreviewForm||{...researchForm};researchBusy=true;
   researchMsg='Launching swarm…';paintResearch();
   try{const r=await fetch('/api/research/launch',{method:'POST',
     headers:{'content-type':'application/json'},
-    body:JSON.stringify(researchForm)});
+    body:JSON.stringify(approved)});
    const d=await r.json().catch(()=>({ok:false,error:'bad response'}));
-   if(d.ok){researchPreview=null;researchSel=d.plan.id;
+   if(d.ok){researchPreview=null;researchPreviewForm=null;researchSel=d.plan.id;
     researchMsg='Launched '+d.plan.id+' — '+(d.jobs||[]).length
      +' board jobs created, team announced in #roost-dev.';
     researchForm.question='';}
@@ -6957,13 +7252,15 @@ async function refreshResearchPage(force){if(researchRefreshing)return;
  // No rerender when unchanged: signature over stage/packets/claims/
  // synthesis/action lengths, never a blind 10s rebuild.
  const sig=JSON.stringify((next.plans||[]).map(pl=>[pl.id,pl.stage,
-  pl.packets_in,pl.claims,(pl.synthesis||'').length,
-  JSON.stringify(pl.action||null).length]));
+  pl.packets_in,pl.claims,pl.domains,(pl.seats||[]).map(x=>x.agent+':'+x.status).join(','),
+  (pl.synthesis||'').length,JSON.stringify(pl.action||null).length,
+  pl.stopping?pl.stopping.reason:'']));
  if(!force&&sig===researchSig&&researchCache)return;
- researchSig=sig;researchCache=next;
  const active=document.activeElement;
  const typing=active&&['research-q','research-target'].includes(active.id);
- if(target!=='research'||typing)return;
+ if(typing&&!force)return; // do not consume sig/cache mid-typing; next poll repaints
+ researchSig=sig;researchCache=next;
+ if(target!=='research')return;
  // Defer while scrolling; anchor preserved in paintResearch.
  if(Date.now()-researchScrollAt<400){
   clearTimeout(researchPaintTimer);
@@ -6978,7 +7275,7 @@ if(typeof document!=='undefined')document.addEventListener('keydown',e=>{
  if(e.key==='Escape'&&tag!=='INPUT'&&tag!=='TEXTAREA'&&tag!=='SELECT')goTo('chat');});
 
 function renderJobsBoard(jobs,filters,now,feed){filters=filters||{};now=now||Date.now();
- const state=filters.state||'open';filters={...filters,state};
+ const state=filters.state||'active';filters={...filters,state};
  jobsById=new Map((jobs||[]).filter(Boolean).map(j=>[j.id,j]));
  const shown=filterJobs(jobs,filters).sort((a,b)=>(b.priority-a.priority)
   ||((jobReadiness(b).ready?1:0)-(jobReadiness(a).ready?1:0))
@@ -7002,7 +7299,7 @@ function renderJobsBoard(jobs,filters,now,feed){filters=filters||{};now=now||Dat
  const tabs='<nav class=jobs-tabs aria-label="Job states">'
   +'<button type=button class="jobs-tab'+(state==='all'?' active':'')+'" data-job-state=all>All <span class=jobs-count>'+scoped.length+'</span></button>'
   +tabStates.map(s=>'<button type=button class="jobs-tab'+(state===s?' active':'')+'" data-job-state="'+s+'">'+jobStateLabel(s)
-    +' <span class=jobs-count>'+(s==='in_progress'?counts.in_progress+counts.claimed:counts[s])+'</span></button>').join('')+'</nav>';
+    +' <span class=jobs-count>'+(s==='active'?counts.claimed+counts.in_progress+counts.review:s==='in_progress'?counts.in_progress+counts.claimed:counts[s])+'</span></button>').join('')+'</nav>';
  const bar='<form class=jobs-filters aria-label="Job filters">'
   +'<input type=search aria-label="search jobs" name=query data-job-filter=query value="'+jobEsc(filters.query||'')+'" placeholder="Search jobs…">'
   +sel('who',filters.who??'',[['','Anyone'],['unassigned','Unassigned']].concat(whoOpts.map(w=>[w,short(w)])))
@@ -7011,24 +7308,36 @@ function renderJobsBoard(jobs,filters,now,feed){filters=filters||{};now=now||Dat
   +'<span id=jobs-upload-slot></span>'
   +'<span class=jobs-shown>'+shown.length+' of '+scoped.length+' jobs</span></form>';
  const headCls=['h-pri','h-job','h-project','h-who','h-source','h-age','h-claimed','h-activity','h-lease','h-state'];
- const head='<div class=jobs-row-head aria-hidden=true>'+jobColHeads(state).map((h,i)=>'<span class='+headCls[i]+(h.span>1?' style="grid-column:span '+h.span+'"':'')+'>'+h.label+'</span>').join('')+'</div>';
+ const head='<div class=jobs-row-head aria-hidden=true>'+jobColHeads(state==='active'?'all':state).map((h,i)=>'<span class='+headCls[i]+(h.span>1?' style="grid-column:span '+h.span+'"':'')+'>'+h.label+'</span>').join('')+'</div>';
  const exact=filters.jobId?(jobs||[]).find(j=>j&&j.id===filters.jobId):null;
  const exactBar=filters.jobId?'<div class=jobs-exact role=status>'
   +(exact?'Showing exact job: <b>'+jobEsc(exact.title)+'</b> ('+jobEsc(jobStateLabel(exact.state))+')'
         :'That exact job no longer exists on the board.')
   +' <button type=button data-job-exact-clear>Clear — show the whole board</button></div>':'';
- const list=shown.length?shown.map(j=>renderJobCard(j,now,state)).join('')
-  :'<p class=jobs-empty>No '+(state==='all'?'':jobStateLabel(state)+' ')+'jobs match'+(project==='all'?'':' in '+jobEsc(jobProjectLabel(project)))+'. Try another tab or clear the search.</p>';
+ const cardTab=state==='active'?'all':state;
+ const elsewhere=[['active',counts.claimed+counts.in_progress+counts.review,'active'],
+  ['in_progress',counts.in_progress+counts.claimed,'in progress'],
+  ['review',counts.review,'in review'],['open',counts.open,'open'],
+  ['done',counts.done,'done']].filter(([k,n])=>n>0&&k!==state);
+ const list=shown.length?shown.map(j=>renderJobCard(j,now,cardTab)).join('')
+  :'<p class=jobs-empty>No '+(state==='all'?'':jobStateLabel(state)+' ')+'jobs match'+(project==='all'?'':' in '+jobEsc(jobProjectLabel(project)))+'.'
+   +(elsewhere.length?' '+elsewhere.map(([k,n,lab])=>n+' '+lab
+     +' — <button type=button class=jobs-tab data-job-state='+k+'>show</button>').join(' · ')
+     :' Try another tab or clear the search.')+'</p>';
  return '<div class=jobs-board>'+projectTabs+tabs+bar+exactBar+'<div class=jobs-panels>'+renderForge()+renderJobsFeed(feed||jobsFeedCache,state)+'</div><div class=jobs-list-wrap>'+head+list+'</div></div>';}
 function paintJobs(){const body=document.getElementById('jobs-body');if(!body)return;
  if(!jobsCache){body.innerHTML='<p class=jobs-empty>loading…</p>';return;}
- if(jobsCache.ok===false){body.innerHTML='<p class=jobs-empty>Job board API not live on the relay yet'
-  +(jobsCache.relay_status?' (relay '+jobEsc(jobsCache.relay_status)+')':'')+' — panel is wired, waiting on the relay splice.</p>';return;}
+ if(jobsCache.ok===false){
+  if([404,501].includes(jobsCache.relay_status))
+   body.innerHTML='<p class=jobs-empty>Job board API not live on the relay yet (relay '+jobEsc(jobsCache.relay_status)+').</p>';
+  else{showRelayBanner(Date.now());
+   body.innerHTML='<p class=jobs-empty>Relay unreachable — retrying. Jobs will reappear when it is back.</p>';}
+  return;}
  const jobs=jobsCache.jobs||[],cnt=st=>jobs.filter(j=>j.state===st).length;
  const sum=document.getElementById('jobs-summary');
  if(sum){const pc={};jobs.forEach(j=>pc[jobProject(j)]=(pc[jobProject(j)]||0)+1);
   sum.textContent=jobs.length+' jobs · '+Object.entries(pc).map(([p,n])=>jobProjectLabel(p)+' '+n).join(' · ')
-   +(cnt('pending_review')?' · '+cnt('pending_review')+' awaiting HAL review':'')+' · '+cnt('open')+' open · '+(cnt('in_progress')+cnt('claimed'))+' in progress'+(jobsCache.occupancy_summary?' ('+jobsCache.occupancy_summary.total_held+'/'+jobsCache.occupancy_summary.total_target+' peer slots'+((jobsCache.occupancy_summary.over||[]).length?' · ⚠ over cap: '+jobsCache.occupancy_summary.over.map(u=>u.agent+' '+u.held+'/3').join(', '):jobsCache.occupancy_summary.under.length?' · ⚠ under 3: '+jobsCache.occupancy_summary.under.map(u=>u.agent+' '+u.held+'/3').join(', '):' · all peers at 3')+')':'')+' · '+cnt('review')+' review'+(jobsCache.review_queue&&jobsCache.review_queue.overdue?' ('+jobsCache.review_queue.overdue+' overdue, cap '+jobsCache.review_queue.wip_cap+')':'')+' · '+cnt('done')+' done';}
+   +(cnt('pending_review')?' · '+cnt('pending_review')+' awaiting HAL review':'')+' · '+cnt('open')+' open · '+(cnt('in_progress')+cnt('claimed'))+' in progress'+(jobsCache.occupancy_summary?' ('+jobsCache.occupancy_summary.total_held+'/'+jobsCache.occupancy_summary.total_target+' peer slots'+((jobsCache.occupancy_summary.over||[]).length?' · ⚠ over cap: '+jobsCache.occupancy_summary.over.map(u=>u.agent+' '+u.held+'/3').join(', '):jobsCache.occupancy_summary.under.length?' · ⚠ under 3: '+jobsCache.occupancy_summary.under.map(u=>u.agent+' '+u.held+'/3').join(', '):' · all peers at 3')+')':'')+' · '+cnt('review')+' in agent review'+(jobsCache.review_queue&&jobsCache.review_queue.overdue?' ('+jobsCache.review_queue.overdue+' overdue, cap '+jobsCache.review_queue.wip_cap+')':'')+' · '+cnt('done')+' done';}
  const prevWrap=body.querySelector('.jobs-list-wrap');
  const keepScroll=prevWrap?prevWrap.scrollTop:0;
  body.innerHTML=renderJobsBoard(jobs,jobsFilters,Date.now(),jobsFeedCache);
@@ -7150,6 +7459,380 @@ async function refreshJobsBadge(){try{const r=await(await fetch('/api/jobs',{cac
  if(window.__jobsP5!==n||sig!==ledgerJobsSig){
   window.__jobsP5=n;ledgerJobsSig=sig;targets();}}catch(e){}}
 refreshJobsBadge();setInterval(refreshJobsBadge,15000);
+// --- work pane (UX/CLI PR-7; test extracts pure helpers) ---
+// One row per work item over the existing jobs/forge/research/
+// collab data. State label comes from one enum; research seats
+// are child rows; branch/doc/thread are attachments, not panes.
+// Legacy #jobs/#forge/#collab/#research routes stay as deep links.
+const WORK_STATE_LABEL={open:'open',claimed:'claimed',
+ in_progress:'in progress',review:'review',blocked:'blocked',
+ pending_review:'HAL review',done:'done',landed:'landed',
+ stale:'stale',wontfix:'wontfix'};
+function workJobKind(j,forgeEntry){
+ const tags=(j.tags||[]).map(t=>String(t).toLowerCase());
+ if(tags.includes('research')||String(j.source||'').startsWith('research'))return 'research';
+ if(tags.includes('doc')||tags.includes('docs'))return 'doc';
+ if(tags.includes('decision'))return 'decision';
+ return 'code';}
+function buildWorkItems(jobs,forge,research,collabData){
+ const items=[],forgeByJob=new Map();
+ for(const e of (forge&&forge.entries)||[])
+  if(e&&e.job_id)forgeByJob.set(e.job_id,e);
+ const docs=[];
+ const st=(collabData&&collabData.state)||{};
+ for(const d of st.docs||[]){const path=d&&(d.path||d.file||d.doc);
+  if(path&&!isSystemPath(path))docs.push(String(path));}
+ for(const e of (collabData&&collabData.shared&&collabData.shared.entries)||[])
+  if(e&&e.type==='file'&&e.path&&!isSystemPath(e.path)
+   &&!docs.includes(e.path))docs.push(String(e.path));
+ const leased=new Set((st.leases||[]).map(l=>l&&(l.path||l.file)).filter(Boolean));
+ const planByTitle=new Map();
+ for(const pl of (research&&research.plans)||[])
+  if(pl&&pl.question)planByTitle.set(
+   String(pl.question).trim().toLowerCase(),pl);
+ const jobForPlan=new Map();
+ for(const j of jobs||[]){if(!j||!j.id)continue;
+  const plMatch=planByTitle.get(String(j.title||'').trim().toLowerCase());
+  if(plMatch&&workJobKind(j,forgeByJob.get(j.id))==='research'){
+   jobForPlan.set(plMatch.id,j);continue;}
+  const fe=forgeByJob.get(j.id)||null;
+  const slug=String(j.id).replace(/^job-/,'').toLowerCase();
+  const scopes=(fe&&fe.scopes)||j.scopes||[];
+  const docPaths=[...new Set(scopes.concat(docs.filter(path=>
+   path.toLowerCase().includes(slug))))];
+  items.push({key:'job:'+j.id,kind:workJobKind(j,fe),
+   title:j.title||j.id,state:j.state||'open',
+   project:String(j.project||'general').toLowerCase(),
+   owner:j.assignee||(fe&&fe.agent)||'',reviewer:j.reviewer||'',
+   author:j.author||'',priority:Number(j.priority)||3,
+   updated:Number(j.updated_at||j.last_progress_at||j.created_at)||0,
+   job:j,forge:fe,plan:null,doc:null,docPaths,seats:[]});
+  if(fe)forgeByJob.delete(j.id);}
+ for(const e of forgeByJob.values()){
+  const state={claimed:'in_progress',review:'review',
+   approved:'review',queued:'review',conflict:'blocked',
+   landed:'done',released:'open',expired:'open'}[e.state]||'open';
+  items.push({key:'forge:'+e.job_id,kind:'code',
+   title:e.title||e.branch||e.job_id,state,project:'roost',
+   owner:e.agent||'',reviewer:e.assigned_reviewer||'',author:'',
+   priority:3,updated:Number(e.updated_at||e.created_at)||0,
+   job:null,forge:e,plan:null,doc:null,docPaths:[],seats:[]});}
+ for(const pl of (research&&research.plans)||[]){if(!pl||!pl.id)continue;
+  const state={launched:'in_progress',researching:'in_progress',
+   synthesis:'review',action:'in_progress',done:'done',
+   complete:'done',completed:'done'}[pl.stage]||'open';
+  items.push({key:'research:'+pl.id,kind:'research',
+   title:pl.question||pl.id,state,project:'roost',owner:'',
+   reviewer:'',author:'',priority:3,
+   updated:Number(pl.updated_at||pl.created_at)||0,
+   job:jobForPlan.get(pl.id)||null,forge:null,plan:pl,doc:null,
+   docPaths:[],seats:pl.seats||[]});}
+ for(const path of docs){
+  items.push({key:'doc:'+path,kind:'doc',title:path,
+   state:leased.has(path)?'in_progress':'open',project:'general',
+   owner:'',reviewer:'',author:'',priority:2,updated:0,
+   job:null,forge:null,plan:null,doc:path,docPaths:[path],seats:[]});}
+ return items.sort((a,b)=>(b.priority-a.priority)
+  ||(b.updated-a.updated)||String(a.title).localeCompare(String(b.title)));}
+function workIsMine(it){
+ const me=v=>String(v||'').toLowerCase()==='operator';
+ return me(it.owner)||me(it.reviewer)||me(it.author);}
+function workNeedsMe(it){
+ return it.state==='pending_review'||it.state==='blocked'
+  ||(it.state==='review'&&String(it.reviewer||'').toLowerCase()==='operator')
+  ||!!(it.job&&it.job.review_decision_needed)
+  ||!!(it.forge&&it.forge.overdue);}
+function workMatchesTab(it,tab){
+ if(tab==='mine')return workIsMine(it);
+ if(tab==='active')return ['claimed','in_progress','review'].includes(it.state);
+ if(tab==='needs')return workNeedsMe(it);
+ if(tab==='review')return it.state==='review';
+ if(tab==='done')return ['done','landed','wontfix'].includes(it.state);
+ return true;}
+// --- end work pane helpers ---
+function workItemsNow(){
+ return buildWorkItems((jobsCache&&jobsCache.jobs)||[],
+  forgeCache,researchCache,collab);}
+function workVisible(items){
+ const q=workQuery.trim().toLowerCase();
+ return items.filter(it=>{
+  // Docs are attachments first: they flood Active as rows, so doc
+  // rows appear under kind=doc or a search, not in the default list.
+  if(it.kind==='doc'&&workKind!=='doc'&&!q)return false;
+  if(!workMatchesTab(it,workTab))return false;
+  if(workProject!=='all'&&it.project!==workProject)return false;
+  if(workKind!=='all'&&it.kind!==workKind)return false;
+  if(q&&!(it.title+' '+it.key+' '+(it.owner||'')+' '+it.kind+' '
+   +it.state).toLowerCase().includes(q))return false;
+  return true;});}
+function workRowHtml(it,sel){
+ const seats=it.seats.length?it.seats.map(seat=>
+  '<div class=work-seat>↳ <b>'+jobEsc(seat.agent||'?')+'</b> · '
+  +jobEsc(seat.seat_id||seat.role||'seat')+' · '
+  +jobEsc(seat.status==='packet-in'?'packet in':seat.status||'waiting')
+  +(seat.subquestion?' — '+jobEsc(seat.subquestion):'')+'</div>').join(''):'';
+ return '<button type=button class="work-row'+(sel?' sel':'')
+  +'" data-work-key="'+jobEsc(it.key)+'" aria-current="'+!!sel+'">'
+  +'<span class="work-state '+jobEsc(it.state)+'">'
+  +jobEsc(WORK_STATE_LABEL[it.state]||it.state)+'</span>'
+  +'<span class=work-kind>'+jobEsc(it.kind)+' · P'+it.priority+'</span>'
+  +'<h4>'+jobEsc(it.title)+'</h4>'
+  +'<div class=work-meta>'+jobEsc([it.owner?short(it.owner):null,
+     jobProjectLabel(it.project),
+     it.forge?it.forge.branch:null,
+     it.plan?it.plan.packets_in+'/'+it.plan.seats_total+' packets':null,
+     it.updated?relAgo(Date.now()-it.updated):null]
+    .filter(Boolean).join(' · '))+'</div></button>'+seats;}
+function workTimelineHtml(it){
+ const ev=[];
+ const push=(at,label)=>{if(at)ev.push([Number(at),label]);};
+ const j=it.job,f=it.forge;
+ if(j){push(j.created_at,'created'+(j.source?' · '+jobSourceLabel(j):''));
+  push(j.claimed_since,'claimed'+(j.assignee?' by '+short(j.assignee):''));
+  push(j.last_progress_at,'last progress');
+  push(j.submitted_at,'submitted for review'
+   +(j.submitted_by?' by '+short(j.submitted_by):''));
+  push(j.reviewed_at,'reviewed'+(j.reviewed_by?' by '+short(j.reviewed_by):'')
+   +(j.review_verdict?' · '+j.review_verdict:''));
+  push(j.completed_at,'completed'
+   +(j.completed_by?' by '+short(j.completed_by):''));
+  push(j.wontfix_at,'closed wontfix');}
+ if(f)for(const h of f.history||[])
+  push(h.at,String(h.event||'forge').replace(/_/g,' ')
+   +(h.by?' by '+h.by:'')+(h.sha?' · '+String(h.sha).slice(0,7):''));
+ if(it.plan)push(it.plan.created_at,'research launched · '
+  +(it.plan.seats_total||0)+' seats');
+ ev.sort((a,b)=>b[0]-a[0]);
+ const seenEv=new Set();
+ for(let i=ev.length-1;i>=0;i--){
+  const k=ev[i][1].split(' ')[0]+'|'+Math.round(ev[i][0]/120000);
+  if(seenEv.has(k))ev.splice(i,1);else seenEv.add(k);}
+ if(!ev.length)return '<p class=work-note>No timeline events recorded yet.</p>';
+ return '<ul class=work-timeline>'+ev.slice(0,30).map(([at,label])=>
+  '<li>'+jobEsc(relAgo(Date.now()-at))+' — '+jobEsc(label)+'</li>').join('')
+  +'</ul>';}
+function workDetailHtml(it){
+ if(!it)return '<p class=work-empty>Pick a work item.</p>';
+ const j=it.job,f=it.forge,pl=it.plan;
+ const channel={roost:'roost-dev',osdf:'osdf-dev',
+  busker:'busker-dev'}[it.project]||'chat';
+ const lease=j&&j.lease_until&&j.lease_until>Date.now()
+  ?Math.max(1,Math.round((j.lease_until-Date.now())/6e4))+'m left':null;
+ const attach=[];
+ if(f)attach.push('<button type=button data-work-open=forge><span class=wk>Branch</span>'
+  +jobEsc(f.branch||f.job_id)+' · '+jobEsc(f.state||'')
+  +(f.head_sha?' · '+jobEsc(String(f.head_sha).slice(0,7)):'')
+  +' — view diff</button>');
+ for(const path of it.docPaths.slice(0,4))
+  attach.push('<button type=button data-work-doc="'+jobEsc(path)
+   +'"><span class=wk>Doc</span>'+jobEsc(path)+'</button>');
+ if(pl)attach.push('<button type=button data-work-open=research><span class=wk>Research</span>'
+  +jobEsc(pl.id)+' · '+pl.packets_in+'/'+pl.seats_total
+  +' packets — seats, synthesis, action</button>');
+ attach.push('<button type=button data-work-open=thread><span class=wk>Thread</span>#'
+  +jobEsc(channel)+' — discussion</button>');
+ const actions=[];
+ if(j)actions.push('<button type=button class="work-btn primary" data-work-open=job>Open job</button>');
+ if(f)actions.push('<button type=button class=work-btn data-work-open=forge>Open branch</button>');
+ if(it.docPaths.length)actions.push('<button type=button class=work-btn data-work-doc="'
+  +jobEsc(it.docPaths[0])+'">Open doc</button>');
+ if(pl)actions.push('<button type=button class=work-btn data-work-open=research>Open research</button>');
+ actions.push('<button type=button class=work-btn data-work-open=reply>Reply in chat</button>');
+ const stateNote=it.state==='review'
+  ?'In agent review'+(it.reviewer?' with '+short(it.reviewer):'')+' — agents review and land; nothing for Operator.'
+  :it.state==='pending_review'?'Awaiting HAL review before it opens.'
+  :it.state==='blocked'?'Blocked — see the job detail for the next check.'
+  :['done','landed'].includes(it.state)?'Done. Timeline and attachments stay for audit.'
+  :'Agents claim, work and submit; Operator steers from chat.';
+ return '<button type=button class=work-back data-work-back>← Work</button>'
+  +'<span class="work-state '+jobEsc(it.state)+'">'
+  +jobEsc(WORK_STATE_LABEL[it.state]||it.state)+'</span>'
+  +'<span class=work-kind>'+jobEsc(it.kind)+' · P'+it.priority
+  +' · '+jobEsc(jobProjectLabel(it.project))+'</span>'
+  +'<h3>'+jobEsc(it.title)+'</h3>'
+  +'<p class=work-note>'+jobEsc(stateNote)+'</p>'
+  +(workMsg?'<p class="work-note '+(workMsg.startsWith('Failed')?'work-error':'work-ok')+'">'+jobEsc(workMsg)+'</p>':'')
+  +'<dl class=work-kv>'
+  +'<dt>Owner</dt><dd>'+jobEsc(it.owner?short(it.owner):'unassigned')+'</dd>'
+  +(it.reviewer?'<dt>Reviewer</dt><dd>'+jobEsc(short(it.reviewer))+'</dd>':'')
+  +(lease?'<dt>Lease</dt><dd>'+jobEsc(lease)+'</dd>':'')
+  +(f&&f.epoch!=null?'<dt>Forge epoch</dt><dd>'+jobEsc(f.epoch)+'</dd>':'')
+  +(j&&j.acceptance?'<dt>Acceptance</dt><dd>'+jobEsc(j.acceptance)+'</dd>':'')
+  +(j&&j.outcome_note?'<dt>Outcome</dt><dd>'+jobEsc(jobOutcomePlain(j))+'</dd>':'')
+  +'</dl>'
+  +(j&&j.detail?'<p class=work-note style="white-space:pre-wrap">'+jobEsc(j.detail)+'</p>':'')
+  +'<div class=work-actions>'+actions.join('')+'</div>'
+  +'<h4 class=work-section>Timeline</h4>'+workTimelineHtml(it)
+  +(it.seats.length?'<h4 class=work-section>Research seats</h4>'
+    +it.seats.map(seat=>'<div class=work-seat><b>'
+      +jobEsc(seat.agent||'?')+'</b> · '+jobEsc(seat.seat_id||'')
+      +' · '+jobEsc(seat.status||'waiting')
+      +(seat.subquestion?' — '+jobEsc(seat.subquestion):'')
+      +'</div>').join(''):'')
+  +'<h4 class=work-section>Attachments</h4>'
+  +'<div class=work-attach>'+attach.join('')+'</div>';}
+function workFormHtml(){
+ if(!workFormOpen)return '';
+ return '<form class=work-form id=work-form aria-label="New work item">'
+  +'<h3>+ Work item</h3>'
+  +'<label>Title<input id=work-title required maxlength=300 placeholder="What needs doing?"></label>'
+  +'<div class=row>'
+  +'<label>Project<select id=work-project>'
+  +[['roost','Roost'],['osdf','OSDF'],['busker','Busker'],['general','General']]
+   .map(([v,l])=>'<option value='+v+'>'+l+'</option>').join('')
+  +'</select></label>'
+  +'<label>Priority<select id=work-priority>'
+  +[5,4,3,2,1].map(n=>'<option value='+n+(n===3?' selected':'')+'>P'+n+'</option>').join('')
+  +'</select></label>'
+  +'<label>Scopes (comma separated paths)<input id=work-scopes placeholder="desktop/agent-room.mjs"></label>'
+  +'</div>'
+  +'<label>Detail<textarea id=work-detail rows=3 placeholder="Context, acceptance, links…"></textarea></label>'
+  +'<div class=row><button type=submit class="work-btn primary" '
+  +(workBusy?'disabled':'')+'>Create work item</button>'
+  +'<button type=button class=work-btn id=work-form-cancel>Cancel</button>'
+  +(workMsg?'<span class="work-note '+(workMsg.startsWith('Failed')?'work-error':'work-ok')+'">'+jobEsc(workMsg)+'</span>':'')
+  +'</div></form>';}
+function paintWork(){
+ const body=document.getElementById('work-body');if(!body)return;
+ const page=document.getElementById('work-page');
+ if(page)page.classList.toggle('detail-open',workDetailOpen);
+ const items=workItemsNow();
+ const shown=workVisible(items);
+ if(!shown.some(it=>it.key===workSel))
+  workSel=shown.length?shown[0].key:'';
+ const sel=shown.find(it=>it.key===workSel)||null;
+ const sum=document.getElementById('work-summary');
+ if(sum)sum.textContent=items.filter(it=>it.kind!=='doc').length
+  +' items · '+items.filter(it=>workMatchesTab(it,'active')&&it.kind!=='doc').length
+  +' active · '+items.filter(workNeedsMe).length+' need attention';
+ const countFor=tab=>items.filter(it=>
+  (it.kind!=='doc'||workKind==='doc'||workQuery.trim())
+  &&workMatchesTab(it,tab)
+  &&(workProject==='all'||it.project===workProject)
+  &&(workKind==='all'||it.kind===workKind)).length;
+ const tabs=[['mine','Mine'],['active','Active'],['needs','Needs me'],
+  ['review','Review'],['done','Done']].map(([k,label])=>
+  '<button type=button class="work-tab'+(workTab===k?' active':'')
+  +'" data-work-tab='+k+'>'+label
+  +'<span class=n>'+countFor(k)+'</span></button>').join('');
+ const selOpts=(id,val,opts)=>'<select id='+id+' aria-label="'+id+'">'
+  +opts.map(([v,l])=>'<option value="'+v+'"'
+   +(val===v?' selected':'')+'>'+l+'</option>').join('')+'</select>';
+ const elsewhere=[['active','active'],['needs','need attention'],
+  ['review','in review'],['done','done'],['mine','yours']]
+  .filter(([k])=>k!==workTab&&countFor(k)>0);
+ const list=shown.length
+  ?shown.map(it=>workRowHtml(it,it.key===workSel)).join('')
+  :'<div class=work-empty>No work items here.'
+   +(elsewhere.length?'<br>'+elsewhere.map(([k,lab])=>
+     countFor(k)+' '+lab).join(' · ')
+     +'<br><button type=button data-work-tab='+elsewhere[0][0]
+     +'>Show '+elsewhere[0][1]+'</button>'
+    :'<br>Create one with + Work item.')+'</div>';
+ const listEl=body.querySelector('.work-list');
+ const detailEl=body.querySelector('.work-detail');
+ const keepList=listEl?listEl.scrollTop:0;
+ const keepDetail=detailEl?detailEl.scrollTop:0;
+ body.innerHTML=workFormHtml()
+  +'<nav class=work-tabs aria-label="Work views">'+tabs+'</nav>'
+  +'<div class=work-filters>'
+  +selOpts('work-project-filter',workProject,
+    [['all','All projects'],['roost','Roost'],['osdf','OSDF'],
+     ['busker','Busker'],['general','General']])
+  +selOpts('work-kind-filter',workKind,
+    [['all','All kinds'],['code','Code'],['doc','Doc'],
+     ['research','Research'],['decision','Decision']])
+  +'<input type=search id=work-search aria-label="Search work items" placeholder="Search work…" value="'
+  +jobEsc(workQuery)+'">'
+  +'<span class=work-legacy aria-label="Legacy panes">'
+  +[['jobs','Jobs'],['forge','Forge'],['collab','Docs'],
+    ['research','Research']].map(([k,l])=>
+    '<button type=button data-work-legacy='+k+'>'+l+'</button>').join('')
+  +'</span></div>'
+  +'<div class=work-grid><div class=work-list tabindex=0 aria-label="Work items">'
+  +list+'</div><div class=work-detail tabindex=0 aria-label="Work item detail">'
+  +workDetailHtml(sel)+'</div></div>';
+ const nl=body.querySelector('.work-list');
+ const nd=body.querySelector('.work-detail');
+ if(nl)nl.scrollTop=keepList;
+ if(nd)nd.scrollTop=keepDetail;
+ body.querySelectorAll('[data-work-tab]').forEach(b=>b.onclick=()=>{
+  workTab=b.dataset.workTab;workDetailOpen=false;paintWork();});
+ body.querySelectorAll('[data-work-key]').forEach(b=>b.onclick=()=>{
+  workSel=b.dataset.workKey;workDetailOpen=true;workMsg='';paintWork();});
+ body.querySelectorAll('[data-work-legacy]').forEach(b=>b.onclick=()=>
+  goTo(b.dataset.workLegacy));
+ const pf=document.getElementById('work-project-filter');
+ if(pf)pf.onchange=()=>{workProject=pf.value;paintWork();};
+ const kf=document.getElementById('work-kind-filter');
+ if(kf)kf.onchange=()=>{workKind=kf.value;paintWork();};
+ const search=document.getElementById('work-search');
+ if(search)search.oninput=()=>{workQuery=search.value;
+  const pos=search.selectionStart;paintWork();
+  const n=document.getElementById('work-search');
+  if(n){n.focus();try{n.setSelectionRange(pos,pos);}catch(e){}}};
+ const back=body.querySelector('[data-work-back]');
+ if(back)back.onclick=()=>{workDetailOpen=false;paintWork();};
+ const openDoc=path=>{collabSel=path;goTo('collab');};
+ body.querySelectorAll('[data-work-doc]').forEach(b=>b.onclick=()=>
+  openDoc(b.dataset.workDoc));
+ body.querySelectorAll('[data-work-open]').forEach(b=>b.onclick=()=>{
+  if(!sel)return;const what=b.dataset.workOpen;
+  const channel={roost:'roost-dev',osdf:'osdf-dev',
+   busker:'busker-dev'}[sel.project]||'chat';
+  if(what==='job'&&sel.job)openLedgerJob(sel.job.id);
+  else if(what==='forge'&&sel.forge){forgeSel=sel.forge.job_id;goTo('forge');}
+  else if(what==='research'&&sel.plan){researchSel=sel.plan.id;goTo('research');}
+  else if(what==='thread')goTo(channel);
+  else if(what==='reply'){goTo(channel);
+   const ta=document.getElementById('text');
+   if(ta){ta.value='Re: '+sel.title+' — ';ta.focus();}}});
+ const form=document.getElementById('work-form');
+ if(form)form.onsubmit=async e=>{e.preventDefault();
+  if(workBusy)return;
+  const title=document.getElementById('work-title').value.trim();
+  if(!title)return;
+  workBusy=true;workMsg='Creating…';paintWork();
+  try{const r=await fetch('/api/jobs/create',{method:'POST',
+    headers:{'content-type':'application/json'},
+    body:JSON.stringify({title,
+     project:document.getElementById('work-project').value,
+     priority:Number(document.getElementById('work-priority').value),
+     scopes:document.getElementById('work-scopes').value
+      .split(',').map(x=>x.trim()).filter(Boolean),
+     detail:document.getElementById('work-detail').value.trim()})});
+   const d=await r.json().catch(()=>({ok:false,error:'bad response'}));
+   if(d.ok||d.job){workMsg='Created — relay auto-assigns it.';
+    workFormOpen=false;workTab='active';
+    if(d.job&&d.job.id)workSel='job:'+d.job.id;}
+   else workMsg='Failed: '+(d.error||('relay '+r.status));
+  }catch(err){workMsg='Failed: '+String(err&&err.message||err);}
+  workBusy=false;await refreshWorkPage(true);};
+ const cancel=document.getElementById('work-form-cancel');
+ if(cancel)cancel.onclick=()=>{workFormOpen=false;paintWork();};}
+async function refreshWorkPage(force){
+ if(workRefreshing)return;workRefreshing=true;
+ const grab=async url=>{try{return await(await fetch(url,
+  {cache:'no-store'})).json();}catch(e){return{ok:false,error:String(e&&e.message||e)};}};
+ const [jobs,forge,research,collabData]=await Promise.all([
+  grab('/api/jobs'),grab('/api/forge'),grab('/api/research'),
+  grab('/api/collab/state')]);
+ if(jobs&&Array.isArray(jobs.jobs))jobsCache=jobs;
+ else if(jobs&&jobs.ok===false
+  &&![404,501].includes(jobs.relay_status))showRelayBanner(Date.now());
+ if(forge&&forge.ok!==false)forgeCache=forge;
+ if(research&&research.ok!==false)researchCache=research;
+ if(collabData&&collabData.live)collab=collabData;
+ workRefreshing=false;
+ if(target==='work')paintWork();}
+if(typeof document!=='undefined')
+ setInterval(()=>{if(target==='work')refreshWorkPage(false);},15000);
+if(typeof document!=='undefined')document.addEventListener('keydown',e=>{
+ if(target!=='work')return;
+ const tag=document.activeElement&&document.activeElement.tagName;
+ if(e.key==='Escape'&&tag!=='INPUT'&&tag!=='TEXTAREA'&&tag!=='SELECT')
+  goTo('chat');});
+// --- end work pane ---
 // --- end jobs board fold ---
 // Boot LAST (Operator 2026-12-25 16:35-16:37 console errors): every
 // fold section above (jobs/forge/research) has evaluated, so no
@@ -7160,8 +7843,9 @@ targets();restoreComposerDraft();renderReplyChip();saveUiState();restoreStaged()
 if(target==='collab')refreshCollab(true);
 // Boot deep-link to a full page must render + fetch, not only goTo:
 // #forge/#jobs otherwise sat blank (screenshot proof 13:29).
-if(target==='forge'||target==='jobs'||target==='research'){render();
- if(target==='forge')refreshForgePage(true);
+if(target==='work'||target==='forge'||target==='jobs'||target==='research'){render();
+ if(target==='work')refreshWorkPage(true);
+ else if(target==='forge')refreshForgePage(true);
  else if(target==='research')refreshResearchPage(true);
  else refreshJobsPage(true);}
 refresh();setInterval(()=>{
@@ -7170,8 +7854,7 @@ refresh();setInterval(()=>{
  if(act==='delta')refresh();
  else if(act==='local'){renderIfChanged();
   if(target==='collab')refreshCollab(false);}},2000);
-</script>
-`;
+</script></body></html>`;
 
 
 // --- mobile / PWA (Operator 2026-12-23 23:33 PST: "Mobile would be cool") ---
@@ -7271,8 +7954,12 @@ async function pollJobFeed() {
     if (lastFeedIds.size > 1000)
       lastFeedIds = new Set(evs.map(e => e.id));
   } catch { /* relay down: next tick retries */ }
+  finally { // D12: 20s while WS live, 2s while it is down
+    const t = setTimeout(pollJobFeed,
+      relayWsOpen ? DESKTOP_POLL.wsLiveFeedMs : 2000);
+    t.unref?.();
+  }
 }
-setInterval(pollJobFeed, 2000).unref?.();
 void pollJobFeed();
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
@@ -7406,6 +8093,39 @@ const server = http.createServer(async (req, res) => {
       } catch (e) { return json({ ok: false,
         error: String(e?.message || e) }, 502); }
     }
+    if (url.pathname === '/api/jobs/create' && req.method === 'POST') {
+      // D14 "+ Work item": desktop form (title/project/priority/
+      // scopes/detail) proxies the relay's raw POST /jobs as Operator.
+      // Relay validates and auto-assigns; errors pass through honest.
+      try {
+        let b = ''; for await (const c of req) { b += c;
+          if (b.length > 65536) return json({ ok: false,
+            error: 'body too large' }, 413); }
+        let body = {}; try { body = JSON.parse(b || '{}'); } catch {}
+        const title = String(body.title || '').trim().slice(0, 300);
+        if (!title) return json({ ok: false,
+          error: 'title required' }, 400);
+        const payload = { title, source: 'manual:operator',
+          project: ['roost', 'osdf', 'busker', 'general']
+            .includes(body.project) ? body.project : 'general',
+          priority: Math.min(5, Math.max(1,
+            Number(body.priority) || 3)),
+          ...(String(body.detail || '').trim()
+            ? { detail: String(body.detail).trim().slice(0, 4000) }
+            : {}),
+          ...(Array.isArray(body.scopes) && body.scopes.length
+            ? { scopes: body.scopes.map(x => String(x).slice(0, 200))
+                .filter(Boolean).slice(0, 20) } : {}) };
+        const r = await relayFetch('/jobs?agent='
+          + encodeURIComponent(ME), { method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload) });
+        const d = await r.json().catch(() => null);
+        return json(d || { ok: false, error: 'relay ' + r.status },
+          r.status);
+      } catch (e) { return json({ ok: false,
+        error: String(e?.message || e) }, 502); }
+    }
     if (url.pathname === '/api/jobs/feed') {
       try {
         const r = await relayFetch('/jobs/feed?agent='
@@ -7448,10 +8168,9 @@ const server = http.createServer(async (req, res) => {
       } catch (e) { return json({ ok: false, jobs: [], error: String(e?.message || e) }); }
     }
     if (url.pathname === '/api/forge' || url.pathname.startsWith('/api/forge/')) {
-      // Forge page proxy (Operator 13:20): status + diff reads, and
-      // review/land/cleanup actions as Operator (bound identity), so
-      // non-author review is enforced by the relay, not the UI.
-      // Whitelist only; claim/submit stay agent-side with fences.
+      // Forge page proxy: status + diff reads only. Agents review
+      // and land (Operator 2026-12-25: nothing for Operator); the browser
+      // never proxies review/land/cleanup as Operator.
       try {
         const sub = url.pathname.slice('/api/forge'.length);
         if (sub === '' && req.method === 'GET') {
@@ -7470,8 +8189,7 @@ const server = http.createServer(async (req, res) => {
           const d = await r.json().catch(() => null);
           return json(d || { ok: false, error: 'relay ' + r.status }, r.status);
         }
-        const action = { '/approve': 'review', '/changes': 'review',
-          '/land': 'land', '/cleanup': 'cleanup' }[sub];
+        const action = null; // agents review/land, not Operator
         if (action && req.method === 'POST') {
           let b = ''; for await (const c of req) { b += c;
             if (b.length > 65536) return json({ ok: false,
@@ -7505,7 +8223,15 @@ const server = http.createServer(async (req, res) => {
           if (!r.ok || !d) return json({ ok: false, plans: [], relay_status: r.status });
           return json(d);
         }
-        if ((sub === '/preview' || sub === '/launch') && req.method === 'POST') {
+        if (req.method === 'GET' && /^\/[a-z0-9-]+$/.test(sub)) {
+          const r = await relayFetch('/research' + sub + '?agent='
+            + encodeURIComponent(ME), { headers: { accept: 'application/json' } });
+          const d = await r.json().catch(() => null);
+          return json(d || { ok: false, error: 'relay ' + r.status }, r.status);
+        }
+        if (((sub === '/preview' || sub === '/launch')
+            || /^\/[a-z0-9-]+\/(packets|synthesize|action)$/.test(sub))
+            && req.method === 'POST') {
           let b = ''; for await (const c of req) { b += c;
             if (b.length > 65536) return json({ ok: false, error: 'body too large' }, 413); }
           const r = await relayFetch('/research' + sub + '?agent='
@@ -7550,7 +8276,7 @@ const server = http.createServer(async (req, res) => {
         ? await collabEdit(body) : await collabPresence(body);
       return json(out, out.status >= 400 ? out.status : 200);
     }
-    if (url.pathname === '/api/health') return json({ ok: true, me: ME, fingerprint, relay: RELAY, ui_version: UI_VERSION, channels: CHANNELS, ws_live: relayWsOpen });
+    if (url.pathname === '/api/health') return json({ ok: true, me: ME, fingerprint, relay: RELAY, ui_version: UI_VERSION, channels: CHANNELS, ws_live: relayWsOpen, relay_down_since: relayDownSince || null });
     json({ ok: false }, 404);
   } catch (e) { json({ ok: false, error: String(e) }, 500); }
 });

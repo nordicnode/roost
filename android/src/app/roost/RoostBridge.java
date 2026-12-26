@@ -12,7 +12,15 @@ public class RoostBridge {
     RoostBridge(MainActivity activity) { this.activity = activity; }
 
     @JavascriptInterface public void saveToken(String token) {
-        TokenStore.save(activity, token == null ? "" : token.trim());
+        String t = token == null ? "" : token.trim();
+        String old = TokenStore.load(activity);
+        TokenStore.save(activity, t);
+        // A different token is a different account/relay epoch:
+        // reseed the notify cursor instead of replaying history.
+        if (!old.isEmpty() && !old.equals(t)) {
+            PollService.clearPings(activity, "", "");
+            TokenStore.resetNotify(activity);
+        }
     }
     // No getToken: the token never enters JS. hasToken is a boolean
     // for the startup check; relayFetch proxies via RelayProxy, which
@@ -26,8 +34,18 @@ public class RoostBridge {
         RelayProxy.fetch(activity, id, method, path, contentType, bodyB64);
     }
     @JavascriptInterface public void clearToken() {
-        TokenStore.clear(activity);
+        PollService.clearPings(activity, "", "");
+        TokenStore.clear(activity); // also resets notify_since
         PollService.stop(activity);
+    }
+    // Clear-on-read: JS calls this when a conversation is read;
+    // channel/peer scope it, both empty clears every ping. The
+    // foreground-service status notification is never touched.
+    @JavascriptInterface public void clearNotifications(
+            String channel, String peer) {
+        PollService.clearPings(activity,
+                channel == null ? "" : channel,
+                peer == null ? "" : peer);
     }
     @JavascriptInterface public void saveRelay(String url) {
         String u = url == null ? "" : url.trim();

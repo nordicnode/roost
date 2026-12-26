@@ -30,7 +30,11 @@ class RoostWebViewClient extends WebViewClient {
             WebView v, WebResourceRequest req) {
         String url = req.getUrl().toString();
         if (url.startsWith("file:///android_asset/")) return false;
-        if (url.startsWith("https://") || url.startsWith("http://"))
+        // https only leaves the app. javascript:/data:/blob:/
+        // file:/http: navigations are swallowed here, never
+        // executed in the page and never handed to another app.
+        // (Link rendering is https-only too; this is the net.)
+        if (url.startsWith("https://"))
             activity.startActivity(
                     new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
         return true;

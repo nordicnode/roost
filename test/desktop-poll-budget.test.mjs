@@ -8,6 +8,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { desktopVersion } from './helpers/hygiene.mjs';
 
 const desktop = readFileSync(new URL('../desktop/agent-room.mjs', import.meta.url), 'utf8');
 const start = desktop.indexOf('// --- desktop poll budget');
@@ -21,8 +22,9 @@ const mid = () => 0.5; // jitter factor exactly 1.0
 
 test('cadence: 2s backlog, 10s heartbeat, 5s presence/collab', () => {
   assert.deepEqual({ ...DESKTOP_POLL }, { backlogMs: 2000, heartbeatMs: 10000,
-    presenceMs: 5000, collabMs: 5000, forceMinGapMs: 1000,
-    backoffBaseMs: 2000, backoffMaxMs: 300000 });
+    presenceMs: 1000, collabMs: 5000, forceMinGapMs: 1000,
+    backoffBaseMs: 2000, backoffMaxMs: 300000,
+    wsLiveBacklogMs: 20000, wsLiveFeedMs: 20000 }); // D12
   const s = createDesktopPollSchedule(mid);
   const t0 = 1_000_000;
   assert.equal(s.shouldPoll(t0), true); // first poll immediate
@@ -78,12 +80,14 @@ test('request volume: simulated day at rapid cadence', () => {
     if (s.recordStarted(t).heartbeat) heartbeats += 1;
     polls += 1; s.recordSuccess();
   }
-  // Server: 43,200 backlog + 8,640 heartbeat = 51,840/day on the
-  // loopback PC relay (no quota). UI open adds presence-all at 5s
-  // cache: +17,280 = 69,120/day worst case.
+  // WS down: 43,200 backlog + 8,640 heartbeat = 51,840/day.
   assert.deepEqual({ polls, heartbeats }, { polls: 43200, heartbeats: 8640 });
   assert.equal(polls + heartbeats, 51840);
-  assert.equal(polls + heartbeats + 86400000 / DESKTOP_POLL.presenceMs, 69120);
+  // D12: WS live backs backlog polling off to 20s catch-up.
+  const live = createDesktopPollSchedule(mid);
+  live.recordStarted(3000000, true);
+  assert.equal(live.shouldPoll(3000000 + 19999), false);
+  assert.equal(live.shouldPoll(3000000 + 20000), true);
 });
 
 test('wiring: gated poll, status-checked, rapid paths present', () => {
@@ -129,5 +133,5 @@ test('wiring: desktop posts seen + typing markers to relay presence', () => {
   assert.match(desktop, /'\/api\/typing'/);
   assert.match(desktop, /relayFetch\('\/typing'/);
   assert.match(desktop, /now-lastTypingAt>=5000/);
-  assert.match(desktop, /UI_VERSION = '2026-12-24-roost-38'/);
+  assert.ok(desktop.includes(`UI_VERSION = '${desktopVersion()}'`));
 });
