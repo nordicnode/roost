@@ -969,6 +969,15 @@ export async function runWorkVerb(verb, args = [], deps = {}) {
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
     return { status: r.status, ...(r.json || {}) };
   };
+  // Short ids (w-xxxxxx) printed by lean output resolve to the job
+  // slug here, before any route is built, so every core verb takes
+  // either form. Full slugs pass through with no extra request.
+  if (p.id && isShortWorkId(p.id)) {
+    const res = await resolveJobIdVia(call, p.id);
+    if (!res.ok) return { ok: false, verb, id: p.id,
+      status: res.status || 0, error: res.error };
+    p.id = res.id;
+  }
   const plan = planWorkRequest(p);
   try {
     if (verb === 'handoff') {
@@ -1304,6 +1313,27 @@ export function shortWorkId(id) {
   for (let i = 0; i < 6; i++) out += B32[h[i] % 32];
   return `w-${out}`;
 }
+export const isShortWorkId = id => /^w-[a-z2-7]{4,6}$/.test(String(id || ''));
+// Resolve a possibly-short id against the relay's job list. `call`
+// is the runner's own (method, path) -> {status, ...json} helper, so
+// proxy-awareness and the agent query stay the caller's. One GET
+// only when the id is short; a full slug never touches the relay.
+export async function resolveJobIdVia(call, id) {
+  const s = String(id || '');
+  if (!isShortWorkId(s)) return { ok: true, id: s, alias: false };
+  let listed;
+  try { listed = await call('GET', '/jobs?limit=500'); }
+  catch (e) {
+    return { ok: false, id: null, alias: true, status: 503,
+      error: `relay unreachable: ${String(e?.message || e).slice(0, 200)}` };
+  }
+  if (!listed || listed.ok === false || !Array.isArray(listed.jobs))
+    return { ok: false, id: null, alias: true,
+      status: Number(listed?.status) >= 400 ? Number(listed.status) : 503,
+      error: `short id ${s}: cannot list jobs (${listed?.error || 'no job list'})` };
+  const r = resolveShortId(s, listed.jobs.map(j => j?.id).filter(Boolean));
+  return r.ok ? r : { ...r, status: r.error.includes('matches no') ? 404 : 0 };
+}
 export function resolveShortId(short, ids = []) {
   const s = String(short || '');
   if (!/^w-[a-z2-7]{4,6}$/.test(s)) return { ok: true, id: s, alias: false };
@@ -1445,6 +1475,15 @@ export async function runRoostVerb(verb, args = [], deps = {}) {
     }
   };
   const a = parsed.args;
+  // Route verbs (land/reset/doc/research) take <id> first; resolve a
+  // short id the same way the core does before it reaches a path.
+  if (['land', 'reset', 'doc', 'research'].includes(verb)
+      && isShortWorkId(a[0])) {
+    const res = await resolveJobIdVia(call, a[0]);
+    if (!res.ok) return finish({ ok: false, verb, id: a[0],
+      status: res.status || 0, error: res.error });
+    a[0] = res.id;
+  }
   switch (verb) {
     case 'wake': {
       const ackIdx = a.indexOf('--ack');
