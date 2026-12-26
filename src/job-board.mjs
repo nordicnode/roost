@@ -1,7 +1,7 @@
 // Job board core: hundreds of jobs, agents pull when idle. Pure, relay-agnostic.
 export const STATES=['open','claimed','in_progress','blocked','review','done','stale','wontfix'];
 export const fingerprint=j=>String(j.title||'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim();
-// Project umbrella, auto-assigned (Mikey 2026-12-25): explicit >
+// Project umbrella, auto-assigned (Operator 2026-12-25): explicit >
 // channel (#roost-dev/#osdf-dev/#busker-dev) > source/tags/keywords
 // > Roost current-focus fallback. Mirror of pc-relay/jobs-api.mjs.
 export const KNOWN_PROJECTS=['roost','osdf','busker','general'];
@@ -17,11 +17,12 @@ export function inferProject(j={}){const ex=normalizeProject(j.project);if(ex)re
  if(/\bbusker\b/i.test(text))return{project:'busker',via:'keyword',ambiguous:false};
  if(/\broost\b|agent-comms|relay|desktop|collab|parked worker|job board/i.test(text))return{project:'roost',via:'keyword',ambiguous:false};
  return{project:'roost',via:'fallback-focus',ambiguous:true};}
+export function jobIdForTitle(title){const slug=fingerprint({title}).replaceAll(' ','-');if(slug.length<=60)return 'job-'+slug;let h1=0x811c9dc5,h2=0x01000193;for(let i=0;i<slug.length;i++){h1=Math.imul(h1^slug.charCodeAt(i),0x01000193)>>>0;h2=Math.imul(h2+slug.charCodeAt(i),0x85ebca6b)>>>0;}return `job-${slug.slice(0,60)}-${(h1^h2).toString(16).padStart(8,'0')}`;}
 export function makeJob({title,source='manual',priority=3,acceptance='',deps=[],tags=[],detail='',project,channel},now=Date.now()){
   if(!title?.trim()) throw new Error('title required');
   if(project!=null&&String(project).trim()&&!normalizeProject(project))throw new Error('project must be a slug (a-z, 0-9, -, max 40 chars)');
   const inf=inferProject({title,detail,source,tags,project,channel});
-  return {id:'job-'+fingerprint({title}).replaceAll(' ','-').slice(0,60),title:title.trim(),detail,source,project:inf.project,project_auto:inf.via!=='explicit',priority:Math.min(5,Math.max(1,priority)),acceptance,deps,tags,state:'open',assignee:null,lease_until:null,created_at:now,updated_at:now,history:[{at:now,event:'created',by:source}]};
+  return {id:jobIdForTitle(title),title:title.trim(),detail,source,project:inf.project,project_auto:inf.via!=='explicit',priority:Math.min(5,Math.max(1,priority)),acceptance,deps,tags,state:'open',assignee:null,lease_until:null,created_at:now,updated_at:now,history:[{at:now,event:'created',by:source}]};
 }
 export function ingest(board,items,now=Date.now()){ // dedupe by fingerprint; returns {added,skipped}
   const seen=new Set(board.map(fingerprint));let added=0,skipped=0;

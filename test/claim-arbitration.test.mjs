@@ -13,10 +13,10 @@ import { normalizeChannel } from '../src/channels.mjs';
 import { RelayRoom } from '../worker/relay-worker.mjs';
 import { createRelay, parseConfig } from '../pc-relay/relay.mjs';
 
-const AGENTS = ['HAL', 'agent1@example.invalid', 'agent2@example.invalid',
-  'agent3@example.invalid', 'agent4@example.invalid',
-  'agent5@example.invalid', 'agent6@example.invalid',
-  'agent7@example.invalid'];
+const AGENTS = ['HAL', 'agentpeer007@example.invalid', 'agentpeer008@example.invalid',
+  'agentpeer009@example.invalid', 'agentpeer0010@example.invalid',
+  'agentpeer0011@example.invalid', 'agentpeer0012@example.invalid',
+  'gjlg@example.invalid'];
 // Variants an agent might derive from HAL's one literal key. HAL
 // pinned literal-only: clients must NOT fold these onto the key.
 const VARIANTS = ['Slice_Race_Fix', 'slice: race fix', '#SLICE-RACE-FIX',
@@ -263,7 +263,7 @@ test('semantic overlap: 008/0012 screenshot duplicate, distinct slices pass', ()
 
 test('worker semantic dedupe: overlap loses silently, alt wins, own dup folds', async () => {
   const { post } = workerRoom();
-  const P008 = 'agent2@example.invalid', P0012 = 'agent6@example.invalid';
+  const P008 = 'agentpeer008@example.invalid', P0012 = 'agentpeer0012@example.invalid';
   const first = await post('/claim', { agent: P008,
     claim_key: 'slice-collab-install-path-check', channel: 'chat',
     intent: 'verify collab CLI path/catchup from my install and report friction' });
@@ -299,16 +299,16 @@ test('worker semantic dedupe: overlap loses silently, alt wins, own dup folds', 
 test('pc-relay semantic dedupe matches worker', async () => {
   const { relay, call } = await pcRelay();
   try {
-    const a = await call('/claim', { agent: 'agent2@example.invalid',
+    const a = await call('/claim', { agent: 'agentpeer008@example.invalid',
       claim_key: 'slice-collab-install-path-check', channel: 'chat',
       intent: 'verify collab CLI path/catchup from my install' });
     assert.equal(a.claimed, true);
-    const b = await call('/claim', { agent: 'agent6@example.invalid',
+    const b = await call('/claim', { agent: 'agentpeer0012@example.invalid',
       claim_key: 'slice-collab-path-check', channel: 'chat',
       intent: 'verify collab cli discoverability across install paths and catchup' });
     assert.equal(b.claimed, false);
     assert.equal(b.overlap, true);
-    assert.equal(b.owner, 'agent2@example.invalid');
+    assert.equal(b.owner, 'agentpeer008@example.invalid');
     const listed = await call('/claims?channel=chat');
     assert.equal(listed.claims.length, 1);
   } finally { await relay.close(); }

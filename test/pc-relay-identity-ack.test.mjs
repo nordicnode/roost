@@ -38,7 +38,7 @@ async function start(requireAgentTokens = false, opts = {}) {
   Object.assign(cfg, { bind: '127.0.0.1', port: 0,
     dataDir: join(dir, 'data'), token: SHARED,
     agentTokensFile: tokensFile, requireAgentTokens,
-    roster: ['mikey', 'HAL', 'nord', 'bond'],
+    roster: ['operator', 'HAL', 'nord', 'bond'],
     desktopHealthUrl: 'off', log: () => {},
     ...(opts.maxBacklog ? { maxBacklogPerAgent: opts.maxBacklog } : {}) });
   const relay = createRelay(cfg);
@@ -320,7 +320,7 @@ test('ack counters: pending/acked/mode/legacy_drained move, authed health only',
     // WS connect mode is recorded too: ack=1 ack, bare ack (default),
     // explicit ack=false legacy-drain
     const wsBase = base.replace(/^http/, 'ws');
-    const wsAck = new WebSocket(`${wsBase}/ws?agent=mikey&ack=1&token=${SHARED}`);
+    const wsAck = new WebSocket(`${wsBase}/ws?agent=operator&ack=1&token=${SHARED}`);
     await new Promise((res, rej) => {
       wsAck.addEventListener('open', res);
       wsAck.addEventListener('error', rej);
@@ -338,7 +338,7 @@ test('ack counters: pending/acked/mode/legacy_drained move, authed health only',
     });
     await new Promise(r2 => setTimeout(r2, 150));
     h = await call('/health');
-    assert.equal(h.json.ack.agents.Mikey.mode, 'ack');
+    assert.equal(h.json.ack.agents.Operator.mode, 'ack');
     assert.equal(h.json.ack.agents.HAL.mode, 'ack');
     assert.equal(h.json.ack.agents.nord.mode, 'legacy-drain');
     wsAck.close(); wsBare.close(); wsLegacy.close();

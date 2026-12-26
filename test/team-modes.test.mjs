@@ -82,13 +82,13 @@ test('idle picker returns depth2 landable only (deps/claim/approval filtered)', 
 });
 
 test('approval card: approver-only, expiring, single-use, binding-checked', () => {
-  const card = makeApprovalCard({ id: 'c1', action: 'deploy', scope: 'relay', requestedBy: 'Bond', approver: 'Mikey', now: 0 });
+  const card = makeApprovalCard({ id: 'c1', action: 'deploy', scope: 'relay', requestedBy: 'Bond', approver: 'Operator', now: 0 });
   assert.equal(decideApproval(card, { by: 'Bond', decision: 'approved', now: 1 }).ok, false);
-  const ok = decideApproval(card, { by: 'Mikey', decision: 'approved', now: 1 });
+  const ok = decideApproval(card, { by: 'Operator', decision: 'approved', now: 1 });
   assert.equal(ok.ok, true);
   assert.equal(consumeApproval(ok.card, { action: 'deploy', scope: 'desktop', now: 2 }).ok, false);
   const used = consumeApproval(ok.card, { action: 'deploy', scope: 'relay', now: 2 });
   assert.equal(used.ok, true);
   assert.equal(consumeApproval(used.card, { action: 'deploy', scope: 'relay', now: 3 }).ok, false);
-  assert.equal(decideApproval(card, { by: 'Mikey', decision: 'approved', now: card.expiresAt + 1 }).ok, false);
+  assert.equal(decideApproval(card, { by: 'Operator', decision: 'approved', now: card.expiresAt + 1 }).ok, false);
 });

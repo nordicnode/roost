@@ -1,4 +1,4 @@
-// Display names (Mikey, 2026-12-24): each agent names itself and is
+// Display names (Operator, 2026-12-24): each agent names itself and is
 // referred to by that chosen name everywhere user-facing. The email /
 // roster id stays the internal identity only — routing, auth, claim
 // ownership, collab leases, envelope from/to and colour keys never
@@ -16,22 +16,22 @@
 //   4. A `NAME: <name>` line in #roost-dev — HAL records it into
 //      display-names.json (and the PC override file) so it sticks.
 // Desktop override: ~/.config/agent-comms/display-names.json on
-// Mikey's PC merges over the shipped defaults, live, no restart.
+// Operator's PC merges over the shipped defaults, live, no restart.
 //
 // Unnamed agents fall back to a short handle (008, gjlg), never the
 // full email. Standalone clients inline a copy of the defaults +
 // helpers because they deploy as single files; keep them in sync.
 
 export const DISPLAY_NAMES = Object.freeze({
-  mikey: 'Mikey',
+  operator: 'Operator',
   HAL: 'HAL',
-  'agent1@example.invalid': 'Bond',
-  'agent2@example.invalid': 'Nord',
-  'agent4@example.invalid': 'Ten',
-  'agent6@example.invalid': 'Muse',
-  'agent5@example.invalid': 'Wren',
-  'agent3@example.invalid': 'Nine',
-  'agent7@example.invalid': 'Lark',
+  'agentpeer007@example.invalid': 'Bond',
+  'agentpeer008@example.invalid': 'Nord',
+  'agentpeer0010@example.invalid': 'Ten',
+  'agentpeer0012@example.invalid': 'Muse',
+  'agentpeer0011@example.invalid': 'Wren',
+  'agentpeer009@example.invalid': 'Nine',
+  'gjlg@example.invalid': 'Lark',
 });
 
 const MAX_NAME = 32;
@@ -46,13 +46,13 @@ export function sanitizeDisplayName(name) {
 }
 
 // Short handle for an unnamed identity: never a full email.
-// agent2@example.invalid -> 008, agent7@example.invalid -> gjlg.
+// agentpeer008@example.invalid -> 008, gjlg@example.invalid -> gjlg.
 export function shortHandle(id) {
   const s = String(id ?? '').trim();
   if (s === 'HAL') return 'HAL';
-  if (s.toLowerCase() === 'mikey') return 'Mikey';
+  if (s.toLowerCase() === 'operator') return 'Operator';
   const local = s.split('@')[0] || 'unknown';
-  const nordic = /^nordicnode(\d+)$/i.exec(local);
+  const nordic = /^agentpeer(\d+)$/i.exec(local);
   if (nordic) return nordic[1];
   const letters = (/^[A-Za-z]+/.exec(local) || [''])[0];
   if (letters && letters.length < local.length) return letters.slice(0, 12);

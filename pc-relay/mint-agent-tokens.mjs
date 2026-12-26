@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Roost identity mint prep — PC-ONLY token minting for the relay's
 // per-agent identity binding (roost-41 audit mode). Prepared
-// 2026-12-24; minting/distribution/REQUIRE flip are Mikey-gated.
+// 2026-12-24; minting/distribution/REQUIRE flip are Operator-gated.
 // This script was NOT run with --apply when prepared.
 //
 // Safety contract:
@@ -9,21 +9,21 @@
 //   writes nothing.
 // - NEVER prints token values (no flag exists to do so), never logs
 //   file contents, errors name agents by display name only.
-// - --apply is fenced to Mikey's PC: hostname allowlist, target must
+// - --apply is fenced to Operator's PC: hostname allowlist, target must
 //   be exactly ~/.config/agent-comms-relay/agent-tokens.json, and a
-//   literal Mikey-approval confirmation flag is required.
-// - One token per roster identity (9): mikey (desktop asserts as
-//   mikey), HAL, and the 7 peers. There are NO separate desktop or
+//   literal Operator-approval confirmation flag is required.
+// - One token per roster identity (9): operator (desktop asserts as
+//   operator), HAL, and the 7 peers. There are NO separate desktop or
 //   hosted keys: the relay loader rejects non-roster keys. The
 //   hosted Space backend holds Nine's and Lark's tokens server-side
-//   (they assert as Nine/Lark); desktop holds mikey's token in its
+//   (they assert as Nine/Lark); desktop holds operator's token in its
 //   existing 0600 relay-token file on the PC.
 // - Tokens: 32 random bytes, base64url (43 chars, >= 32 required).
 // - Writes are atomic (tmp in same dir, fsync, rename, fsync dir),
 //   mode 0600, umask 077. Existing file is backed up 0600 first.
 // - Refuses to overwrite a non-empty tokens file unless --rotate-all
 //   (rotation invalidates every already-distributed token).
-// - --extract-one <DisplayName> (PC fence + Mikey confirmation):
+// - --extract-one <DisplayName> (PC fence + Operator confirmation):
 //   writes ONLY that agent's token to
 //   ~/.config/agent-comms-relay/dist/<DisplayName>.token (0600,
 //   dir 0700, refuses overwrite) for secure-vault upload / local
@@ -51,18 +51,18 @@ process.umask(0o077);
 // Roster ids must match pc-relay/relay.mjs DEFAULT_ROSTER exactly.
 // Display names are the only labels ever printed.
 export const ROSTER = [
-  ['mikey', 'Mikey (desktop)'],
+  ['operator', 'Operator (desktop)'],
   ['HAL', 'HAL'],
-  ['agent1@example.invalid', 'Bond'],
-  ['agent2@example.invalid', 'Nord'],
-  ['agent3@example.invalid', 'Nine (hosted backend)'],
-  ['agent4@example.invalid', 'Ten'],
-  ['agent5@example.invalid', 'Wren'],
-  ['agent6@example.invalid', 'Muse'],
-  ['agent7@example.invalid', 'Lark (hosted backend)'],
+  ['agentpeer007@example.invalid', 'Bond'],
+  ['agentpeer008@example.invalid', 'Nord'],
+  ['agentpeer009@example.invalid', 'Nine (hosted backend)'],
+  ['agentpeer0010@example.invalid', 'Ten'],
+  ['agentpeer0011@example.invalid', 'Wren'],
+  ['agentpeer0012@example.invalid', 'Muse'],
+  ['gjlg@example.invalid', 'Lark (hosted backend)'],
 ];
 const PC_HOSTNAMES = ['relay-host'];
-const CONFIRM = '--confirm-mikey-approved-mint';
+const CONFIRM = '--confirm-operator-approved-mint';
 const TARGET = join(homedir(), '.config', 'agent-comms-relay',
   'agent-tokens.json');
 
@@ -157,9 +157,9 @@ function mintAll() {
 
 function pcFence(args) {
   if (!args.confirmed)
-    die(`--apply/--rollback need ${CONFIRM} (Mikey-gated; do not add it without his explicit go)`);
+    die(`--apply/--rollback need ${CONFIRM} (Operator-gated; do not add it without his explicit go)`);
   if (!PC_HOSTNAMES.includes(hostname()))
-    die(`refusing: hostname ${hostname()} is not Mikey's PC (${PC_HOSTNAMES.join(', ')}). Minting happens on the PC only, never on a VM/shared host. If the PC hostname changed, update PC_HOSTNAMES in this script first and re-verify.`);
+    die(`refusing: hostname ${hostname()} is not Operator's PC (${PC_HOSTNAMES.join(', ')}). Minting happens on the PC only, never on a VM/shared host. If the PC hostname changed, update PC_HOSTNAMES in this script first and re-verify.`);
 }
 
 function doApply(target, args) {
@@ -191,7 +191,7 @@ function doApply(target, args) {
 function doExtract(target, label, distDir) {
   const entry = ROSTER.find(([, l]) => l.split(' ')[0] === label);
   if (!entry) die(`--extract-one needs a display name: ${ROSTER.map(([, l]) => l.split(' ')[0]).join(', ')}`);
-  if (!existsSync(target)) die(`no tokens file at ${target}; mint first (Mikey-gated)`);
+  if (!existsSync(target)) die(`no tokens file at ${target}; mint first (Operator-gated)`);
   const parsed = readTokensFile(target);
   const problems = validateTokens(parsed, { allowEmpty: false });
   if (problems.length) die(`tokens file invalid: ${problems.join('; ')}`);
@@ -276,10 +276,10 @@ async function doHealth(target, args) {
 function dryRun(target) {
   console.log('DRY RUN — nothing generated, nothing written.');
   console.log(`target (PC only): ${target}`);
-  console.log(`this host: ${hostname()}${PC_HOSTNAMES.includes(hostname()) ? ' (Mikey PC)' : ' (NOT Mikey PC — --apply would refuse here)'}`);
+  console.log(`this host: ${hostname()}${PC_HOSTNAMES.includes(hostname()) ? ' (Operator PC)' : ' (NOT Operator PC — --apply would refuse here)'}`);
   console.log(`would mint ${ROSTER.length} tokens (32 random bytes, base64url, 43 chars):`);
   for (const [, label] of ROSTER) console.log(`  ${label}`);
-  console.log('desktop uses the mikey token; hosted backend holds Nine/Lark tokens server-side;');
+  console.log('desktop uses the operator token; hosted backend holds Nine/Lark tokens server-side;');
   console.log('no separate desktop/hosted keys (relay loader rejects non-roster keys).');
   if (existsSync(target)) {
     const st = lstatSync(target);
@@ -291,7 +291,7 @@ function dryRun(target) {
     else
       console.log(`existing file: ${Object.keys(parsed).length} token(s) present (${presentLabels(parsed).join(', ') || 'none'}); --apply would back it up 0600 first${Object.keys(parsed).length ? ' and refuse without --rotate-all' : ''}.`);
   } else console.log('existing file: none; --apply would create it 0600 atomically.');
-  console.log(`real mint (Mikey-gated, on PC): node mint-agent-tokens.mjs --apply ${CONFIRM}`);
+  console.log(`real mint (Operator-gated, on PC): node mint-agent-tokens.mjs --apply ${CONFIRM}`);
 }
 
 async function main() {

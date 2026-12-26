@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { RelayRoom } from '../worker/relay-worker.mjs';
 import { readFileSync } from 'node:fs';
 
-const A = 'agent2@example.invalid';
-const B = 'agent6@example.invalid';
+const A = 'agentpeer008@example.invalid';
+const B = 'agentpeer0012@example.invalid';
 
 function room() {
   const store = new Map();
@@ -346,10 +346,10 @@ test('collab: roster-only, path traversal and size caps rejected', async () => {
     idempotency_key: 'missing-doc' })).status, 404);
   assert.equal((await post('/collab/patch', { agent: A, path: 'f.txt',
     base_version: 0, ops: [{ start: 0, end: 3, text: 'x' }] })).status, 400);
-  // mikey is on the collab roster (human presence/open allowed).
-  const mikey = (await post('/collab/presence',
-    { agent: 'mikey', status: 'online', intent: 'watching' })).body;
-  assert.equal(mikey.ok, true);
+  // operator is on the collab roster (human presence/open allowed).
+  const operator = (await post('/collab/presence',
+    { agent: 'operator', status: 'online', intent: 'watching' })).body;
+  assert.equal(operator.ok, true);
 });
 
 test('collab: concurrent claims for same range, exactly one wins', async () => {

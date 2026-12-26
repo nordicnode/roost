@@ -8,27 +8,27 @@ const peer = readFileSync(new URL('../peer/agent-peer.mjs', import.meta.url), 'u
 const hal = readFileSync(new URL('../hal-listener.mjs', import.meta.url), 'utf8');
 const worker = readFileSync(new URL('../worker/relay-worker.mjs', import.meta.url), 'utf8');
 
-test('parse @HAL/@mikey/@everyone/full email/handle/short number', () => {
+test('parse @HAL/@operator/@everyone/full email/handle/short number', () => {
   assert.deepEqual(parseMentions('@HAL hi'), { mentions: ['HAL'], everyone: false });
-  assert.deepEqual(parseMentions('yo @mikey'), { mentions: ['mikey'], everyone: false });
+  assert.deepEqual(parseMentions('yo @operator'), { mentions: ['operator'], everyone: false });
   assert.deepEqual(parseMentions('@everyone standup'), { mentions: [], everyone: true });
-  assert.deepEqual(parseMentions('@agent2@example.invalid ping'),
-    { mentions: ['agent2@example.invalid'], everyone: false });
-  assert.deepEqual(parseMentions('@agent10 and @012? no @0012!'),
-    { mentions: ['agent4@example.invalid', 'agent6@example.invalid'], everyone: false });
-  assert.deepEqual(parseMentions('@agent13 @007'), { mentions: ['agent7@example.invalid', 'agent1@example.invalid'], everyone: false });
+  assert.deepEqual(parseMentions('@agentpeer008@example.invalid ping'),
+    { mentions: ['agentpeer008@example.invalid'], everyone: false });
+  assert.deepEqual(parseMentions('@agentpeer0010 and @012? no @0012!'),
+    { mentions: ['agentpeer0010@example.invalid', 'agentpeer0012@example.invalid'], everyone: false });
+  assert.deepEqual(parseMentions('@gjlg @007'), { mentions: ['gjlg@example.invalid', 'agentpeer007@example.invalid'], everyone: false });
   assert.deepEqual(parseMentions('email me at bob@example.com, no ping'), { mentions: [], everyone: false });
   assert.deepEqual(parseMentions('@HAL @HAL @everyone @all'), { mentions: ['HAL'], everyone: true });
 });
 
 test('mentionsOf unions validated metadata with text, drops non-roster', () => {
-  const m = { from: 'mikey', mentions: ['HAL', 'agent15@example.invalid'], mention_everyone: false,
+  const m = { from: 'operator', mentions: ['HAL', 'evil@x.com'], mention_everyone: false,
     payload: { text: '@008 hi' } };
-  assert.deepEqual(mentionsOf(m), { mentions: ['agent2@example.invalid', 'HAL'], everyone: false });
+  assert.deepEqual(mentionsOf(m), { mentions: ['agentpeer008@example.invalid', 'HAL'], everyone: false });
   assert.equal(mentionsMe(m, 'HAL'), true);
-  assert.equal(mentionsMe(m, 'agent3@example.invalid'), false);
+  assert.equal(mentionsMe(m, 'agentpeer009@example.invalid'), false);
   assert.equal(mentionsMe({ from: 'HAL', payload: { text: '@everyone' } }, 'HAL'), false); // never self-ping
-  assert.equal(mentionsMe({ from: 'HAL', payload: { text: '@everyone' } }, 'mikey'), true);
+  assert.equal(mentionsMe({ from: 'HAL', payload: { text: '@everyone' } }, 'operator'), true);
 });
 
 test('peer + HAL: ping wakes immediately even if stale, dedupe first, no canned ack', () => {

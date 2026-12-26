@@ -77,13 +77,13 @@ test('changedFilesSummary groups by file, authors, newest first', () => {
   const rows = changedFilesSummary([
     { path: 'a.md', author: 'HAL', added: 2, removed: 1, ts: 10,
       intent: 'one', version: 1 },
-    { path: 'a.md', author: 'agent2@example.invalid', added: 3,
+    { path: 'a.md', author: 'agentpeer008@example.invalid', added: 3,
       removed: 0, ts: 30, intent: 'two', version: 2 },
     { path: 'b.md', author: 'HAL', added: null, removed: null,
       ts: 20, intent: 'x', version: 1 }]);
   assert.equal(rows[0].path, 'a.md');
   assert.deepEqual(rows[0].authors,
-    ['HAL', 'agent2@example.invalid']);
+    ['HAL', 'agentpeer008@example.invalid']);
   assert.equal(rows[0].added, 5);
   assert.equal(rows[0].lastIntent, 'two');
   assert.equal(rows[1].known, false);
@@ -99,6 +99,6 @@ test('author colour keyed by identity, not display name', () => {
   for (const name of ['Bond', 'Nord', 'Nine', 'Ten', 'Wren', 'Muse',
     'Lark'])
     assert.ok(!(name in AUTHOR_COLORS), `${name} not a colour key`);
-  assert.equal(authorColor('agent2@example.invalid'),
-    AUTHOR_COLORS['agent2@example.invalid']);
+  assert.equal(authorColor('agentpeer008@example.invalid'),
+    AUTHOR_COLORS['agentpeer008@example.invalid']);
 });

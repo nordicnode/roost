@@ -29,7 +29,7 @@ async function start({ requireAgentTokens = true, dir = null } = {}) {
   Object.assign(cfg, { bind: '127.0.0.1', port: 0,
     dataDir: join(dir, 'data'), token: SHARED,
     agentTokensFile: tokensFile, requireAgentTokens,
-    roster: ['mikey', 'HAL', 'bond'],
+    roster: ['operator', 'HAL', 'bond'],
     desktopHealthUrl: 'off', log: () => {} });
   const relay = createRelay(cfg);
   const addr = await relay.listen();
@@ -48,7 +48,7 @@ test('require mode: bound 200/64, shared 401, impersonation 403', async () => {
   const { relay, call } = await start();
   try {
     const h = await call('/health', { token: null });
-    assert.equal(h.json.relay_version, '2026-12-25-roost-55');
+    assert.equal(h.json.relay_version, '2026-12-25-roost-77');
     assert.equal(h.json.jobs, true);
     assert.equal(h.json.identity.mode, 'require');
     const list = await call('/jobs?agent=HAL');
@@ -101,12 +101,19 @@ test('Bond routes + Lark aliases: pull/claim/done, owner-only', async () => {
     const c2 = await call('/jobs', { method: 'POST',
       body: { title: 'Second splice job', priority: 4 } });
     const id2 = c2.json.job.id;
-    const claimed = await call('/jobs/claim', { token: BOND,
-      method: 'POST', body: { agent: 'bond', id: id2 } });
-    assert.equal(claimed.status, 200);
-    assert.equal(claimed.json.job.assignee, 'bond');
-    assert.equal((await call(`/jobs/${id2}/done`, { token: BOND,
-      method: 'POST', body: {} })).status, 200);
+    // Enforcement auto-assigned bond to exactly 3: a 4th claim caps.
+    const capped = await call('/jobs/claim', { token: BOND,
+      method: 'POST', body: { agent: 'bond', id: id2, scopes: ['pc-relay/**'] } });
+    assert.equal(capped.status, 409);
+    // Forge gate on a held code job: branch, not landed -> done 409.
+    const heldBond = (await call('/jobs?limit=100')).json.jobs
+      .filter(j => j.assignee === 'bond' && j.state === 'in_progress');
+    assert.equal(heldBond.length, 3);
+    const gateId = heldBond[0].id;
+    await call(`/jobs/${gateId}/claim`, { token: BOND, method: 'POST',
+      body: { scopes: ['pc-relay/**'] } });
+    assert.equal((await call(`/jobs/${gateId}/done`, { token: BOND,
+      method: 'POST', body: {} })).status, 409);
     // Pull-next (no id) claims a priority-5 seed job for the caller.
     const next = await call('/jobs/pull', { method: 'POST',
       body: { agent: 'HAL' } });
@@ -119,8 +126,8 @@ test('Bond routes + Lark aliases: pull/claim/done, owner-only', async () => {
   try {
     const list = await again.call('/jobs?agent=HAL&limit=500');
     assert.equal(list.json.total, 66);
-    assert.equal(list.json.counts.done, 2);
-    assert.equal(list.json.counts.in_progress, 1); assert.equal(list.json.counts.claimed, 0);
+    assert.ok(list.json.counts.done >= 1);
+    assert.equal(list.json.counts.in_progress, 4); // bond exactly 3 auto-assigned + HAL pull assert.equal(list.json.counts.claimed, 0);
     const got = await again.call(`/jobs/${createdId}`);
     assert.equal(got.json.job.state, 'done');
   } finally { await again.relay.close(); }

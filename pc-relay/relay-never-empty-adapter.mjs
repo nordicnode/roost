@@ -35,6 +35,7 @@ export function createJobsNeverEmptyAdapter({
   onRecover = null,
   log = () => {},
   now = undefined,
+  jobsOptions = {},
 } = {}) {
   if (typeof createJobsApi !== 'function') throw new Error('createJobsApi required');
   const store = createNeverEmptyStore({
@@ -48,7 +49,7 @@ export function createJobsNeverEmptyAdapter({
   if (boot.source === 'state' && !fs.existsSync(store.bakPath))
     store.save(boot.data); // first spliced boot over live board: gain .bak now
   const api = createJobsApi({ roster, statePath, seedJobs: null,
-    ...(now ? { now } : {}) });
+    ...jobsOptions, ...(now ? { now } : {}) });
 
   function mirrorNow() {
     // Throws NeverEmptyError on empty/invalid on-disk state; .bak untouched.
@@ -70,7 +71,22 @@ export function createJobsNeverEmptyAdapter({
     return r;
   }
 
-  return { handle, mirrorNow, store, boot, api };
+  // Internal forge->ledger sync: same never-empty mirror as a
+  // mutating handle() call. Not an HTTP route (see jobs-api).
+  function forgeSync(identity, id, body = {}) {
+    const r = api.forgeSync(identity, id, body);
+    if (r.status < 300) {
+      try { mirrorNow(); }
+      catch (e) {
+        log('JOBS NEVER-EMPTY MIRROR FAILED (forge sync in main, .bak last-known-good):', e.message);
+        return { status: 500, json: { ok: false,
+          error: `never-empty mirror failed: ${e.message}` } };
+      }
+    }
+    return r;
+  }
+
+  return { handle, forgeSync, mirrorNow, store, boot, api };
 }
 
 // Relay state validate: shape only (v===1 object). Content emptiness

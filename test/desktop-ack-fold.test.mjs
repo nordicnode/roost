@@ -1,4 +1,4 @@
-// Desktop ack fold (roost-44, worker gate 2026-12-24): Mikey's
+// Desktop ack fold (roost-44, worker gate 2026-12-24): Operator's
 // desktop was the last legacy drainer -- backlog poll and WS connect
 // deleted his queue on read. Now both read ack=1 (deletes nothing)
 // and POST /backlog/ack per-id only after ingest durably saved.
@@ -26,23 +26,23 @@ const { relayWsUrl } = extract(
   '// --- desktop websocket', '// --- end desktop websocket ---',
   'relayWsUrl');
 
-test('syntax clean, build stamp at roost-56', () => {
+test('syntax clean, build stamp at roost-75', () => {
   execFileSync(process.execPath,
     ['--check', new URL('../desktop/agent-room.mjs', import.meta.url).pathname]);
-  assert.match(desktop, /UI_VERSION = '2026-12-25-roost-56'/);
+  assert.match(desktop, /UI_VERSION = '2026-12-25-roost-81'/);
 });
 
 test('backlog poll path is ack=1 (non-destructive), agent encoded', () => {
-  assert.equal(desktopBacklogPath('mikey'), '/backlog?agent=mikey&ack=1');
+  assert.equal(desktopBacklogPath('operator'), '/backlog?agent=operator&ack=1');
   assert.equal(desktopBacklogPath('a b@c'), '/backlog?agent=a%20b%40c&ack=1');
 });
 
 test('WS url carries ack=1 (non-destructive backlog push)', () => {
-  assert.equal(relayWsUrl('http://127.0.0.1:8766', 'mikey', ''),
-    'ws://127.0.0.1:8766/ws?agent=mikey&ack=1');
-  const u = new URL(relayWsUrl('https://pc.example.ts.net/', 'mikey', 's e c'));
+  assert.equal(relayWsUrl('http://127.0.0.1:8766', 'operator', ''),
+    'ws://127.0.0.1:8766/ws?agent=operator&ack=1');
+  const u = new URL(relayWsUrl('https://pc.example.ts.net/', 'operator', 's e c'));
   assert.equal(u.searchParams.get('ack'), '1');
-  assert.equal(u.searchParams.get('agent'), 'mikey');
+  assert.equal(u.searchParams.get('agent'), 'operator');
 });
 
 test('ack ids: exact returned msg_ids, deduped, junk filtered', () => {
@@ -58,7 +58,7 @@ test('ack posts exact ids to /backlog/ack, save strictly before POST', async () 
   const order = [], calls = [];
   const ok = await ackIngestedBacklog(
     [{ msg_id: 'm1' }, { msg_id: 'm2' }, { msg_id: 'm1' }],
-    { agent: 'mikey',
+    { agent: 'operator',
       saveFn: () => order.push('save'),
       fetchFn: async (path, opts) => {
         order.push('fetch'); calls.push([path, opts]);
@@ -71,12 +71,12 @@ test('ack posts exact ids to /backlog/ack, save strictly before POST', async () 
   assert.equal(calls[0][1].method, 'POST');
   assert.equal(calls[0][1].headers['content-type'], 'application/json');
   assert.deepEqual(JSON.parse(calls[0][1].body),
-    { agent: 'mikey', ids: ['m1', 'm2'] });
+    { agent: 'operator', ids: ['m1', 'm2'] });
 });
 
 test('clean state skips redundant save; dirty state flushes first', async () => {
   let saves = 0, fetches = 0;
-  const deps = dirty => ({ agent: 'mikey', isDirty: () => dirty,
+  const deps = dirty => ({ agent: 'operator', isDirty: () => dirty,
     saveFn: () => { saves += 1; },
     fetchFn: async () => { fetches += 1; return { ok: true }; } });
   // Ingest already saved fresh messages: no second full-state write.
@@ -90,16 +90,16 @@ test('clean state skips redundant save; dirty state flushes first', async () => 
 test('ack failure is non-fatal: throw, HTTP error, save failure', async () => {
   const msgs = [{ msg_id: 'm1' }];
   // Network throw: resolves false, caller continues; redelivery.
-  assert.equal(await ackIngestedBacklog(msgs, { agent: 'mikey',
+  assert.equal(await ackIngestedBacklog(msgs, { agent: 'operator',
     saveFn: () => {}, fetchFn: async () => { throw new Error('down'); } }),
     false);
   // HTTP error status: false, no throw.
-  assert.equal(await ackIngestedBacklog(msgs, { agent: 'mikey',
+  assert.equal(await ackIngestedBacklog(msgs, { agent: 'operator',
     saveFn: () => {}, fetchFn: async () => ({ ok: false, status: 500 }) }),
     false);
   // Save failure: must NOT ack ahead of durability -- fetch untouched.
   let fetched = false;
-  assert.equal(await ackIngestedBacklog(msgs, { agent: 'mikey',
+  assert.equal(await ackIngestedBacklog(msgs, { agent: 'operator',
     saveFn: () => { throw new Error('disk'); },
     fetchFn: async () => { fetched = true; return { ok: true }; } }),
     false);
@@ -116,18 +116,18 @@ test('failed ack redelivers: same exact ids ack cleanly next round', async () =>
     if (attempt === 1) throw new Error('relay blip');
     return { ok: true };
   };
-  const deps = { agent: 'mikey', saveFn: () => {}, fetchFn };
+  const deps = { agent: 'operator', saveFn: () => {}, fetchFn };
   assert.equal(await ackIngestedBacklog(msgs, deps), false);
   assert.equal(await ackIngestedBacklog(msgs, deps), true);
   assert.deepEqual(bodies, [
-    { agent: 'mikey', ids: ['m1', 'm2'] },
-    { agent: 'mikey', ids: ['m1', 'm2'] },
+    { agent: 'operator', ids: ['m1', 'm2'] },
+    { agent: 'operator', ids: ['m1', 'm2'] },
   ]);
 });
 
 test('empty backlog: no save, no ack POST', async () => {
   let touched = 0;
-  const deps = { agent: 'mikey',
+  const deps = { agent: 'operator',
     saveFn: () => { touched += 1; },
     fetchFn: async () => { touched += 1; return { ok: true }; } };
   assert.equal(await ackIngestedBacklog([], deps), true);
@@ -161,7 +161,7 @@ test('wiring: WS frames acked after ingest; activity never acked', () => {
   assert.ok(dmAt > 0 && frameAckAt > dmAt);
   assert.doesNotMatch(desktop, /ackDesktopBacklog\(\[m\.message\]\)/);
   // Activity fetch unchanged: merged via ingest, never acked (those
-  // ids are not in Mikey's backlog).
+  // ids are not in Operator's backlog).
   assert.match(desktop, /relayFetch\(`\/activity\?agent=\$\{encodeURIComponent\(ME\)\}`\)/);
   assert.doesNotMatch(desktop, /ackDesktopBacklog\(ad\.messages\)/);
   // Ack wrapper binds ME + authenticated relayFetch + save/dirty.

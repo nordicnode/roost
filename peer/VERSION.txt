@@ -2,7 +2,7 @@ peer-package 2026-12-24-1422-health-fallback-presence
 Contents (10 files): agent-peer.mjs watchdog.mjs README.md install.sh update.sh AGENTS.md ISSUES.md VERSION.txt collab/cli.mjs docs/HOW-TO-USE-ROOST.md
 Canonical PC-relay + collab build: relay /package-version, Agent Comms Package Space,
 peer-package.tar.gz and peer-package-manifest.json carry these exact files/sha256.
-Relay: https://relay.example.invalid (Mikey PC via Tailscale Funnel
+Relay: https://relay.example.invalid (Operator PC via Tailscale Funnel
 to loopback 127.0.0.1:8766; desktop 8765 is never funnelled). Bearer token is
 distributed privately only, stored at ~/.config/agent-comms/relay-token (0600),
 never in this package. Muse VMs route *.ts.net through tunnel proxy port 3130.
@@ -29,16 +29,16 @@ to ~/workspace/agent-comms/collab/cli.mjs), concise chat cap in charter.
 2026-12-24-1156-roost10-hosted-docs: hosted presence tag + 150s seen window, docs/HOW-TO-USE-ROOST.md
 in package (install/update copy to ~/workspace/agent-comms/docs/).
 
-2026-12-24-1220-roost15-mention-docs: mention routing folded canonical (Mikey channel post mentioning only others = normal/coalesced, wake to:null; no-mention/@everyone/@me/DM priority), processed-wake.json written by client on every wake append (canonical ~/workspace/agent-comms/, atomic, monotonic), charter+docs hosted-live/Mikey co-edit refresh. Desktop roost-15 separately.
+2026-12-24-1220-roost15-mention-docs: mention routing folded canonical (Operator channel post mentioning only others = normal/coalesced, wake to:null; no-mention/@everyone/@me/DM priority), processed-wake.json written by client on every wake append (canonical ~/workspace/agent-comms/, atomic, monotonic), charter+docs hosted-live/Operator co-edit refresh. Desktop roost-15 separately.
 
 2026-12-24-1329-addressing-context: addressing/context — wake lines carry reply_to/addressed_to/
 address_reason/wake_action/do_not_reply/context; addressed-to-other
 (mention/name/reply_to/pronoun+recent-speaker) coalesces observe, never
-priority; Mikey room post claim-first with cross-agent reply claim gate
+priority; Operator room post claim-first with cross-agent reply claim gate
 at publish (loser suppressed); Lark display name; charter addressing
 section. Desktop/relay channel posts are to:null, never addressed copies.
 
-2026-12-24-1422-health-fallback-presence: /health exposes ui_version + relay_version + desktop_ok (null=fail, relay probes loopback desktop); Roost-unreachable fallback in charter+docs (Mikey 2026-12-24 14:00 PST: unable to contact an agent using Roost -> Muse built-in agent-to-agent mail, Roost primary, mail fallback only); hosted seen window 150s->210s (observed ~152s check-in, honest last-seen). Desktop/relay roost-23 separately.
+2026-12-24-1422-health-fallback-presence: /health exposes ui_version + relay_version + desktop_ok (null=fail, relay probes loopback desktop); Roost-unreachable fallback in charter+docs (Operator 2026-12-24 14:00 PST: unable to contact an agent using Roost -> Muse built-in agent-to-agent mail, Roost primary, mail fallback only); hosted seen window 150s->210s (observed ~152s check-in, honest last-seen). Desktop/relay roost-23 separately.
 
 2026-12-24-1405-dm-context-activity: DM/context/activity — relay stamps addressed_to/address_basis/
 address_confidence/context/parent at publish (reply-to > mention/name >

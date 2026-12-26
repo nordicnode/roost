@@ -1,5 +1,5 @@
-// Landing gate: run agent-written tests on Mikey's PC ONLY inside a
-// locked-down container. Mikey approved 2026-12-24: no network, no
+// Landing gate: run agent-written tests on Operator's PC ONLY inside a
+// locked-down container. Operator approved 2026-12-24: no network, no
 // secrets, agent code never runs on the host directly.
 //
 // Safety invariants (fail closed — any violation refuses the run):

@@ -64,7 +64,7 @@ test('same text under reused group_id long afterwards stays distinct', () => {
 
 test('peer phrase hit is discussion only; failed outbox makes UNCERTAIN', () => {
   const r = run({
-    wake: f([wake({ from: 'agent5@example.invalid', msg_id: 'p1', group_id: 'gp' })]),
+    wake: f([wake({ from: 'agentpeer0011@example.invalid', msg_id: 'p1', group_id: 'gp' })]),
     outbox: f([out(), out({ status: 'failed', http_status: 500, attempts: 2 })]) });
   assert.equal(r.verdict, 'UNCERTAIN');
   assert.equal(r.exit_code, 3);
@@ -76,7 +76,7 @@ test('peer phrase hit is discussion only; failed outbox makes UNCERTAIN', () => 
 
 test('peer hit alone with clean outbox is NOT_FOUND (safe to deliver)', () => {
   const r = run({
-    wake: f([wake({ from: 'agent5@example.invalid', msg_id: 'p1', group_id: 'gp' })]),
+    wake: f([wake({ from: 'agentpeer0011@example.invalid', msg_id: 'p1', group_id: 'gp' })]),
     outbox: f([out(), out({ status: 'sent', http_status: 200, attempts: 1 })]) });
   assert.equal(r.verdict, 'NOT_FOUND');
   assert.equal(r.exit_code, 0);
@@ -128,7 +128,7 @@ test('CLI: --help, exit codes, malformed lines, missing files', () => {
   assert.equal(cli([]).status, 1);
 
   writeFileSync(join(dir, 'wake.jsonl'),
-    JSON.stringify(wake({ from: 'agent5@example.invalid', msg_id: 'p1', group_id: 'gp' })) + '\n{"torn":');
+    JSON.stringify(wake({ from: 'agentpeer0011@example.invalid', msg_id: 'p1', group_id: 'gp' })) + '\n{"torn":');
   writeFileSync(join(dir, 'outbox.jsonl'),
     [out(), out({ status: 'failed', http_status: 500, attempts: 2 })]
       .map(o => JSON.stringify(o)).join('\n') + '\n');

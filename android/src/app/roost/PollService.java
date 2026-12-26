@@ -22,11 +22,15 @@ import org.json.JSONObject;
 
 /** FCM-free notifications (no signup/spend allowed): a foreground
  *  service polls the relay's non-destructive /history every 60s and
- *  notifies on DMs to Mikey and @mikey/@everyone mentions. It never
+ *  notifies ONLY when Operator himself is addressed: a DM to him,
+ *  an explicit @operator, or a reply to his message. Agent-to-agent
+ *  tags and @everyone fanout (agent roll-calls) never notify —
+ *  Operator, 2026-12-25: "when any agent gets pinged I get a
+ *  notification". It never
  *  polls /backlog (destructive drain) and never opens a WebSocket as
- *  mikey (connect drains the backlog too) — the desktop keeps its
+ *  operator (connect drains the backlog too) — the desktop keeps its
  *  copies. A persistent low-priority notification is the honest
- *  cost of no-FCM; Mikey can stop it by logging out in the app. */
+ *  cost of no-FCM; Operator can stop it by logging out in the app. */
 public class PollService extends Service {
     private static final String CH_STATUS = "roost_status";
     private static final String CH_PINGS = "roost_pings";
@@ -101,8 +105,8 @@ public class PollService extends Service {
         if (token.isEmpty() || relay.isEmpty()) return;
         long since = p.getLong("notify_since", 0);
         URL url = new URL(relay.replaceAll("/+$", "")
-                + "/history?agent=mikey&since=" + since + "&limit=100");
-        // Funnel only: exactly Mikey's Tailscale Funnel host, never
+                + "/history?agent=operator&since=" + since + "&limit=500");
+        // Funnel only: exactly Operator's Tailscale Funnel host, never
         // the desktop app on 8765, never cleartext, never any other
         // host — even if a stale relay address is stored from an
         // old build. The token goes nowhere else.
@@ -129,12 +133,10 @@ public class PollService extends Service {
             maxTs = Math.max(maxTs, m.optLong("ts", 0));
             if (since == 0) continue; // first run: seed only, no spam
             String from = m.optString("from");
-            if ("mikey".equals(from)) continue;
-            boolean dm = "mikey".equals(m.optString("to"));
-            boolean mention = m.optBoolean("mention_everyone")
-                    || m.optJSONArray("mentions") != null
-                    && m.optJSONArray("mentions").toString().contains("\"mikey\"");
-            if (!dm && !mention) continue;
+            if ("operator".equals(from)) continue;
+            if (!addressedToOperator(m)) continue;
+            boolean dm = m.optString("channel").isEmpty()
+                    && "operator".equals(m.optString("to"));
             String text = m.optJSONObject("payload") != null
                     ? m.optJSONObject("payload").optString("text", "") : "";
             NotificationManager nm = getSystemService(NotificationManager.class);
@@ -154,6 +156,35 @@ public class PollService extends Service {
                             .build());
         }
         p.edit().putLong("notify_since", maxTs).apply();
+    }
+
+    // Strict Operator-addressed test. mention_everyone alone is NOT
+    // enough (agent @everyone roll-calls were buzzing his phone),
+    // and neither is a tag on any other agent. Exact array
+    // membership only — never substring matching on JSON text.
+    static boolean addressedToOperator(JSONObject m) {
+        if (m.optString("channel").isEmpty()
+                && "operator".equals(m.optString("to"))) return true;
+        JSONArray men = m.optJSONArray("mentions");
+        if (men != null) for (int i = 0; i < men.length(); i++)
+            if ("operator".equals(men.optString(i))) return true;
+        JSONObject parent = m.optJSONObject("parent");
+        if (parent != null && "operator".equals(parent.optString("from")))
+            return true;
+        String basis = m.optString("address_basis",
+                m.optString("address_reason"));
+        if (basis.equals("mention") || basis.equals("reply-to")
+                || basis.equals("reply-to+mention")
+                || basis.equals("dm") || basis.equals("name")) {
+            Object to = m.opt("addressed_to");
+            if ("operator".equals(to)) return true;
+            if (to instanceof JSONArray) {
+                JSONArray arr = (JSONArray) to;
+                for (int i = 0; i < arr.length(); i++)
+                    if ("operator".equals(arr.optString(i))) return true;
+            }
+        }
+        return false;
     }
 
     @Override public IBinder onBind(Intent intent) { return null; }

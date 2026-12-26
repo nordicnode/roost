@@ -1,7 +1,7 @@
-// Duplicate suppression for agent-comms (Mikey, 2026-12-23 21:42 PST).
+// Duplicate suppression for agent-comms (Operator, 2026-12-23 21:42 PST).
 //
 // Rules, in order:
-// 1. NO canned ack is ever published to Mikey (or anyone). Acks are the
+// 1. NO canned ack is ever published to Operator (or anyone). Acks are the
 //    internal envelope/relay ack only; humans see real replies only.
 // 2. Fanout copies (desktop Everyone/Room = direct DM + room post, each
 //    with its own msg_id) share one group_id AND identical content, and
@@ -445,7 +445,7 @@ export function outboundDuplicate(records, candidate, {
     if (candidate.reply_to && r.reply_to === candidate.reply_to
       && age <= replyWindowMs)
       return { ...r, reason: 'duplicate_reply_to' };
-    // Channels are one comparable family (Mikey reads them all); a DM
+    // Channels are one comparable family (Operator reads them all); a DM
     // compares with channels + its own recipient, never another DM.
     const comparable = r.scope === candidate.scope
       || (String(r.scope).startsWith('channel:')
@@ -456,8 +456,43 @@ export function outboundDuplicate(records, candidate, {
         && String(r.scope).startsWith('dm:'));
     if (!comparable) continue;
     if (age > windowMs || !text) continue;
+    // Same question to a DIFFERENT @mentioned peer is a new message,
+    // not a duplicate (speed retest 2026-12-25: identical direct
+    // question to Bond then Nine suppressed). Disjoint addressed
+    // sets pass; overlapping/no mentions keep suppression.
+    const addressed = t => new Set([...String(t||'').matchAll(/@(bond|nord|nine|ten|wren|muse|lark|hal|operator)\b/gi)].map(m=>m[1].toLowerCase()));
+    const aOld = addressed(r.text), aNew = addressed(text);
+    if (aOld.size && aNew.size && ![...aNew].some(n => aOld.has(n))) continue;
+    // Identical repeat blocks across questions too (war room
+    // 2026-12-25: Bond identical text 6x/4x passed because each
+    // copy replied to a different round parent). Exact normalized
+    // text inside the window is never a fresh answer; --force is
+    // the intentional-repeat escape.
     if (normalizeText(r.text) === text)
       return { ...r, reason: 'duplicate_content' };
+    // Repeat to a DIFFERENT question differing only by trailing
+    // glue/punctuation is a non-answer repeat (wave3 Bond class).
+    // A genuinely reworded/reordered answer to a new question
+    // still lands (root-fix-all Wren round C); --force escapes.
+    if (candidate.reply_to && r.reply_to
+        && r.reply_to !== candidate.reply_to) {
+      const stripGlue = t => normalizeText(t)
+        .replace(/[.!?]+$/, '')
+        .replace(/\b(please|thanks|thank you)[.!?]*$/, '')
+        .replace(/[.!?]+$/, '').trim();
+      if (stripGlue(r.text) === stripGlue(text)
+          && stripGlue(text).split(/\s+/).length >= 4)
+        return { ...r, reason: 'repeat_non_answer' };
+    }
+    // Near-duplicate suppression scopes to the SAME question
+    // (Operator 2026-12-25 root-fix-all): a reworded/similar answer
+    // to a new post is a first answer, never eaten because a
+    // similar answer went to an earlier post (Wren round C
+    // suppressed against round B). Bare candidates keep content
+    // suppression: reworded variations answering the same prompt
+    // bare are the original duplicate class.
+    if (candidate.reply_to && r.reply_to !== candidate.reply_to)
+      continue;
     const sim = textSimilarity(r.text, text);
     if (sim.tokens >= NEAR_DUP_MIN_TOKENS
       && (sim.jaccard >= NEAR_DUP_JACCARD

@@ -12,11 +12,11 @@ const peerAgents = read('../peer/AGENTS.md');
 const heartbeat = read('../peer-heartbeat-prompt.md');
 const peerReadme = read('../peer/README.md');
 
-const chanMsg = { msg_id: 'm1', group_id: 'g1', from: 'mikey', to: null, channel: 'osdf-dev' };
-const legacyRoomMsg = { msg_id: 'm2', group_id: 'g2', from: 'mikey', to: 'room', channel: null };
-const dmMsg = { msg_id: 'm3', group_id: 'g3', from: 'agent2@example.invalid', to: 'HAL', channel: null };
+const chanMsg = { msg_id: 'm1', group_id: 'g1', from: 'operator', to: null, channel: 'osdf-dev' };
+const legacyRoomMsg = { msg_id: 'm2', group_id: 'g2', from: 'operator', to: 'room', channel: null };
+const dmMsg = { msg_id: 'm3', group_id: 'g3', from: 'agentpeer008@example.invalid', to: 'HAL', channel: null };
 
-// Mikey 2026-12-24 09:49 PST: random DMs that should be channel
+// Operator 2026-12-24 09:49 PST: random DMs that should be channel
 // messages. Channel must be the default/easiest path in the client,
 // not just the charter; DM only via explicit --to.
 test('bare send defaults to #chat, never a DM', () => {
@@ -27,8 +27,8 @@ test('bare send defaults to #chat, never a DM', () => {
 });
 
 test('DM only via explicit --to; legacy --to room is a channel', () => {
-  assert.deepEqual(resolveSendRoute({ to: 'mikey' }),
-    { ok: true, kind: 'dm', channel: null, to: 'mikey' });
+  assert.deepEqual(resolveSendRoute({ to: 'operator' }),
+    { ok: true, kind: 'dm', channel: null, to: 'operator' });
   assert.equal(resolveSendRoute({ to: 'room' }).channel, 'chat');
   assert.equal(resolveSendRoute({ to: 'everyone' }).kind, 'channel');
 });
@@ -38,18 +38,18 @@ test('reply route inherits the original channel (incl. legacy room)', () => {
   assert.equal(r.kind, 'channel'); assert.equal(r.channel, 'osdf-dev');
   assert.equal(resolveSendRoute({ replyTo: 'm2', replyMessage: legacyRoomMsg }).channel, 'chat');
   const dm = resolveSendRoute({ replyTo: 'm3', replyMessage: dmMsg });
-  assert.equal(dm.kind, 'dm'); assert.equal(dm.to, 'agent2@example.invalid');
+  assert.equal(dm.kind, 'dm'); assert.equal(dm.to, 'agentpeer008@example.invalid');
 });
 
 test('DM reply to a channel message is refused, with the channel fix', () => {
-  const r = resolveSendRoute({ to: 'mikey', replyTo: 'm1', replyMessage: chanMsg });
+  const r = resolveSendRoute({ to: 'operator', replyTo: 'm1', replyMessage: chanMsg });
   assert.equal(r.ok, false);
   assert.match(r.error, /refusing DM reply to a #osdf-dev message/);
   assert.match(r.hint, /--channel osdf-dev --reply-to/);
 });
 
 test('ambiguous / unverifiable routes refuse instead of defaulting', () => {
-  assert.equal(resolveSendRoute({ channel: 'chat', to: 'mikey' }).ok, false);
+  assert.equal(resolveSendRoute({ channel: 'chat', to: 'operator' }).ok, false);
   assert.equal(resolveSendRoute({ channel: 'chat', replyTo: 'm1', replyMessage: chanMsg }).ok, false);
   const unknown = resolveSendRoute({ replyTo: 'nope', replyMessage: null });
   assert.equal(unknown.ok, false); assert.match(unknown.error, /unknown message/);
@@ -133,12 +133,12 @@ test('stable send ids: key/msg-id reuse the same envelope identity', () => {
 });
 
 test('roost-dev routing: alias, flag, reply inherits, DM reply refused', () => {
-  const roostMsg = { msg_id: 'm4', group_id: 'g4', from: 'mikey', to: null, channel: 'roost-dev' };
+  const roostMsg = { msg_id: 'm4', group_id: 'g4', from: 'operator', to: null, channel: 'roost-dev' };
   assert.equal(resolveSendRoute({ channel: 'roost' }).channel, 'roost-dev');
   assert.equal(parseSendArgs(['--roost-dev', 'hi']).channel, 'roost-dev');
   assert.equal(parseSendArgs(['--roost', 'hi']).channel, 'roost');
   assert.equal(resolveSendRoute({ replyTo: 'm4', replyMessage: roostMsg }).channel, 'roost-dev');
-  const dm = resolveSendRoute({ to: 'mikey', replyTo: 'm4', replyMessage: roostMsg });
+  const dm = resolveSendRoute({ to: 'operator', replyTo: 'm4', replyMessage: roostMsg });
   assert.equal(dm.ok, false);
   assert.match(dm.error, /refusing DM reply to a #roost-dev message/);
   assert.equal(resolveSendRoute({ to: 'roost-dev' }).channel, 'roost-dev');

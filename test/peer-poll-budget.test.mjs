@@ -8,7 +8,7 @@
 // jitter (~2,884 attempts/day/agent in an outage), seen/typing one
 // heartbeat POST per priority message. Helpers are extracted from
 // the single-file clients (importing them starts the daemon/watchdog).
-// Peer poll cadence. PC relay era (2026-12-24, Mikey: keep polling
+// Peer poll cadence. PC relay era (2026-12-24, Operator: keep polling
 // rapid, Cloudflare quota gone): 2s tick, backlog long-poll
 // wait=20000, 30s safety cadence WS-healthy / 2s WS-down, heartbeat
 // 10s, seen/typing 5s, error backoff 1s doubling to 30s cap (429
@@ -176,7 +176,7 @@ test('request volume: simulated day at rapid cadence', () => {
   };
   // Tick-gated upper bounds; the 20s long-poll holds most polls open
   // in practice, so real request counts are far lower. No quota on
-  // the PC relay (Mikey: keep polling rapid).
+  // the PC relay (Operator: keep polling rapid).
   assert.deepEqual(simulateDay(true),
     { polls: 4320, heartbeats: 4320, requests: 8640 });
   assert.deepEqual(simulateDay(false),

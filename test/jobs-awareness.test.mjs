@@ -1,4 +1,4 @@
-// Job-board awareness (Mikey 2026-12-25 01:09): open P5s nudge
+// Job-board awareness (Operator 2026-12-25 01:09): open P5s nudge
 // idle peers via HAL DM wake, throttled/deduped; busy peer (live
 // slice claim) not nudged; parked claim does not count as work.
 import { test, after } from 'node:test';
@@ -26,7 +26,7 @@ async function start() {
   Object.assign(cfg, { bind: '127.0.0.1', port: 0,
     dataDir: join(dir, 'data'), token: 'shared-0123456789abcdef',
     agentTokensFile: tokensFile, requireAgentTokens: true,
-    roster: ['mikey', 'HAL', 'bond', 'nord'],
+    roster: ['operator', 'HAL', 'bond', 'nord'],
     desktopHealthUrl: 'off', log: () => {} });
   const relay = createRelay(cfg);
   const addr = await relay.listen();
@@ -41,7 +41,7 @@ async function start() {
   return { relay, call, tokens };
 }
 
-test('idle peer nudged once, busy peer skipped, throttle dedupes', async () => {
+test('idle peer nudged once, zero-occupancy busy peer nudged too, throttle dedupes', async () => {
   const { relay, call, tokens } = await start();
   try {
     // nord busy with a live work slice; bond only parked.
@@ -53,13 +53,14 @@ test('idle peer nudged once, busy peer skipped, throttle dedupes', async () => {
         channel: 'roost-dev', ttl_ms: 1800000 } });
     const r1 = relay.notifyJobsAwareness('test');
     assert.ok(r1.p5 > 0, `seed has open P5s, got ${r1.p5}`);
-    assert.deepEqual(r1.nudged, ['bond']);
+    // Occupancy rule: nord holds a slice but 0 board jobs, so nudged too.
+    assert.deepEqual([...r1.nudged].sort(), ['bond', 'nord']);
     const backlog = relay.state.backlog.bond ?? [];
     const nudge = backlog.find(m => m.payload?.jobs_nudge);
     assert.ok(nudge, 'bond backlog carries jobs_nudge DM');
-    assert.match(nudge.payload.text, /Job board \(roost\): \d+ open, \d+ P5/);
-    assert.equal((relay.state.backlog.nord ?? [])
-      .filter(m => m.payload?.jobs_nudge).length, 0);
+    assert.match(nudge.payload.text, /Job board occupancy: you hold 0 in_progress jobs/);
+    assert.ok((relay.state.backlog.nord ?? [])
+      .some(m => m.payload?.jobs_nudge?.occupancy_zero));
     // Throttle: immediate rescan nudges nobody again.
     assert.deepEqual(relay.notifyJobsAwareness('test').nudged, []);
   } finally { await relay.close(); }
@@ -78,7 +79,7 @@ test('creating a P5 job triggers awareness via mutation hook', async () => {
   } finally { await relay.close(); }
 });
 
-test('upload MD creates deduped jobs, peer refused, bad type refused', async () => {
+test('upload MD lands pending HAL review deduped, peer refused, bad type refused', async () => {
   const { relay, call, tokens } = await start();
   try {
     const md = '# Fixes\n- Critical security hole in login must fix now\n'
@@ -90,11 +91,13 @@ test('upload MD creates deduped jobs, peer refused, bad type refused', async () 
     const r = await up({ filename: 'plan.md',
       content_base64: Buffer.from(md).toString('base64') });
     assert.equal(r.status, 201, JSON.stringify(r.json));
-    assert.ok(r.json.created >= 2, JSON.stringify(r.json));
+    assert.equal(r.json.status, 'sent_to_hal_review');
+    assert.ok(r.json.pending_review >= 2, JSON.stringify(r.json));
+    assert.equal(r.json.created, 0, 'nothing opens before HAL review');
     assert.ok(r.json.ingest_id.startsWith('ingest-'));
     const again = await up({ filename: 'plan.md',
       content_base64: Buffer.from(md).toString('base64') });
-    assert.equal(again.json.created, 0, 're-upload all dupes');
+    assert.equal(again.json.pending_review, 0, 're-upload all dupes');
     assert.ok(again.json.dupes_skipped >= 2);
     const peer = await call('/jobs/upload?agent=bond',
       { token: tokens.bond, method: 'POST',

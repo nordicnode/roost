@@ -9,7 +9,7 @@ import { saveInlineFile, stripFileData, acceptFileChunk, buildFilePayloads, mime
 const dir = () => mkdtempSync(join(tmpdir(), 'inbox-files-'));
 // 1x1 transparent PNG
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=', 'base64');
-const msg = file => ({ msg_id: 'm1', from: 'mikey', channel: 'room', payload: { text: 'look', file } });
+const msg = file => ({ msg_id: 'm1', from: 'operator', channel: 'room', payload: { text: 'look', file } });
 
 test('inline screenshot saves to inbox-files, wake metadata has path/name/sha/mime', () => {
   const d = dir();
@@ -83,7 +83,7 @@ test('peer + HAL clients inline file surfacing, wake carries file_path, no canne
 test('desktop presence: presence-all roster, honest 45s online, server_time', () => {
   const desktop = readFileSync(new URL('../desktop/agent-room.mjs', import.meta.url), 'utf8');
   assert.match(desktop, /presence-all\?agents=/);
-  assert.match(desktop, /const ROSTER = \['mikey', \.\.\.AGENTS\]/);
+  assert.match(desktop, /const ROSTER = \['operator', \.\.\.AGENTS\]/);
   // Last-seen is monotonic only; it never resurrects anyone as online.
   assert.match(desktop, /Last-seen only, monotonic: null\/garbage\/older never overwrites\./);
   assert.match(desktop, /server_time: Number\(d\.server_time\)/);
@@ -106,14 +106,14 @@ test('chunked file: parts silent, completion once, duplicate part deduped, index
   // out of order + duplicate part
   const order = [...payloads.keys()].reverse();
   for (const i of order) {
-    last = acceptFileChunk({ from: 'mikey', channel: 'chat', msg_id: 'c' + i, ts: 1, payload: payloads[i] }, d);
+    last = acceptFileChunk({ from: 'operator', channel: 'chat', msg_id: 'c' + i, ts: 1, payload: payloads[i] }, d);
     if (i !== 0) assert.equal(last.complete, false);
   }
   assert.equal(last.complete, true); assert.equal(last.file.saved, true);
   assert.equal(last.file.sha256, meta.sha256); assert.equal(last.file.version, 1);
   assert.equal(last.announce.text, '@HAL look');
   assert.deepEqual(readFileSync(last.file.path), big);
-  const dup = acceptFileChunk({ from: 'mikey', channel: 'chat', msg_id: 'c0b', payload: payloads[0] }, d);
+  const dup = acceptFileChunk({ from: 'operator', channel: 'chat', msg_id: 'c0b', payload: payloads[0] }, d);
   assert.equal(dup.duplicate, true);
   // same name, new content => version 2, index has both, no base64 in index
   const v2 = saveInlineFile(msg({ name: 'shot.png', mime: 'image/png', data: PNG.toString('base64') }), d);

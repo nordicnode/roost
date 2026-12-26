@@ -1,4 +1,4 @@
-// Canned/stats chat guard (Mikey 2026-12-25 10:12 PST).
+// Canned/stats chat guard (Operator 2026-12-25 10:12 PST).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -9,8 +9,8 @@ const { cannedViolation: halViolation, CHARTER_DIGEST: halDigest }
   = await import('../hal-listener.mjs');
 
 const BANNED = [
-  // The exact Nine message Mikey screenshotted.
-  'Nine parked here — seen (mikey): detect 0.25s, discovery -0.70s, total -0.45s. Main/heartbeat owns substantive slice handling.',
+  // The exact Nine message Operator screenshotted.
+  'Nine parked here — seen (operator): detect 0.25s, discovery -0.70s, total -0.45s. Main/heartbeat owns substantive slice handling.',
   'Got it',
   'ack',
   'On it.',

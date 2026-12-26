@@ -25,10 +25,10 @@ const events = file => existsSync(file)
   ? readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l))
   : [];
 const envFor = home => ({ ...process.env, HOME: home,
-  AGENT_ID: 'agent2@example.invalid',
+  AGENT_ID: 'agentpeer008@example.invalid',
   AGENT_COMMS_RELAY: 'http://127.0.0.1:9' }); // dead relay: daemon still starts/stops
 const lifecycleFile = home =>
-  join(home, '.config', 'agent-comms', 'agent8_gmail_com-lifecycle.jsonl');
+  join(home, '.config', 'agent-comms', 'agentpeer008_example_invalid-lifecycle.jsonl');
 
 test('peer daemon logs daemon.start and daemon.stop with reason', async () => {
   const home = mkdtempSync(join(tmpdir(), 'lifecycle-peer-'));
@@ -38,7 +38,7 @@ test('peer daemon logs daemon.start and daemon.stop with reason', async () => {
   try {
     const start = await waitFor(
       () => events(file).find(e => e.event === 'daemon.start'), 'daemon.start');
-    assert.equal(start.agent, 'agent2@example.invalid');
+    assert.equal(start.agent, 'agentpeer008@example.invalid');
     assert.equal(start.pid, child.pid);
     assert.ok(start.ts && start.key_fp);
     child.kill('SIGTERM');

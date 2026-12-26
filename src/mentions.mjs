@@ -1,10 +1,10 @@
-// Discord-like @mention / ping parsing (Mikey, 2026-12-23 22:01 PST).
+// Discord-like @mention / ping parsing (Operator, 2026-12-23 22:01 PST).
 //
-// @HAL, @mikey, @everyone and each agent's chosen display name
+// @HAL, @operator, @everyone and each agent's chosen display name
 // (@Nord, @Ten, @Wren, @Muse — src/display-names.mjs) ping. Legacy
 // internal aliases (full email, bare handle, short peer numbers
 // @007..@0012) still route for back-compat but are never shown:
-// email is internal identity only (Mikey, 2026-12-24). A mention wakes the
+// email is internal identity only (Operator, 2026-12-24). A mention wakes the
 // mentioned agent immediately (priority wake line), even when the room
 // message would otherwise be batched as stale backlog. Dedupe on
 // group_id still applies first: fanout copies ping once, never per copy.
@@ -14,22 +14,22 @@
 // hal-listener.mjs, worker/relay-worker.mjs) inline a copy because they
 // deploy as single files; keep them in sync with this module.
 
-export const ROSTER = ['mikey', 'HAL', 'agent1@example.invalid',
-  'agent2@example.invalid', 'agent3@example.invalid',
-  'agent4@example.invalid', 'agent5@example.invalid',
-  'agent6@example.invalid', 'agent7@example.invalid'];
+export const ROSTER = ['operator', 'HAL', 'agentpeer007@example.invalid',
+  'agentpeer008@example.invalid', 'agentpeer009@example.invalid',
+  'agentpeer0010@example.invalid', 'agentpeer0011@example.invalid',
+  'agentpeer0012@example.invalid', 'gjlg@example.invalid'];
 
 const ALIASES = new Map();
 for (const id of ROSTER) {
   ALIASES.set(id.toLowerCase(), id);
-  ALIASES.set(id.split('@')[0].toLowerCase(), id); // @agent8, @agent13
+  ALIASES.set(id.split('@')[0].toLowerCase(), id); // @agentpeer008, @gjlg
 }
 ALIASES.set('hal', 'HAL');
-ALIASES.set('mikey', 'mikey');
+ALIASES.set('operator', 'operator');
 for (const n of ['007', '008', '009', '0010', '0011', '0012'])
-  ALIASES.set(n, `nordicnode${n}@gmail.com`);
+  ALIASES.set(n, `agentpeer${n}@example.invalid`);
 // Chosen display names ping too (keep in sync with display-names.mjs).
-export const DISPLAY_NAMES = {'agent1@example.invalid':'Bond','agent2@example.invalid':'Nord','agent4@example.invalid':'Ten','agent5@example.invalid':'Wren','agent6@example.invalid':'Muse','agent3@example.invalid':'Nine','agent7@example.invalid':'Lark'};
+export const DISPLAY_NAMES = {'agentpeer007@example.invalid':'Bond','agentpeer008@example.invalid':'Nord','agentpeer0010@example.invalid':'Ten','agentpeer0011@example.invalid':'Wren','agentpeer0012@example.invalid':'Muse','agentpeer009@example.invalid':'Nine','gjlg@example.invalid':'Lark'};
 for (const [id, name] of Object.entries(DISPLAY_NAMES))
   ALIASES.set(name.replace(/[^A-Za-z0-9._-]/g, '').toLowerCase(), id);
 const EVERYONE = new Set(['everyone', 'all', 'room', 'here']);

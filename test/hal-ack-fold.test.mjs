@@ -106,11 +106,11 @@ test('poll: ack=1 read, exact ids acked after inbox append, queue cleared', asyn
   // Duplicate copy, own message, and a missing-id row ride along:
   // ack exactly the returned ids, deduped; missing id never acked.
   queue = [
-    msg('a1', 'mikey', '@HAL status please'),
-    msg('a2', 'agent2@example.invalid', 'plain chatter a2'),
-    msg('a1', 'mikey', '@HAL status please'),
+    msg('a1', 'operator', '@HAL status please'),
+    msg('a2', 'agentpeer008@example.invalid', 'plain chatter a2'),
+    msg('a1', 'operator', '@HAL status please'),
     msg('a3', 'HAL', 'own echo'),
-    { from: 'mikey', channel: 'chat', ts: Date.now(),
+    { from: 'operator', channel: 'chat', ts: Date.now(),
       payload: { text: 'no id row' } },
   ];
   requests.length = 0;
@@ -130,7 +130,7 @@ test('poll: ack=1 read, exact ids acked after inbox append, queue cleared', asyn
 });
 
 test('ack failure (500 + hangup): no throw, redelivery dedupes, then acks', async () => {
-  queue = [msg('b1', 'mikey', '@HAL b1 please')];
+  queue = [msg('b1', 'operator', '@HAL b1 please')];
   for (const mode of ['fail', 'hangup']) {
     ackMode = mode; requests.length = 0;
     const out = await hal.pollOnce({ heartbeat: false, immediate: true });
@@ -152,7 +152,7 @@ test('ack failure (500 + hangup): no throw, redelivery dedupes, then acks', asyn
 });
 
 test('backlog read failure / malformed: rejects, acks nothing, queue intact', async () => {
-  queue = [msg('c0', 'mikey', '@HAL c0')];
+  queue = [msg('c0', 'operator', '@HAL c0')];
   for (const mode of ['fail', 'malformed']) {
     backlogMode = mode; requests.length = 0;
     await assert.rejects(
@@ -165,7 +165,7 @@ test('backlog read failure / malformed: rejects, acks nothing, queue intact', as
 });
 
 test('process throw: nothing acked, batch stays for redelivery', async () => {
-  queue = [msg('c1', 'agent2@example.invalid', 'plain chatter c1')];
+  queue = [msg('c1', 'agentpeer008@example.invalid', 'plain chatter c1')];
   requests.length = 0;
   const saved = readFileSync(inboxPath, 'utf8');
   renameSync(inboxPath, inboxPath + '.bak');

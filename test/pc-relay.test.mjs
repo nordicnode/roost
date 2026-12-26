@@ -118,32 +118,32 @@ test('token file must be 0600; no token + non-loopback refused', async () => {
 test('publish DM + channel fanout, mentions, dedupe, roster + channel guards', async () => {
   const { relay, call } = await start();
   try {
-    const dm = env('HAL', { channel: null, to: 'agent2@example.invalid',
+    const dm = env('HAL', { channel: null, to: 'agentpeer008@example.invalid',
       payload: { text: 'dm for you' } });
     const r1 = await call('/publish', { method: 'POST', body: dm });
     assert.equal(r1.json.ok, true); assert.equal(r1.json.ack, 'relayed');
     const dup = await call('/publish', { method: 'POST', body: dm });
     assert.equal(dup.json.duplicate, true);
-    const backlog = await call('/backlog?agent=agent2@example.invalid');
+    const backlog = await call('/backlog?agent=agentpeer008@example.invalid');
     assert.equal(backlog.json.messages.length, 1);
     assert.equal(backlog.json.messages[0].msg_id, dm.msg_id);
     // ack is the default: bare re-read redelivers, deletes nothing
-    const reread = await call('/backlog?agent=agent2@example.invalid');
+    const reread = await call('/backlog?agent=agentpeer008@example.invalid');
     assert.equal(reread.json.messages.length, 1);
     assert.equal(reread.json.ack_cursor, true);
     assert.equal(reread.json.pending, 1);
     // explicit ack=0 is the legacy destructive drain
-    assert.equal((await call('/backlog?agent=agent2@example.invalid&ack=0'))
+    assert.equal((await call('/backlog?agent=agentpeer008@example.invalid&ack=0'))
       .json.messages.length, 1);
-    assert.equal((await call('/backlog?agent=agent2@example.invalid'))
+    assert.equal((await call('/backlog?agent=agentpeer008@example.invalid'))
       .json.messages.length, 0);
 
-    const chan = env('mikey', { payload: { text: '@008 look at this' } });
+    const chan = env('operator', { payload: { text: '@008 look at this' } });
     const r2 = await call('/publish', { method: 'POST', body: chan });
-    assert.deepEqual(r2.json.mentions, ['agent2@example.invalid']);
+    assert.deepEqual(r2.json.mentions, ['agentpeer008@example.invalid']);
     assert.equal(r2.json.channel, 'chat');
     // fanout: every roster member except sender got a backlog copy
-    for (const a of ['HAL', 'agent1@example.invalid', 'agent7@example.invalid']) {
+    for (const a of ['HAL', 'agentpeer007@example.invalid', 'gjlg@example.invalid']) {
       const b = await call(`/backlog?agent=${encodeURIComponent(a)}`);
       assert.ok(b.json.messages.some(m => m.msg_id === chan.msg_id), a);
     }
@@ -153,12 +153,12 @@ test('publish DM + channel fanout, mentions, dedupe, roster + channel guards', a
     assert.equal(r3.json.channel, 'chat');
     // guards
     assert.equal((await call('/publish', { method: 'POST',
-      body: env('agent16@example.invalid') })).status, 403);
+      body: env('mallory@evil.example') })).status, 403);
     assert.equal((await call('/publish', { method: 'POST',
       body: env('HAL', { channel: 'nope-dev' }) })).status, 400);
     assert.equal((await call('/publish', { method: 'POST',
-      body: env('HAL', { channel: null, to: 'agent16@example.invalid' }) })).status, 403);
-    assert.equal((await call('/backlog?agent=agent16@example.invalid')).status, 403);
+      body: env('HAL', { channel: null, to: 'mallory@evil.example' }) })).status, 403);
+    assert.equal((await call('/backlog?agent=mallory@evil.example')).status, 403);
     // batch
     const batch = await call('/publish-batch', { method: 'POST', body: {
       messages: [env('HAL', { channel: 'osdf-dev' }),
@@ -181,23 +181,23 @@ test('publish ack counts recent pollers (desktop has no WS) as reachable', async
     assert.equal(r1.json.reachable, 0);
     assert.equal(r1.json.backlogged, 8); // roster minus sender
     assert.equal(r1.json.targets, 8);
-    // Mikey's desktop polls backlog (no WS): next publish must show
-    // mikey polling/reachable even though delivered stays 0.
-    await call('/backlog?agent=mikey');
-    const p = await call('/presence?agent=mikey');
+    // Operator's desktop polls backlog (no WS): next publish must show
+    // operator polling/reachable even though delivered stays 0.
+    await call('/backlog?agent=operator');
+    const p = await call('/presence?agent=operator');
     assert.equal(p.json.ws_live, false);
     assert.equal(p.json.polling, true);
     assert.ok(p.json.last_poll_at > 0);
     const r2 = await call('/publish', { method: 'POST',
-      body: env('HAL', { payload: { text: 'reply for mikey' } }) });
+      body: env('HAL', { payload: { text: 'reply for operator' } }) });
     assert.equal(r2.json.delivered, 0);
     assert.equal(r2.json.ack, 'relayed');
-    assert.deepEqual(r2.json.polling_agents, ['mikey']);
+    assert.deepEqual(r2.json.polling_agents, ['operator']);
     assert.equal(r2.json.reachable, 1);
     assert.equal(r2.json.backlogged, 8);
-    const all = await call('/presence-all?agents=mikey,HAL');
-    assert.equal(all.json.live.mikey.polling, true);
-    assert.equal(all.json.live.mikey.ws_live, false);
+    const all = await call('/presence-all?agents=operator,HAL');
+    assert.equal(all.json.live.operator.polling, true);
+    assert.equal(all.json.live.operator.ws_live, false);
     assert.equal(all.json.live.HAL.polling, false);
   } finally { await relay.close(); }
 });
@@ -206,32 +206,32 @@ test('heartbeat/presence/typing/seen + honest typing (publish marks nobody)', as
   const { relay, call } = await start();
   try {
     await call('/heartbeat', { method: 'POST', body: {
-      agent: 'agent1@example.invalid', typing_channel: 'chat',
+      agent: 'agentpeer007@example.invalid', typing_channel: 'chat',
       seen: { channel: 'chat', msg_id: 'm-1', group_id: 'g-1' } } });
-    const p = await call('/presence?agent=agent1@example.invalid');
+    const p = await call('/presence?agent=agentpeer007@example.invalid');
     assert.ok(p.json.last_heartbeat_at > 0);
     assert.equal(p.json.typing_channel, 'chat');
     assert.equal(p.json.seen.msg_id, 'm-1');
-    const all = await call('/presence-all?agents=HAL,agent1@example.invalid');
-    assert.equal(typeof all.json.presence['agent1@example.invalid'], 'number');
-    assert.equal(all.json.presence_detail['agent1@example.invalid']
+    const all = await call('/presence-all?agents=HAL,agentpeer007@example.invalid');
+    assert.equal(typeof all.json.presence['agentpeer007@example.invalid'], 'number');
+    assert.equal(all.json.presence_detail['agentpeer007@example.invalid']
       .typing_channel, 'chat');
     assert.ok(Array.isArray(all.json.claims));
-    // Mikey channel post marks nobody typing (receiving != composing);
+    // Operator channel post marks nobody typing (receiving != composing);
     // explicit /typing still works and clears.
-    await call('/publish', { method: 'POST', body: env('mikey') });
-    const p2 = await call('/presence?agent=agent3@example.invalid');
+    await call('/publish', { method: 'POST', body: env('operator') });
+    const p2 = await call('/presence?agent=agentpeer009@example.invalid');
     assert.equal(p2.json.typing_channel, null);
     await call('/typing', { method: 'POST', body: {
-      agent: 'agent3@example.invalid', channel: 'chat', on: true } });
-    assert.equal((await call('/presence?agent=agent3@example.invalid'))
+      agent: 'agentpeer009@example.invalid', channel: 'chat', on: true } });
+    assert.equal((await call('/presence?agent=agentpeer009@example.invalid'))
       .json.typing_channel, 'chat');
     await call('/typing', { method: 'POST', body: {
-      agent: 'agent3@example.invalid', on: false } });
-    const p3 = await call('/presence?agent=agent3@example.invalid');
+      agent: 'agentpeer009@example.invalid', on: false } });
+    const p3 = await call('/presence?agent=agentpeer009@example.invalid');
     assert.equal(p3.json.typing_channel, null);
     assert.equal((await call('/heartbeat', { method: 'POST',
-      body: { agent: 'agent16@example.invalid' } })).status, 403);
+      body: { agent: 'mallory@evil.example' } })).status, 403);
   } finally { await relay.close(); }
 });
 
@@ -243,7 +243,7 @@ test('presence: publish/claim/shared/collab activity refreshes heartbeat', async
     (await call(`/presence?agent=${encodeURIComponent(a)}`))
       .json.last_heartbeat_at;
   try {
-    const gjlg = 'agent7@example.invalid', n009 = 'agent3@example.invalid';
+    const gjlg = 'gjlg@example.invalid', n009 = 'agentpeer009@example.invalid';
     assert.equal(await seen(gjlg), null);
     const msg = env(gjlg, { payload: { text: 'live via Roost' } });
     await call('/publish', { method: 'POST', body: msg });
@@ -260,22 +260,22 @@ test('presence: publish/claim/shared/collab activity refreshes heartbeat', async
       agent: n009, claim_key: 'slice-presence-relay' } });
     assert.equal(win.json.claimed, true);
     assert.ok(await seen(n009) > 0, 'claim is presence');
-    const loser = 'agent4@example.invalid';
+    const loser = 'agentpeer0010@example.invalid';
     const lose = await call('/claim', { method: 'POST', body: {
       agent: loser, claim_key: 'slice-presence-relay' } });
     assert.equal(lose.json.claimed, false);
     assert.ok(await seen(loser) > 0, 'losing claim is presence');
     // Shared write + tree beat for the acting agent.
-    const sharer = 'agent5@example.invalid';
+    const sharer = 'agentpeer0011@example.invalid';
     assert.equal(await seen(sharer), null);
     await call(`/shared/file?agent=${encodeURIComponent(sharer)}&path=presence.txt`,
       { method: 'PUT', raw: Buffer.from('here\n') });
     assert.ok(await seen(sharer) > 0, 'shared write is presence');
-    const reader = 'agent6@example.invalid';
+    const reader = 'agentpeer0012@example.invalid';
     await call(`/shared/tree?agent=${encodeURIComponent(reader)}&path=`);
     assert.ok(await seen(reader) > 0, 'shared tree is presence');
     // Collab presence/state beat roster presence, not just collab's.
-    const collab = 'agent2@example.invalid';
+    const collab = 'agentpeer008@example.invalid';
     assert.equal(await seen(collab), null);
     await call('/collab/presence', { method: 'POST', body: {
       agent: collab, status: 'editing', intent: 'presence' } });
@@ -286,7 +286,7 @@ test('presence: publish/claim/shared/collab activity refreshes heartbeat', async
 test('claim leases: first wins, renew, release, publish releases own', async () => {
   const { relay, call } = await start();
   try {
-    const a = 'agent1@example.invalid', b = 'agent2@example.invalid';
+    const a = 'agentpeer007@example.invalid', b = 'agentpeer008@example.invalid';
     const c1 = await call('/claim', { method: 'POST', body: {
       agent: a, claim_key: 'task-1', channel: 'chat', intent: 'fixing it' } });
     assert.equal(c1.json.claimed, true); assert.equal(c1.json.owner, a);
@@ -328,7 +328,7 @@ test('claim-check files: upload/download/dedupe + traversal/sha/mime guards', as
     assert.equal(up.json.storage, 'local');
     const again = await call(`/file?${q}`, { method: 'POST', raw: data });
     assert.equal(again.json.deduped, true);
-    const dl = await fetch(`${base}/file?agent=mikey&key=${
+    const dl = await fetch(`${base}/file?agent=operator&key=${
       encodeURIComponent(up.json.r2_key)}`,
       { headers: { authorization: `Bearer ${TOKEN}` } });
     assert.equal(dl.status, 200);
@@ -343,7 +343,7 @@ test('claim-check files: upload/download/dedupe + traversal/sha/mime guards', as
       payload: { text: 'big2', file: { claim_check: true, file_key: up.json.file_key,
         sha256: sha, size: data.length, mime: 'image/png', name: 'shot.png' } } }) });
     assert.equal(fkEnv.json.ok, true);
-    const fkBacklog = await call('/backlog?agent=mikey');
+    const fkBacklog = await call('/backlog?agent=operator');
     const fkMsg = fkBacklog.json.messages.find(m => m.payload?.text === 'big2');
     assert.equal(fkMsg.payload.file.file_key, up.json.file_key);
     assert.equal(fkMsg.payload.file.r2_key, up.json.file_key);
@@ -354,15 +354,15 @@ test('claim-check files: upload/download/dedupe + traversal/sha/mime guards', as
         sha256: sha, size: data.length, mime: 'image/png', name: 'shot.png' } } }) });
     assert.equal(badAlias.status, 400);
     // download by file_key alias param
-    const dl2 = await fetch(`${base}/file?agent=mikey&file_key=${
+    const dl2 = await fetch(`${base}/file?agent=operator&file_key=${
       encodeURIComponent(up.json.file_key)}`,
       { headers: { authorization: `Bearer ${TOKEN}` } });
     assert.equal(dl2.status, 200);
     assert.equal(Buffer.from(await dl2.arrayBuffer()).length, data.length);
     // guards
-    assert.equal((await call('/file?agent=mikey&key='
+    assert.equal((await call('/file?agent=operator&key='
       + encodeURIComponent('files/../state.json'))).status, 400);
-    assert.equal((await call(`/file?agent=mikey&key=files/${'0'.repeat(64)}/x.png`))
+    assert.equal((await call(`/file?agent=operator&key=files/${'0'.repeat(64)}/x.png`))
       .status, 404);
     const badSha = new URLSearchParams({ agent: 'HAL', name: 'x.png',
       mime: 'image/png', sha256: '0'.repeat(64), size: '3' });
@@ -432,7 +432,7 @@ test('package download: tarball + manifest files byte-exact, guards', async () =
   try {
     // tarball: bare route with bearer only, and with roster agent
     for (const p of ['/package.tar.gz',
-        '/package.tar.gz?agent=agent5@example.invalid',
+        '/package.tar.gz?agent=agentpeer0011@example.invalid',
         '/peer-package.tar.gz?agent=HAL']) {
       const r = await raw(p);
       assert.equal(r.status, 200, p);
@@ -446,7 +446,7 @@ test('package download: tarball + manifest files byte-exact, guards', async () =
     assert.equal(head.body.length, 0);
     assert.equal(head.headers.get('x-sha256'), sha(tarball));
     // manifest files incl. nested collab/cli.mjs, byte-exact + sha
-    const f1 = await raw('/package-file?agent=agent5@example.invalid'
+    const f1 = await raw('/package-file?agent=agentpeer0011@example.invalid'
       + '&name=agent-peer.mjs');
     assert.equal(f1.status, 200);
     assert.deepEqual(f1.body, peer);
@@ -460,9 +460,9 @@ test('package download: tarball + manifest files byte-exact, guards', async () =
     assert.equal((await raw('/package.tar.gz', { token: null })).status, 401);
     assert.equal((await raw('/package-file?agent=HAL&name=agent-peer.mjs',
       { token: null })).status, 401);
-    assert.equal((await raw('/package.tar.gz?agent=agent16@example.invalid'))
+    assert.equal((await raw('/package.tar.gz?agent=mallory@evil.example'))
       .status, 403);
-    assert.equal((await raw('/package-file?agent=agent16@example.invalid'
+    assert.equal((await raw('/package-file?agent=mallory@evil.example'
       + '&name=agent-peer.mjs')).status, 403);
     assert.equal((await raw('/package-file?name=agent-peer.mjs')).status, 400);
     for (const bad of ['../secret.txt', 'secret.txt', '/etc/passwd',
@@ -501,7 +501,7 @@ test('package download: tarball + manifest files byte-exact, guards', async () =
 
 test('collab MVP0: presence/open/claim/patch/tray/state/events/run', async () => {
   const { relay, call } = await start();
-  const A = 'agent1@example.invalid', B = 'agent2@example.invalid';
+  const A = 'agentpeer007@example.invalid', B = 'agentpeer008@example.invalid';
   try {
     const pres = await call('/collab/presence', { method: 'POST', body: {
       agent: A, status: 'editing', path: 'src/x.mjs',
@@ -578,7 +578,7 @@ test('collab MVP0: presence/open/claim/patch/tray/state/events/run', async () =>
 });
 
 test('collab presence per doc: per-row TTL, pathless scope, legacy row, range staleness', async () => {
-  const A = 'agent1@example.invalid', B = 'agent2@example.invalid';
+  const A = 'agentpeer007@example.invalid', B = 'agentpeer008@example.invalid';
   const first = await start();
   const dataDir = first.dataDir;
   const post = (call, body) => call('/collab/presence', { method: 'POST', body });
@@ -665,7 +665,7 @@ test('collab presence per doc: per-row TTL, pathless scope, legacy row, range st
 
 test('roost-dev channel + tray withdraw/supersede decides stale entries', async () => {
   const { relay, call } = await start();
-  const A = 'agent1@example.invalid', B = 'agent2@example.invalid';
+  const A = 'agentpeer007@example.invalid', B = 'agentpeer008@example.invalid';
   try {
     const rd = await call('/publish', { method: 'POST', body: env('HAL', {
       channel: 'roost-dev', payload: { text: 'roost dev hi' } }) });
@@ -685,7 +685,7 @@ test('roost-dev channel + tray withdraw/supersede decides stale entries', async 
     const p1 = await trayFor('tray-1'); const p2 = await trayFor('tray-2');
     assert.equal(p1.applied, false); assert.equal(p2.applied, false);
     // A third party cannot withdraw B's entry; B can; repeat is idempotent.
-    const C = 'agent3@example.invalid';
+    const C = 'agentpeer009@example.invalid';
     assert.equal((await call('/collab/withdraw', { method: 'POST', body: {
       agent: C, proposal_id: p1.proposal.id } })).status, 403);
     const wd = await call('/collab/withdraw', { method: 'POST', body: {
@@ -717,7 +717,7 @@ test('roost-dev channel + tray withdraw/supersede decides stale entries', async 
 
 test('hosted presence: client tag gives 210s seen window + last-seen', async () => {
   const { relay, call } = await start();
-  const G = 'agent7@example.invalid', B = 'agent2@example.invalid';
+  const G = 'gjlg@example.invalid', B = 'agentpeer008@example.invalid';
   try {
     await call('/heartbeat', { method: 'POST', body: { agent: G, client: 'hosted' } });
     await call(`/backlog?agent=${encodeURIComponent(G)}&client=hosted`);
@@ -744,10 +744,10 @@ test('websocket: auth, backlog push (ack default), live push, publish ack, heart
   const { relay, base, call } = await start();
   try {
     await call('/publish', { method: 'POST', body: env('HAL', {
-      channel: null, to: 'agent2@example.invalid',
+      channel: null, to: 'agentpeer008@example.invalid',
       payload: { text: 'queued' } }) });
     const wsUrl = base.replace(/^http/, 'ws')
-      + '/ws?agent=agent2@example.invalid';
+      + '/ws?agent=agentpeer008@example.invalid';
     // unauthenticated upgrade is refused
     await assert.rejects(new Promise((resolveOpen, rejectOpen) => {
       const bad = new WebSocket(wsUrl);
@@ -765,21 +765,21 @@ test('websocket: auth, backlog push (ack default), live push, publish ack, heart
     assert.ok(received.some(m => m.payload?.text === 'queued'),
       'backlog pushed over ws');
     // bare WS is ack mode: the backlog copy survives until acked
-    const still = await call('/backlog?agent=agent2@example.invalid');
+    const still = await call('/backlog?agent=agentpeer008@example.invalid');
     assert.ok(still.json.messages.some(m => m.payload?.text === 'queued'),
       'bare WS push deletes nothing');
-    await call('/publish', { method: 'POST', body: env('mikey', {
+    await call('/publish', { method: 'POST', body: env('operator', {
       payload: { text: 'live one' } }) });
     await new Promise(r => setTimeout(r, 100));
     assert.ok(received.some(m => m.payload?.text === 'live one'),
       'live channel push');
-    const mine = env('agent2@example.invalid', { payload: { text: 'via ws' } });
+    const mine = env('agentpeer008@example.invalid', { payload: { text: 'via ws' } });
     authed.send(JSON.stringify(mine));
     authed.send(JSON.stringify({ kind: 'heartbeat', typing_channel: 'chat' }));
     await new Promise(r => setTimeout(r, 150));
     const ack = received.find(m => m.kind === 'ack' && m.msg_id === mine.msg_id);
     assert.equal(ack.ok, true);
-    const p = await call('/presence?agent=agent2@example.invalid');
+    const p = await call('/presence?agent=agentpeer008@example.invalid');
     assert.ok(p.json.last_heartbeat_at > 0);
     authed.close();
   } finally { await relay.close(); }
@@ -788,7 +788,7 @@ test('websocket: auth, backlog push (ack default), live push, publish ack, heart
 test('restart recovery: backlog, presence, claims, files, collab survive', async () => {
   const first = await start();
   const dataDir = first.dataDir;
-  const msg = env('HAL', { channel: null, to: 'agent3@example.invalid',
+  const msg = env('HAL', { channel: null, to: 'agentpeer009@example.invalid',
     payload: { text: 'survive restart' } });
   await first.call('/publish', { method: 'POST', body: msg });
   await first.call('/heartbeat', { method: 'POST',
@@ -806,7 +806,7 @@ test('restart recovery: backlog, presence, claims, files, collab survive', async
 
   const second = await start({ dataDir });
   try {
-    const backlog = await second.call('/backlog?agent=agent3@example.invalid');
+    const backlog = await second.call('/backlog?agent=agentpeer009@example.invalid');
     assert.ok(backlog.json.messages.some(m => m.msg_id === msg.msg_id));
     // dedupe survives too
     const dup = await second.call('/publish', { method: 'POST', body: msg });
@@ -830,10 +830,10 @@ test('long-poll backlog wakes on publish; rate limit + body cap enforced', async
   const { relay, call } = await start({ rateGeneralPerMin: 100000 });
   try {
     const started = Date.now();
-    const polling = call('/backlog?agent=agent4@example.invalid&wait=5000');
+    const polling = call('/backlog?agent=agentpeer0010@example.invalid&wait=5000');
     await new Promise(r => setTimeout(r, 100));
     await call('/publish', { method: 'POST', body: env('HAL', {
-      channel: null, to: 'agent4@example.invalid',
+      channel: null, to: 'agentpeer0010@example.invalid',
       payload: { text: 'wake up' } }) });
     const got = await polling;
     assert.equal(got.json.messages.length, 1);
@@ -859,10 +859,10 @@ test('long-poll backlog wakes on publish; rate limit + body cap enforced', async
 test('rapid-poll load smoke: 9 clients polling fast never trip limits', async () => {
   const { relay, call } = await start(); // production default limits
   try {
-    const agents = ['mikey', 'HAL', 'agent1@example.invalid',
-      'agent2@example.invalid', 'agent3@example.invalid',
-      'agent4@example.invalid', 'agent5@example.invalid',
-      'agent6@example.invalid', 'agent7@example.invalid'];
+    const agents = ['operator', 'HAL', 'agentpeer007@example.invalid',
+      'agentpeer008@example.invalid', 'agentpeer009@example.invalid',
+      'agentpeer0010@example.invalid', 'agentpeer0011@example.invalid',
+      'agentpeer0012@example.invalid', 'gjlg@example.invalid'];
     const started = Date.now();
     const jobs = [];
     // Each client: 30 backlog polls + 10 heartbeats + 10 presence-all,
@@ -886,7 +886,7 @@ test('rapid-poll load smoke: 9 clients polling fast never trip limits', async ()
 
 test('shared directories: put/get/tree, version, guards, symlink refusal', async () => {
   const { relay, call, base, dataDir } = await start({ maxSharedEntries: 4 });
-  const A = 'agent1@example.invalid';
+  const A = 'agentpeer007@example.invalid';
   const q = (path, agent = A) =>
     `agent=${encodeURIComponent(agent)}&path=${encodeURIComponent(path)}`;
   try {
@@ -964,7 +964,7 @@ test('shared directories: put/get/tree, version, guards, symlink refusal', async
         'a\\b.txt', 'a//b.txt', './a.txt'])
       assert.equal((await call(`/shared/file?${q(bad)}`)).status, 400, bad);
     assert.equal((await call(`/shared/tree?${q('../')}`)).status, 400);
-    assert.equal((await call(`/shared/file?${q('a.txt', 'agent16@example.invalid')}`))
+    assert.equal((await call(`/shared/file?${q('a.txt', 'mallory@evil.example')}`))
       .status, 403);
     assert.equal((await call(`/shared/tree?${q('')}`, { token: null })).status, 401);
     assert.equal((await call(`/shared/file?${q('nope.txt')}`)).status, 404);
@@ -1028,7 +1028,7 @@ test('large files: 12MiB shared + claim-check roundtrip sha, concurrent identica
     assert.equal(put.status, 200, put.text);
     assert.equal(put.json.size, data.length);
     assert.equal(put.json.sha256, sha);
-    const got = await fetch(`${base}/shared/file?agent=mikey&path=big%2Fblob.bin`,
+    const got = await fetch(`${base}/shared/file?agent=operator&path=big%2Fblob.bin`,
       { headers: { authorization: `Bearer ${TOKEN}` } });
     const gotBuf = Buffer.from(await got.arrayBuffer());
     assert.equal(gotBuf.length, data.length);
@@ -1038,7 +1038,7 @@ test('large files: 12MiB shared + claim-check roundtrip sha, concurrent identica
       mime: 'image/png', sha256: sha, size: String(data.length) });
     const up = await call(`/file?${q}`, { method: 'POST', raw: data });
     assert.equal(up.json.file_key, `files/${sha}/blob.png`);
-    const dl = await fetch(`${base}/file?agent=mikey&file_key=${
+    const dl = await fetch(`${base}/file?agent=operator&file_key=${
       encodeURIComponent(up.json.file_key)}`,
       { headers: { authorization: `Bearer ${TOKEN}` } });
     assert.equal(createHash('sha256')
@@ -1055,7 +1055,7 @@ test('large files: 12MiB shared + claim-check roundtrip sha, concurrent identica
     assert.equal(c1.json.ok, true, c1.text);
     assert.equal(c2.json.ok, true, c2.text);
     assert.equal(c1.json.file_key, c2.json.file_key);
-    const dl2 = await fetch(`${base}/file?agent=mikey&key=${
+    const dl2 = await fetch(`${base}/file?agent=operator&key=${
       encodeURIComponent(c1.json.file_key)}`,
       { headers: { authorization: `Bearer ${TOKEN}` } });
     assert.equal(createHash('sha256')
@@ -1065,7 +1065,7 @@ test('large files: 12MiB shared + claim-check roundtrip sha, concurrent identica
 
 test('collab presence seq advances on material change; expired lease cannot patch', async () => {
   const { relay, call } = await start();
-  const A = 'agent1@example.invalid';
+  const A = 'agentpeer007@example.invalid';
   try {
     const p1 = await call('/collab/presence', { method: 'POST', body: {
       agent: A, status: 'editing', intent: 'first', path: 'src/y.mjs' } });
@@ -1122,7 +1122,7 @@ test('collab presence seq advances on material change; expired lease cannot patc
 
 test('claim keys literal-only (HAL pin): variants pass unfolded, distinct', async () => {
   const { relay, call } = await start();
-  const A = 'agent1@example.invalid', B = 'agent2@example.invalid';
+  const A = 'agentpeer007@example.invalid', B = 'agentpeer008@example.invalid';
   try {
     const lit = await call('/claim', { method: 'POST', body: {
       agent: A, claim_key: 'slice-foo-bar', channel: 'chat',
@@ -1156,7 +1156,7 @@ test('claim keys literal-only (HAL pin): variants pass unfolded, distinct', asyn
 
 test('shared <-> collab bridge: shared-open seeds doc, patch writes through, external edits tray/refresh', async () => {
   let { relay, call, dataDir } = await start();
-  const A = 'agent1@example.invalid', B = 'agent2@example.invalid';
+  const A = 'agentpeer007@example.invalid', B = 'agentpeer008@example.invalid';
   const q = (path, agent = A) =>
     `agent=${encodeURIComponent(agent)}&path=${encodeURIComponent(path)}`;
   const diskPath = join(dataDir, 'shared', 'notes', 'a.txt');
@@ -1283,7 +1283,7 @@ test('shared <-> collab bridge: shared-open seeds doc, patch writes through, ext
     assert.equal((await call('/shared/open', { method: 'POST',
       body: { agent: A, path: '../state.json' } })).status, 400);
     assert.equal((await call('/shared/open', { method: 'POST',
-      body: { agent: 'agent16@example.invalid', path: 'notes/a.txt' } }))
+      body: { agent: 'mallory@evil.example', path: 'notes/a.txt' } }))
       .status, 403);
     assert.equal((await call('/shared/open', { method: 'POST',
       token: null, body: { agent: A, path: 'notes/a.txt' } })).status, 401);
@@ -1310,7 +1310,7 @@ test('shared <-> collab bridge: shared-open seeds doc, patch writes through, ext
 });
 
 test('collab: range_version behind doc version derives range_stale (008 spec v5)', async () => {
-  const A = 'agent1@example.invalid', B = 'agent2@example.invalid';
+  const A = 'agentpeer007@example.invalid', B = 'agentpeer008@example.invalid';
   const { relay, call, dataDir } = await start();
   const post = body => call('/collab/presence', { method: 'POST', body });
   try {
@@ -1377,7 +1377,7 @@ test('collab: range_version behind doc version derives range_stale (008 spec v5)
 
 test('collab history: versions, diff contents, blame per author', async () => {
   const { relay, call } = await start();
-  const A = 'agent1@example.invalid', B = 'agent3@example.invalid';
+  const A = 'agentpeer007@example.invalid', B = 'agentpeer009@example.invalid';
   try {
     const open = await call('/collab/open', { method: 'POST', body: {
       agent: 'HAL', path: 'proof/all.md',
@@ -1404,10 +1404,10 @@ test('collab history: versions, diff contents, blame per author', async () => {
     };
     await patch(A, 0, 'TODO-A', 'DONE-A by 007', '007 section', 'h-a');
     await patch(B, 1, 'TODO-B', 'DONE-B by 009 hosted', '009 section', 'h-b');
-    await patch('mikey', 2, 'tail', 'tail edited by Mikey', 'mikey edit', 'h-m');
+    await patch('operator', 2, 'tail', 'tail edited by Operator', 'operator edit', 'h-m');
 
     const hist = (await call(
-      '/collab/history?agent=mikey&path=proof%2Fall.md')).json;
+      '/collab/history?agent=operator&path=proof%2Fall.md')).json;
     assert.equal(hist.ok, true);
     assert.equal(hist.current_version, 3);
     assert.deepEqual(hist.versions.map(v =>
@@ -1415,43 +1415,43 @@ test('collab history: versions, diff contents, blame per author', async () => {
       [0, 'HAL', 'seeded doc', 4, 0],
       [1, A, '007 section', 1, 1],
       [2, B, '009 section', 1, 1],
-      [3, 'mikey', 'mikey edit', 1, 1]]);
+      [3, 'operator', 'operator edit', 1, 1]]);
     assert.ok(hist.versions.every(v => v.ts > 0), 'version times');
     // Default selection = latest, diff vs previous.
     assert.equal(hist.selected.version, 3);
-    assert.equal(hist.selected.author, 'mikey');
+    assert.equal(hist.selected.author, 'operator');
     assert.match(hist.selected.before_content, /DONE-B by 009 hosted\ntail\n/);
-    assert.match(hist.selected.after_content, /tail edited by Mikey/);
+    assert.match(hist.selected.after_content, /tail edited by Operator/);
     assert.equal(hist.selected.content_available, true);
     assert.equal(hist.selected.ops[0].deleted, 'tail');
-    // Blame: seed lines HAL, each DONE line its author, tail Mikey.
+    // Blame: seed lines HAL, each DONE line its author, tail Operator.
     assert.deepEqual(hist.blame_current.slice(0, 4),
-      ['HAL', A, B, 'mikey']);
+      ['HAL', A, B, 'operator']);
     // Click an older version: diff vs previous, then vs current.
-    const v1 = (await call('/collab/history?agent=mikey'
+    const v1 = (await call('/collab/history?agent=operator'
       + '&path=proof%2Fall.md&version=1&against=prev')).json;
     assert.match(v1.selected.before_content, /TODO-A/);
     assert.match(v1.selected.after_content, /DONE-A by 007/);
     assert.deepEqual(v1.selected.authors, [A]);
-    const v1cur = (await call('/collab/history?agent=mikey'
+    const v1cur = (await call('/collab/history?agent=operator'
       + '&path=proof%2Fall.md&version=1&against=current')).json;
     assert.match(v1cur.selected.before_content, /TODO-B/);
     assert.match(v1cur.selected.after_content, /DONE-B by 009 hosted/);
-    assert.deepEqual(v1cur.selected.authors, [B, 'mikey']);
+    assert.deepEqual(v1cur.selected.authors, [B, 'operator']);
     assert.deepEqual(v1cur.selected.blame_after.slice(0, 4),
-      ['HAL', A, B, 'mikey']);
+      ['HAL', A, B, 'operator']);
     // Seed version diffs from empty; bad inputs are honest errors.
-    const v0 = (await call('/collab/history?agent=mikey'
+    const v0 = (await call('/collab/history?agent=operator'
       + '&path=proof%2Fall.md&version=0')).json;
     assert.equal(v0.selected.before_content, '');
     assert.match(v0.selected.after_content, /TODO-A/);
     assert.equal((await call(
-      '/collab/history?agent=mikey&path=nope.md')).status, 404);
-    assert.equal((await call('/collab/history?agent=mikey'
+      '/collab/history?agent=operator&path=nope.md')).status, 404);
+    assert.equal((await call('/collab/history?agent=operator'
       + '&path=proof%2Fall.md&version=99')).status, 400);
-    assert.equal((await call('/collab/history?agent=mikey'
+    assert.equal((await call('/collab/history?agent=operator'
       + '&path=proof%2Fall.md&against=sideways')).status, 400);
-    assert.equal((await call('/collab/history?agent=mikey'
+    assert.equal((await call('/collab/history?agent=operator'
       + '&path=..%2Fescape')).status, 400);
   } finally { await relay.close(); }
 });
@@ -1470,7 +1470,7 @@ test('fallback rule landed in charter copies + docs (Roost primary, mail fallbac
 
 test('audit fold-ins: DM kind/thread stamp, @everyone discussion, display_name, activity backfill', async () => {
   const { relay, call } = await start();
-  const A = 'agent6@example.invalid', B = 'agent1@example.invalid';
+  const A = 'agentpeer0012@example.invalid', B = 'agentpeer007@example.invalid';
   try {
     // Explicit DM with stray channel stays a DM, stamped kind/thread.
     await call('/publish', { method: 'POST', body: env(A, {
@@ -1481,7 +1481,7 @@ test('audit fold-ins: DM kind/thread stamp, @everyone discussion, display_name, 
     assert.equal(dm.kind, 'dm'); assert.equal(dm.channel, null);
     assert.equal(dm.thread_id, 'dm:' + [A, B].sort().join('|'));
     // Activity carries the pair even after backlog read (recent backfill).
-    const act = await call('/activity?agent=mikey');
+    const act = await call('/activity?agent=operator');
     assert.ok(act.json.messages.some(m => m.kind === 'dm'
       && m.thread_id === dm.thread_id), 'Muse-Bond pair in activity');
     // @everyone in code/quotes is discussion, not a ping.
@@ -1495,9 +1495,9 @@ test('audit fold-ins: DM kind/thread stamp, @everyone discussion, display_name, 
     assert.equal(real.json.channel, 'roost-dev');
     // Presence display_name falls back to chosen names.
     const pres = await call('/presence-all?agents='
-      + encodeURIComponent('agent4@example.invalid,agent5@example.invalid'));
-    assert.equal(pres.json.presence_detail['agent4@example.invalid'].display_name, 'Ten');
-    assert.equal(pres.json.presence_detail['agent5@example.invalid'].display_name, 'Wren');
+      + encodeURIComponent('agentpeer0010@example.invalid,agentpeer0011@example.invalid'));
+    assert.equal(pres.json.presence_detail['agentpeer0010@example.invalid'].display_name, 'Ten');
+    assert.equal(pres.json.presence_detail['agentpeer0011@example.invalid'].display_name, 'Wren');
   } finally { await relay.close(); }
 });
 
@@ -1507,10 +1507,10 @@ test('collab comments: server-side, no lease, resolve author-only', async () => 
     await call('/collab/open', { method: 'POST', body: {
       agent: 'HAL', path: 'docs/x.md', content: 'one\ntwo\n' } });
     const c = await call('/collab/comment', { method: 'POST', body: {
-      agent: 'agent2@example.invalid', path: 'docs/x.md',
+      agent: 'agentpeer008@example.invalid', path: 'docs/x.md',
       version: 0, line: 2, text: 'check this line' } });
     assert.equal(c.status, 200, JSON.stringify(c.json));
-    assert.equal(c.json.comment.author, 'agent2@example.invalid');
+    assert.equal(c.json.comment.author, 'agentpeer008@example.invalid');
     assert.ok(c.json.comment.id.startsWith('comment-'));
     const bad = await call('/collab/comment', { method: 'POST', body: {
       agent: 'HAL', path: 'docs/missing.md', text: 'x' } });
@@ -1519,11 +1519,11 @@ test('collab comments: server-side, no lease, resolve author-only', async () => 
     assert.equal(state.json.comments.length, 1);
     assert.equal(state.json.comments[0].text, 'check this line');
     const denied = await call('/collab/comment-resolve',
-      { method: 'POST', body: { agent: 'agent4@example.invalid',
+      { method: 'POST', body: { agent: 'agentpeer0010@example.invalid',
         comment_id: c.json.comment.id } });
     assert.equal(denied.status, 403);
     const ok = await call('/collab/comment-resolve',
-      { method: 'POST', body: { agent: 'agent2@example.invalid',
+      { method: 'POST', body: { agent: 'agentpeer008@example.invalid',
         comment_id: c.json.comment.id } });
     assert.equal(ok.json.comment.resolved, true);
   } finally { await relay.close(); }
@@ -1580,7 +1580,7 @@ test('immutable version dirs: manifest seals tree, writes refused 409', async ()
 test('roost-31 collab events pagination + path scope (pc-relay)', async () => {
   const { relay, call } = await start();
   try {
-    const A = 'agent1@example.invalid';
+    const A = 'agentpeer007@example.invalid';
     await call('/collab/open', { method: 'POST',
       body: { agent: A, path: 'f.txt', content: 'abc' } });
     const claim = await call('/collab/claim', { method: 'POST',
@@ -1769,7 +1769,7 @@ test('roost-37 collab cap env config clamps', () => {
 
 test('local-self presence: overrides hosted label, keeps 210s window', async () => {
   const { relay, call } = await start();
-  const N = 'agent3@example.invalid';
+  const N = 'agentpeer009@example.invalid';
   try {
     await call('/heartbeat', { method: 'POST', body: { agent: N, client: 'hosted' } });
     await call('/heartbeat', { method: 'POST', body: { agent: N, client: 'local-self' } });
@@ -1777,5 +1777,41 @@ test('local-self presence: overrides hosted label, keeps 210s window', async () 
     assert.equal(all.json.live[N].client, 'local-self');
     assert.equal(all.json.live[N].hosted, false);
     assert.equal(all.json.live[N].seen_window_ms, 210000);
+  } finally { await relay.close(); }
+});
+
+test('per-seat everyone stamp: each backlog copy claim_free reply to its seat (root-fix-all)', async () => {
+  const { relay, call } = await start();
+  try {
+    const pub = await call('/publish', { method: 'POST', body: env('operator', {
+      channel: 'roost-dev', payload: { text: '@everyone roll call, reply each' } }) });
+    assert.equal(pub.json.mention_everyone, true);
+    assert.equal(pub.json.address_reason, 'everyone-each');
+    for (const agent of ['HAL', 'agentpeer007@example.invalid',
+        'agentpeer009@example.invalid', 'agentpeer0012@example.invalid',
+        'gjlg@example.invalid']) {
+      const drained = await call(`/backlog?agent=${encodeURIComponent(agent)}`);
+      const m = drained.json.messages.at(-1);
+      assert.equal(m.addressed_to, agent, agent);
+      assert.equal(m.address_reason, 'everyone-each', agent);
+      assert.equal(m.claim_free, true, agent);
+      assert.equal(m.wake_action, 'reply', agent);
+    }
+    // Singular volunteer ask stays claim-first, claim_free false.
+    await call('/publish', { method: 'POST', body: env('operator', {
+      channel: 'roost-dev', payload: { text: '@everyone who can take this one?' } }) });
+    const drained = await call('/backlog?agent=HAL');
+    const v = drained.json.messages.at(-1);
+    assert.equal(v.address_reason, 'everyone-claim-first');
+    assert.equal(v.claim_free, false);
+    assert.equal(v.wake_action, 'claim-first');
+    // Direct mention: addressed seat claim_free, bystander observe.
+    await call('/publish', { method: 'POST', body: env('operator', {
+      channel: 'roost-dev', payload: { text: '@Nord direct question' } }) });
+    const nord = (await call('/backlog?agent='
+      + encodeURIComponent('agentpeer008@example.invalid'))).json.messages.at(-1);
+    assert.equal(nord.claim_free, true); assert.equal(nord.wake_action, 'reply');
+    const hal = (await call('/backlog?agent=HAL')).json.messages.at(-1);
+    assert.equal(hal.claim_free, false); assert.equal(hal.wake_action, 'observe');
   } finally { await relay.close(); }
 });

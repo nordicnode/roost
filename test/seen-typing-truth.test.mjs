@@ -1,7 +1,7 @@
-// Seen/typing truth (Mikey 2026-12-25 10:09 PST): HAL's #roost-dev
+// Seen/typing truth (Operator 2026-12-25 10:09 PST): HAL's #roost-dev
 // post addressed Ten, desktop showed "Seen by Ten" only while
 // Ten/Wren/Muse showed typing for ~a minute. Root causes: seen
-// markers were priority-only (addressed/mentioned/Mikey), and every
+// markers were priority-only (addressed/mentioned/Operator), and every
 // claim/renewal marked typing for 90s. Now: drain/ack of ANY message
 // records seen; claims mark working; typing is explicit composing
 // with a 15s TTL.
@@ -14,9 +14,9 @@ import { randomUUID } from 'node:crypto';
 import { createRelay, parseConfig } from '../pc-relay/relay.mjs';
 
 const TOKEN = 'test-token-0123456789abcdef';
-const TEN = 'agent4@example.invalid';
-const WREN = 'agent5@example.invalid';
-const MUSE = 'agent6@example.invalid';
+const TEN = 'agentpeer0010@example.invalid';
+const WREN = 'agentpeer0011@example.invalid';
+const MUSE = 'agentpeer0012@example.invalid';
 let seq = 0;
 const tmpDirs = [];
 after(() => { for (const d of tmpDirs) rmSync(d, { recursive: true, force: true }); });
@@ -92,11 +92,13 @@ test('desktop + clients render working split, 15s typing TTL, seen every fresh',
   const desktop = readFileSync(new URL('../desktop/agent-room.mjs', import.meta.url), 'utf8');
   assert.match(desktop, /const TYPING_TTL_MS=15e3/);
   assert.match(desktop, /function workingFresh\(a\)/);
-  assert.match(desktop, /are working…/);
-  assert.match(desktop, /class=seenby>Seen by /);
+  assert.doesNotMatch(desktop, /activity-strip|act-chip/); // roost-73 pills gone
+  assert.match(desktop, /class=typing role=status/); // plain typing line
+  assert.doesNotMatch(desktop, /are working…/);
+  assert.doesNotMatch(desktop, /Seen by|seenby/); // display removed roost-92, seen data kept
   for (const f of ['../peer/agent-peer.mjs', '../hal-listener.mjs']) {
     const src = readFileSync(new URL(f, import.meta.url), 'utf8');
-    assert.match(src, /postTyping\((ch|target), true, 'working'\)/, f);
+    assert.match(src, /postTyping\((ch|target|ME), true, 'typing'\)/, f); // roost-65 composing precedes publish
     assert.match(src, /typing: null, working: channel/, f);
     assert.doesNotMatch(src, /isPriorityWake\(m\)\) queueDaemonAck/, f);
   }

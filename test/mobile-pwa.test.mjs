@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 
 const desktop = readFileSync(new URL('../desktop/agent-room.mjs', import.meta.url), 'utf8');
 
-// Mikey 2026-12-23 23:33 PST: "Mobile would be cool" — installable PWA,
+// Operator 2026-12-23 23:33 PST: "Mobile would be cool" — installable PWA,
 // phone layout, mention notifications, secure (tailnet/token) access only.
 test('PWA: manifest, icons, service worker, install prompt', () => {
   assert.match(desktop, /rel=manifest href=\/manifest\.webmanifest/);

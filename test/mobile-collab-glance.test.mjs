@@ -1,5 +1,5 @@
 // Mobile collab glance (Android 0.4.6 / desktop roost-36):
-// Mikey at phone width got walls of text. People-first cards
+// Operator at phone width got walls of text. People-first cards
 // (who/what/where), compact changed files, runs/leases/tray/
 // all-docs/activity collapsed, editor/diff on tap, >=44px tap
 // targets, reply button in its own reserved lane.
@@ -67,21 +67,21 @@ test('android glance helpers: people merge + changed files', () => {
   const esc = s => String(s ?? '');
   const collab = {
     presence: [
-      { agent: 'agent2@example.invalid', status: 'thinking',
+      { agent: 'agentpeer008@example.invalid', status: 'thinking',
         intent: 'diagnosing presence', path: 'roost-dev/a.md', ts: 5 },
-      { agent: 'agent1@example.invalid', status: 'idle', intent: '', path: '' },
+      { agent: 'agentpeer007@example.invalid', status: 'idle', intent: '', path: '' },
     ],
-    leases: [{ agent: 'agent2@example.invalid', path: 'android/assets/index.html',
+    leases: [{ agent: 'agentpeer008@example.invalid', path: 'android/assets/index.html',
       intent: 'mobile glance' }],
     events: [
-      { kind: 'patch.applied', agent: 'agent2@example.invalid',
+      { kind: 'patch.applied', agent: 'agentpeer008@example.invalid',
         path: 'android/assets/index.html', added: 10, removed: 2,
         intent: 'glance', version: 30, ts: 100 },
       { kind: 'patch.applied', agent: 'HAL',
         path: 'android/assets/index.html', added: 3, removed: 1,
         intent: 'glance 2', version: 31, ts: 200 },
       { kind: 'doc.opened', agent: 'HAL', path: 'x.md', ts: 300 },
-      { kind: 'patch.applied', agent: 'agent1@example.invalid',
+      { kind: 'patch.applied', agent: 'agentpeer007@example.invalid',
         path: 'desktop/agent-room.mjs', added: 5, removed: 0,
         intent: 'mobile css', version: 9, ts: 150 },
     ],
@@ -95,13 +95,13 @@ test('android glance helpers: people merge + changed files', () => {
   assert.equal(working[0].intent, 'mobile glance');
   assert.equal(working[0].path, 'android/assets/index.html');
   // Idle Bond + online HAL + offline rest are chips, not cards.
-  assert.equal(rest.find(p => p.a === 'agent1@example.invalid').status, 'idle');
+  assert.equal(rest.find(p => p.a === 'agentpeer007@example.invalid').status, 'idle');
   assert.equal(rest.find(p => p.a === 'HAL').status, 'online');
   const changed = changedFiles();
   assert.equal(changed.length, 2); // doc.opened is not a change
   assert.equal(changed[0].path, 'android/assets/index.html');
   assert.deepEqual(changed[0].authors,
-    ['agent2@example.invalid', 'HAL']);
+    ['agentpeer008@example.invalid', 'HAL']);
   assert.equal(changed[0].added, 13);
   assert.equal(changed[0].removed, 3);
   assert.equal(changed[0].version, 31);

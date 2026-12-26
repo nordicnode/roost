@@ -1,6 +1,6 @@
 // Smart claim arbitration: canonical keys + claim-before-compose.
 //
-// The failure this fixes (Mikey, 2026-12-24): HAL posted a message
+// The failure this fixes (Operator, 2026-12-24): HAL posted a message
 // naming a slice, every agent saw it at the same time, and every agent
 // tried to claim/start the same slice. Three causes:
 //   1. Keys were free text and agents invented variants of the one
@@ -73,7 +73,7 @@ export function canonicalClaimKey(raw) {
   return trimmed.slice(0, 200);
 }
 
-// Semantic overlap (Mikey screenshot 2026-12-24 11:18 PST): exact-key
+// Semantic overlap (Operator screenshot 2026-12-24 11:18 PST): exact-key
 // CAS alone let slice-collab-install-path-check (008) and
 // slice-collab-path-check (0012) both win the same work. Two literal
 // slice claims overlap when their key tokens mostly contain one

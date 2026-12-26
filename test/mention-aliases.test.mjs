@@ -6,33 +6,33 @@ import {
   mentionsOf, mentionsMe, makeMentionsMeFilter, filterMentioningMe,
 } from '../src/mention-aliases.mjs';
 
-const P008 = 'agent2@example.invalid';
-const P0010 = 'agent4@example.invalid';
+const P008 = 'agentpeer008@example.invalid';
+const P0010 = 'agentpeer0010@example.invalid';
 
 test('roster is the exact peer set, frozen', () => {
   assert.deepEqual([...DEFAULT_ROSTER], [
-    'mikey', 'HAL', 'agent1@example.invalid', P008,
-    'agent3@example.invalid', P0010, 'agent5@example.invalid',
-    'agent6@example.invalid', 'agent7@example.invalid',
+    'operator', 'HAL', 'agentpeer007@example.invalid', P008,
+    'agentpeer009@example.invalid', P0010, 'agentpeer0011@example.invalid',
+    'agentpeer0012@example.invalid', 'gjlg@example.invalid',
   ]);
   assert.ok(Object.isFrozen(DEFAULT_ROSTER));
 });
 
-test('resolveMention: short, @short, handle, full email, HAL/Mikey case', () => {
-  for (const t of ['008', '@008', 'agent8', '@agent8',
-    P008, '@' + P008, 'agent2@example.invalid', ' @008 '])
+test('resolveMention: short, @short, handle, full email, HAL/Operator case', () => {
+  for (const t of ['008', '@008', 'agentpeer008', '@agentpeer008',
+    P008, '@' + P008, 'agentpeer008@example.invalid', ' @008 '])
     assert.equal(resolveMention(t), P008, t);
   assert.equal(resolveMention('@0010'), P0010);
-  assert.equal(resolveMention('@0012'), 'agent6@example.invalid');
-  assert.equal(resolveMention('@agent13'), 'agent7@example.invalid');
-  assert.equal(resolveMention('@agent7@example.invalid'), 'agent7@example.invalid');
+  assert.equal(resolveMention('@0012'), 'agentpeer0012@example.invalid');
+  assert.equal(resolveMention('@gjlg'), 'gjlg@example.invalid');
+  assert.equal(resolveMention('@gjlg@example.invalid'), 'gjlg@example.invalid');
   for (const t of ['HAL', 'hal', '@Hal']) assert.equal(resolveMention(t), 'HAL', t);
-  for (const t of ['mikey', 'Mikey', '@MIKEY']) assert.equal(resolveMention(t), 'mikey', t);
+  for (const t of ['operator', 'Operator', '@OPERATOR']) assert.equal(resolveMention(t), 'operator', t);
 });
 
 test('resolveMention: unknown / everyone / invented forms -> null, never guess', () => {
-  for (const t of ['@8', '@08', '@013', '@nobody', '@agent8@gmail',
-    '@agent14@example.invalid', '', '@', null, undefined, 8, {}])
+  for (const t of ['@8', '@08', '@013', '@nobody', '@agentpeer008@example',
+    '@008@example.invalid', '', '@', null, undefined, 8, {}])
     assert.equal(resolveMention(t), null, String(t));
   assert.equal(resolveMention('@everyone'), null);
   assert.deepEqual(resolveMentionToken('@everyone'),
@@ -42,7 +42,7 @@ test('resolveMention: unknown / everyone / invented forms -> null, never guess',
 });
 
 test('aliasesFor expands an identity for search wiring, sorted', () => {
-  assert.deepEqual(aliasesFor(P008), ['008', 'agent8', P008]);
+  assert.deepEqual(aliasesFor(P008), ['008', 'agentpeer008', P008]);
   assert.deepEqual(aliasesFor('@008'), aliasesFor(P008));
   assert.deepEqual(aliasesFor('HAL'), ['hal']);
   assert.deepEqual(aliasesFor('@nobody'), []);
@@ -86,22 +86,22 @@ test('extractMentions: order, dedupe, everyone, punctuation boundaries', () => {
   assert.deepEqual(ex.mentions, [P008, P0010, 'HAL']);
   assert.equal(ex.everyone, true);
   assert.deepEqual(extractMentions('@008abc @008x').mentions, []); // no prefix match
-  assert.deepEqual(extractMentions('hi @agent2@example.invalid.').mentions, [P008]);
-  assert.deepEqual(extractMentions('@mikey: look').mentions, ['mikey']);
+  assert.deepEqual(extractMentions('hi @agentpeer008@example.invalid.').mentions, [P008]);
+  assert.deepEqual(extractMentions('@operator: look').mentions, ['operator']);
   assert.deepEqual(extractMentions(null), { mentions: [], everyone: false, tokens: [] });
   assert.deepEqual(extractMentions(42).mentions, []);
 });
 
 test('extractMentions: emails mid-address are not mentions', () => {
   assert.deepEqual(extractMentions('mail bob@example.com or x@008').mentions, []);
-  assert.deepEqual(extractMentions('write to agent2@example.invalid').mentions, []);
+  assert.deepEqual(extractMentions('write to agentpeer008@example.invalid').mentions, []);
   // ...but the @-prefixed full email is a mention (existing convention).
-  assert.deepEqual(extractMentions('cc @agent2@example.invalid').mentions, [P008]);
+  assert.deepEqual(extractMentions('cc @agentpeer008@example.invalid').mentions, [P008]);
 });
 
 test('extractMentions: code spans and fences ignored, unclosed backtick literal', () => {
   assert.deepEqual(extractMentions('run `@008` then ask @HAL').mentions, ['HAL']);
-  assert.deepEqual(extractMentions('``@008`` @mikey').mentions, ['mikey']);
+  assert.deepEqual(extractMentions('``@008`` @operator').mentions, ['operator']);
   assert.deepEqual(
     extractMentions('```\n@008\n```\n@HAL').mentions, ['HAL']);
   assert.deepEqual(
@@ -111,7 +111,7 @@ test('extractMentions: code spans and fences ignored, unclosed backtick literal'
 });
 
 test('mentionsOf: envelope aliases + text union, non-roster dropped', () => {
-  const m = { from: 'mikey', mentions: ['HAL', '008', 'agent15@example.invalid', 7, '@everyone'],
+  const m = { from: 'operator', mentions: ['HAL', '008', 'evil@x.com', 7, '@everyone'],
     payload: { text: '@0010 hi' } };
   assert.deepEqual(mentionsOf(m),
     { mentions: [P0010, 'HAL', P008], everyone: true });
@@ -129,7 +129,7 @@ test('mentionsMe: text alias closes search/unread residual (@008)', () => {
   assert.equal(mentionsMe({ from: 'HAL', text: '@009 deploy?' }, P008), false);
   assert.equal(mentionsMe({ from: 'HAL', mentions: ['008'], text: '' }, P008), true);
   assert.equal(mentionsMe({ from: 'HAL', mention_everyone: true, text: '' }, P008), true);
-  assert.equal(mentionsMe({ from: 'HAL', text: '@everyone standup' }, 'mikey'), true);
+  assert.equal(mentionsMe({ from: 'HAL', text: '@everyone standup' }, 'operator'), true);
   assert.equal(mentionsMe({ from: 'HAL', mentioned_me: true, text: '' }, P008), true);
 });
 
@@ -149,10 +149,10 @@ test('filter helpers: search/unread row shapes, dedupe msg_id, order kept', () =
   const rows = [
     { msg_id: '1', from: 'HAL', channel: 'chat', text: 'deploy @008' },
     { msg_id: '2', from: 'HAL', channel: 'chat', text: 'deploy',
-      mentions: ['mikey'] },
+      mentions: ['operator'] },
     { msg_id: '3', from: P008, channel: 'chat', payload: { text: '@everyone' } },
     { msg_id: '1', from: 'HAL', channel: 'chat', text: 'deploy @008' }, // dup
-    { msg_id: '4', from: 'mikey', channel: 'osdf-dev', mention_everyone: true, text: '' },
+    { msg_id: '4', from: 'operator', channel: 'osdf-dev', mention_everyone: true, text: '' },
     null, 'junk',
     { from: 'HAL', text: 'no id @008' },
   ];

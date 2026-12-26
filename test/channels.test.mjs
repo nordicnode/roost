@@ -12,7 +12,7 @@ const agents = read('../AGENTS.md');
 const peerAgents = read('../peer/AGENTS.md');
 const pcRelay = read('../pc-relay/relay.mjs');
 
-// Mikey 2026-12-23 22:23 PST: everyone+room pair dropped; #chat general,
+// Operator 2026-12-23 22:23 PST: everyone+room pair dropped; #chat general,
 // #osdf-dev + #busker-dev per project, communicate in appropriate channel.
 test('channels are chat/roost-dev/osdf-dev/busker-dev, room/everyone alias chat', () => {
   assert.deepEqual(CHANNELS, ['chat', 'roost-dev', 'osdf-dev', 'busker-dev']);
@@ -66,7 +66,7 @@ test('desktop sidebar channels, per-channel clear/unread/mention badges', () => 
 test('AGENTS.md charter names channels + appropriate-channel rule', () => {
   for (const c of ['#chat', '#roost-dev', '#osdf-dev', '#busker-dev']) assert.ok(agents.includes(c), c);
   assert.match(agents, /Use the appropriate channel/);
-  assert.match(agents, /wound down until Mikey releases/);
+  assert.match(agents, /wound down until Operator releases/);
 });
 
 test('roost-dev in every inline copy; charter copies identical', () => {
@@ -74,7 +74,7 @@ test('roost-dev in every inline copy; charter copies identical', () => {
     assert.match(src, /roost-dev/);
   assert.equal(peerAgents, agents);
   assert.match(agents, /Mention routing/);
-  // No left icon rail (Mikey 2026-12-24): #roost-dev is reached from
+  // No left icon rail (Operator 2026-12-24): #roost-dev is reached from
   // the sidebar channel list, not a rail button.
   assert.doesNotMatch(desktop, /data-rail/);
   assert.match(desktop, /CHANNELS=\['chat','roost-dev','osdf-dev','busker-dev'\]/);

@@ -1,4 +1,4 @@
-// Desktop compact/live fixes (Mikey screenshot 2026-12-24 09:14 PST):
+// Desktop compact/live fixes (Operator screenshot 2026-12-24 09:14 PST):
 // claim/intent wall at the bottom of #chat, duplicate 008 replies,
 // truncated presence statuses, stale member lines, and HAL replies
 // reading "delivered 0 live" because the desktop had no relay
@@ -21,13 +21,13 @@ function extract(startMarker, endMarker, prelude = '', ret) {
 // --- display dedupe: consecutive near-identical collapse ---
 const { dedupeForDisplay, nearIdenticalText } = extract(
   '// --- dedupe (inline copy', '// --- end dedupe ---',
-  `const ME = 'mikey';
+  `const ME = 'operator';
    const convOf = m => m.channel || m.to || 'activity';
    const mentionsOf = m => ({ mentions: m.mentions || [],
      everyone: m.mention_everyone === true });`,
   '{ dedupeForDisplay, nearIdenticalText }');
 
-const P008 = 'agent2@example.invalid';
+const P008 = 'agentpeer008@example.invalid';
 let seq = 0;
 const msg = (from, text, ts, over = {}) => ({
   msg_id: `m-${++seq}`, from, to: null, channel: 'chat',
@@ -65,9 +65,9 @@ test('distinct consecutive messages are never hidden', () => {
     // same text in a different conversation
     [msg(P008, LONG, t0),
      msg(P008, LONG, t0 + 60_000, { channel: 'osdf-dev' })],
-    // Mikey's own repeats stay
-    [msg('mikey', LONG, t0, { mine: true }),
-     msg('mikey', LONG, t0 + 60_000, { mine: true })],
+    // Operator's own repeats stay
+    [msg('operator', LONG, t0, { mine: true }),
+     msg('operator', LONG, t0 + 60_000, { mine: true })],
     // outside the 10 minute window
     [msg(P008, LONG, t0), msg(P008, LONG, t0 + 11 * 60_000)],
     // files never collapse on text
@@ -103,11 +103,11 @@ test('claim bar: unexpired only, grouped, one line (no +N row)', () => {
   const { compactClaims } = compactWith({ now, claims: [
     claim(P008, 'handling: morning all, what is broken?', now - 5000),
     claim('HAL', 'handling: morning all, what is broken?', now - 4000),
-    claim('agent1@example.invalid', 'fixing desktop claims', now - 3000),
-    claim('agent6@example.invalid', 'relay ack breakdown', now - 2000),
-    claim('agent4@example.invalid', 'typing indicator polish', now - 1000),
-    claim('agent7@example.invalid', 'expired work', now - 9000, now - 1),
-    { ...claim('agent3@example.invalid', 'other channel', now - 500),
+    claim('agentpeer007@example.invalid', 'fixing desktop claims', now - 3000),
+    claim('agentpeer0012@example.invalid', 'relay ack breakdown', now - 2000),
+    claim('agentpeer0010@example.invalid', 'typing indicator polish', now - 1000),
+    claim('gjlg@example.invalid', 'expired work', now - 9000, now - 1),
+    { ...claim('agentpeer009@example.invalid', 'other channel', now - 500),
       channel: 'osdf-dev' },
   ] });
   const { shown, more, groups, owners } = compactClaims('chat');
@@ -128,7 +128,7 @@ test('claim bar groups semantic duplicates (008/0012 screenshot)', () => {
     { owner: P008, key: 'slice-collab-install-path-check', channel: 'chat',
       intent: 'verify collab CLI path/catchup from my install and report friction',
       claimed_at: now - 2000, expires_at: now + 60_000 },
-    { owner: 'agent6@example.invalid', key: 'slice-collab-path-check',
+    { owner: 'agentpeer0012@example.invalid', key: 'slice-collab-path-check',
       channel: 'chat',
       intent: 'verify collab cli discoverability across install paths and catchup from 0012',
       claimed_at: now - 1000, expires_at: now + 60_000 },
@@ -139,7 +139,7 @@ test('claim bar groups semantic duplicates (008/0012 screenshot)', () => {
   const { groups, owners, shown } = compactClaims('chat');
   assert.equal(groups.length, 2); // duplicate slices = one group
   assert.deepEqual(groups.find(g => g.owners.includes(P008)).owners.sort(),
-    [P008, 'agent6@example.invalid'].sort());
+    [P008, 'agentpeer0012@example.invalid'].sort());
   assert.equal(owners.length, 3);
   assert.equal(shown.length, 1);
 });
@@ -179,7 +179,7 @@ function presenceWith({ pres = {}, presDetail = {}, presLive = {},
 }
 
 test('online: fresh heartbeat/ws/poll/typing/message only, 45s TTL', () => {
-  const now = 50_000_000, A = 'agent2@example.invalid';
+  const now = 50_000_000, A = 'agentpeer008@example.invalid';
   const on = over => presenceWith({ now, ...over }).online(A);
   assert.equal(presenceWith({ now }).ONLINE_TTL_MS, 45_000);
   // Heartbeat (local peer): fresh counts, 46s and hours-old do not.
@@ -211,13 +211,13 @@ test('online: fresh heartbeat/ws/poll/typing/message only, 45s TTL', () => {
   // A just-posted message counts; the old 5-minute window is gone.
   assert.equal(on({ allMsgs: [{ from: A, ts: now - 30_000 }] }), true);
   assert.equal(on({ allMsgs: [{ from: A, ts: now - 5 * 60_000 }] }), false);
-  // Mikey is the local user; unknown agents are offline, not online.
-  assert.equal(presenceWith({ now }).online('mikey'), true);
+  // Operator is the local user; unknown agents are offline, not online.
+  assert.equal(presenceWith({ now }).online('operator'), true);
   assert.equal(on({}), false);
   // Hosted peers (009/gjlg, charter-known) count as seen for 210s
   // between ~2-minute check-ins, with no hosted flag needed in the
   // payload -- and still go stale honestly after that window.
-  for (const H of ['agent3@example.invalid', 'agent7@example.invalid']) {
+  for (const H of ['agentpeer009@example.invalid', 'gjlg@example.invalid']) {
     const hon = over => presenceWith({ now, ...over }).online(H);
     assert.equal(hon({ pres: { [H]: now - 46_000 } }), true, H);
     assert.equal(hon({ pres: { [H]: now - 152_000 } }), true, H);
@@ -227,7 +227,7 @@ test('online: fresh heartbeat/ws/poll/typing/message only, 45s TTL', () => {
 });
 
 test('member status: offline last-seen, no stale claim/typing, full text', () => {
-  const now = 60_000_000, A = 'agent7@example.invalid';
+  const now = 60_000_000, A = 'gjlg@example.invalid';
   const stale = presenceWith({ now, pres: { [A]: now - 12 * 60_000 } });
   assert.equal(stale.online(A), false);
   // Stale hosted reads as hosted with its last check-in, never as
@@ -238,20 +238,20 @@ test('member status: offline last-seen, no stale claim/typing, full text', () =>
   assert.equal(presenceWith({ now }).memberStatus(A, null, false),
     'hosted · no check-in yet');
   assert.equal(presenceWith({ now }).memberStatus(
-    'agent3@example.invalid', null, false),
+    'agentpeer009@example.invalid', null, false),
     'hosted · no check-in yet');
   const live = presenceWith({ now, pres: { [A]: now - 5_000 } });
   // roost-54: claim intent never shows in the member list (it
   // lives on collab/board); online + claim reads as plain role.
   assert.equal(live.memberStatus(A,
-    { intent: 'handling: reply to mikey in chat about presence' }, false),
+    { intent: 'handling: reply to operator in chat about presence' }, false),
     'Agent');
   assert.equal(live.memberStatus(A, null, true), 'typing…');
   assert.equal(live.memberStatus('HAL', null, false), 'offline');
 });
 
 test('claim bar dedupes owner+intent and one row per owner', () => {
-  const now = 70_000_000, A = 'agent4@example.invalid';
+  const now = 70_000_000, A = 'agentpeer0010@example.invalid';
   const claim = (owner, intent, claimed_at) =>
     ({ owner, intent, claimed_at, expires_at: now + 60_000,
       channel: 'chat' });
@@ -260,9 +260,9 @@ test('claim bar dedupes owner+intent and one row per owner', () => {
     claim(A, 'HAL collab rename prototype reply', now - 1000),
     claim(A, 'reply to 007 pairing / 0012 route', now - 2000),
     // Same owner+intent under handling:/case/ellipsis variants.
-    claim(P008, 'handling: reply to mikey in chat', now - 3000),
-    claim(P008, 'Reply to Mikey in chat…', now - 4000),
-    claim(P008, 'reply to mikey in chat', now - 5000),
+    claim(P008, 'handling: reply to operator in chat', now - 3000),
+    claim(P008, 'Reply to Operator in chat…', now - 4000),
+    claim(P008, 'reply to operator in chat', now - 5000),
     // Truncated snippet of an intent the owner already shows.
     claim('HAL', 'fixing desktop presence honesty now', now - 6000),
     claim('HAL', 'fixing desktop presence…', now - 500),
@@ -307,10 +307,10 @@ const { relayWsUrl, wsReconnectDelayMs, applyClaimFrame, canonicalClaimKey, isLi
   '{ relayWsUrl, wsReconnectDelayMs, applyClaimFrame, canonicalClaimKey, isLiteralSliceKey }');
 
 test('relay WS url: scheme, agent, token query, no token when empty', () => {
-  assert.equal(relayWsUrl('http://127.0.0.1:8766', 'mikey', ''),
-    'ws://127.0.0.1:8766/ws?agent=mikey&ack=1');
-  assert.equal(relayWsUrl('https://pc.example.ts.net/', 'mikey', 's e c'),
-    'wss://pc.example.ts.net/ws?agent=mikey&ack=1&token=s+e+c');
+  assert.equal(relayWsUrl('http://127.0.0.1:8766', 'operator', ''),
+    'ws://127.0.0.1:8766/ws?agent=operator&ack=1');
+  assert.equal(relayWsUrl('https://pc.example.ts.net/', 'operator', 's e c'),
+    'wss://pc.example.ts.net/ws?agent=operator&ack=1&token=s+e+c');
   const mid = () => 0.5;
   assert.deepEqual([1, 2, 3, 99].map(f => wsReconnectDelayMs(f, mid)),
     [1000, 2000, 4000, 30000]);
@@ -396,7 +396,7 @@ test('desktop shared tree pane + file_key naming (no R2 errors)', () => {
   // Server proxies the shared tree beside collab state, same cache.
   assert.match(desktop, /\/shared\/tree\?agent=/);
   assert.match(desktop, /out\.shared = await sharedP;/);
-  // Collab pane: glanceable hierarchy (Mikey 2026-12-24) — people
+  // Collab pane: glanceable hierarchy (Operator 2026-12-24) — people
   // first, tray only when stuck, files as two badged roots (0012
   // desktop-tree-editor spec: collab docs vs shared files, never
   // merged), capped one-line rows, no stats/note walls.
@@ -490,6 +490,6 @@ test('DM dot and member dot share the one online() (gjlg inconsistency)', () => 
     /const icon=AGENTS\.includes\(v\)\?avWrap\(v,online\(v\)\)/);
   assert.match(desktop, /avWrap\(a,online\(a\)\)/);
   assert.equal((desktop.match(/function online\(/g) || []).length, 1);
-  // The only other pdot is Mikey's own self panel (always on).
+  // The only other pdot is Operator's own self panel (always on).
   assert.equal((desktop.match(/pdot on/g) || []).length, 1);
 });

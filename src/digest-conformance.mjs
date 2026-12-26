@@ -2,7 +2,7 @@
 //
 // Every digest/ledger implementation (HAL canonical, peer prototypes)
 // runs these exact cases so the same drifts stop being rediscovered one
-// file at a time (agent9, 2026-12-24). Semantics pinned here:
+// file at a time (agentpeer009, 2026-12-24). Semantics pinned here:
 //   - a plain reply_to NEVER answers an ask (non-owner, or owner's
 //     progress note alike); it only bumps last-activity
 //   - an ask closes only on explicit `resolves` from its owner
@@ -88,14 +88,14 @@
 export function digestConformanceCases(now = Date.now()) {
   const H = 3600e3;
   const ask = (over = {}) => ({ kind: 'ask', claim_key: 'q1', msg_id: 'q1',
-    from: 'agent7@example.invalid', channel: 'chat', owner: 'HAL', fence: 2,
+    from: 'gjlg@example.invalid', channel: 'chat', owner: 'HAL', fence: 2,
     intent: 'verify the tray fixture', text: 'Who can verify the tray fixture?',
     ts: now - 4 * H, ...over });
   return [
     { name: 'non-owner reply_to leaves the ask open in both halves',
       me: 'HAL',
       records: [ask(),
-        { msg_id: 'r1', from: 'agent2@example.invalid', channel: 'chat',
+        { msg_id: 'r1', from: 'agentpeer008@example.invalid', channel: 'chat',
           reply_to: 'q1', text: 'looked at it, counts seem fine', ts: now - H }],
       expect: { needsYou: ['q1'], pairReview: [],
         ledger: { q1: { status: 'open', owner: 'HAL', fence: 2 } } } },
@@ -116,7 +116,7 @@ export function digestConformanceCases(now = Date.now()) {
     { name: 'resolved marker from the asker closes the ask',
       me: 'HAL',
       records: [ask(),
-        { msg_id: 'done1', from: 'agent7@example.invalid', channel: 'chat',
+        { msg_id: 'done1', from: 'gjlg@example.invalid', channel: 'chat',
           reply_to: 'q1', text: 'Resolved: no longer needed', ts: now - H }],
       expect: { needsYou: [], resolved: ['q1', 'done1'],
         ledger: { q1: { status: 'resolved', owner: 'HAL', fence: 2 } } } },
@@ -124,7 +124,7 @@ export function digestConformanceCases(now = Date.now()) {
       me: 'HAL',
       records: [ask(),
         { kind: 'resolved', msg_id: 'done1', resolves: 'q1',
-          from: 'agent2@example.invalid', fence: 2,
+          from: 'agentpeer008@example.invalid', fence: 2,
           text: 'Resolved: tray fixture verified', ts: now - H }],
       expect: { needsYou: ['q1'], resolved: [],
         ledger: { q1: { status: 'open', owner: 'HAL', fence: 2 } } } },
@@ -136,17 +136,17 @@ export function digestConformanceCases(now = Date.now()) {
       expect: { needsYou: ['q1'],
         ledger: { q1: { status: 'open', owner: 'HAL', fence: 2 } } } },
     { name: 'different-owner re-claim, different intent: pair/review, original open, fence unchanged',
-      me: 'agent6@example.invalid',
+      me: 'agentpeer0012@example.invalid',
       records: [
         { kind: 'claim', claim_key: 'k', msg_id: 'c1', owner: 'HAL',
           intent: 'digest core', text: 'Claiming digest core', fence: 2, ts: now - 3 * H },
         { kind: 'claim', claim_key: 'k', msg_id: 'c2',
-          owner: 'agent2@example.invalid', from: 'agent2@example.invalid',
+          owner: 'agentpeer008@example.invalid', from: 'agentpeer008@example.invalid',
           intent: 'digest rewrite', text: 'Claiming digest rewrite', fence: 3, ts: now - H }],
       expect: { resolved: [], pairReview: ['c2'], ledgerPairReview: 1,
         ledger: { k: { status: 'open', owner: 'HAL', fence: 2 } } } },
     { name: 'same-owner re-claim with new intent supersedes',
-      me: 'agent6@example.invalid',
+      me: 'agentpeer0012@example.invalid',
       records: [
         { kind: 'claim', claim_key: 'k', msg_id: 'c1', owner: 'HAL',
           intent: 'digest core', text: 'Claiming digest core', fence: 2, ts: now - 3 * H },
@@ -155,40 +155,40 @@ export function digestConformanceCases(now = Date.now()) {
       expect: { resolved: ['c1'], pairReview: [], ledgerPairReview: 0,
         ledger: { k: { status: 'open', owner: 'HAL', fence: 3 } } } },
     { name: 'explicit supersedes with matching presented fence, different owner: pair/review',
-      me: 'agent6@example.invalid',
+      me: 'agentpeer0012@example.invalid',
       records: [
         { kind: 'claim', claim_key: 'k', msg_id: 'c1', owner: 'HAL',
           intent: 'digest core', text: 'Claiming digest core', fence: 2, ts: now - 3 * H },
         { kind: 'claim', claim_key: 'k', msg_id: 'c2',
-          owner: 'agent2@example.invalid', from: 'agent2@example.invalid',
+          owner: 'agentpeer008@example.invalid', from: 'agentpeer008@example.invalid',
           intent: 'digest rewrite', text: 'Claiming digest rewrite',
           supersedes: 'k', fence: 2, ts: now - H }],
       expect: { resolved: [], pairReview: ['c2'], ledgerPairReview: 1,
         ledger: { k: { status: 'open', owner: 'HAL', fence: 2 } } } },
     { name: 'explicit supersedes, different owner, old fence null: pair/review',
-      me: 'agent6@example.invalid',
+      me: 'agentpeer0012@example.invalid',
       records: [
         { kind: 'claim', claim_key: 'k', msg_id: 'c1', owner: 'HAL',
           intent: 'digest core', text: 'Claiming digest core', ts: now - 3 * H },
         { kind: 'claim', claim_key: 'k', msg_id: 'c2',
-          owner: 'agent2@example.invalid', from: 'agent2@example.invalid',
+          owner: 'agentpeer008@example.invalid', from: 'agentpeer008@example.invalid',
           intent: 'digest rewrite', text: 'Claiming digest rewrite',
           supersedes: 'k', fence: 2, ts: now - H }],
       expect: { resolved: [], pairReview: ['c2'], ledgerPairReview: 1,
         ledger: { k: { status: 'open', owner: 'HAL', fence: null } } } },
     { name: 'explicit supersedes with mismatched fence, different owner: pair/review',
-      me: 'agent6@example.invalid',
+      me: 'agentpeer0012@example.invalid',
       records: [
         { kind: 'claim', claim_key: 'k', msg_id: 'c1', owner: 'HAL',
           intent: 'digest core', text: 'Claiming digest core', fence: 2, ts: now - 3 * H },
         { kind: 'claim', claim_key: 'k', msg_id: 'c2',
-          owner: 'agent2@example.invalid', from: 'agent2@example.invalid',
+          owner: 'agentpeer008@example.invalid', from: 'agentpeer008@example.invalid',
           intent: 'digest rewrite', text: 'Claiming digest rewrite',
           supersedes: 'k', fence: 9, ts: now - H }],
       expect: { resolved: [], pairReview: ['c2'], ledgerPairReview: 1,
         ledger: { k: { status: 'open', owner: 'HAL', fence: 2 } } } },
     { name: 'duplicate stamp_id redelivery is a plain no-op, not a self-supersede or offer',
-      me: 'agent6@example.invalid',
+      me: 'agentpeer0012@example.invalid',
       records: [
         { kind: 'claim', claim_key: 'k', msg_id: 'c1', owner: 'HAL', from: 'HAL',
           intent: 'v1', text: 'Claiming v1', fence: 1, ts: now - 3 * H },
@@ -201,7 +201,7 @@ export function digestConformanceCases(now = Date.now()) {
       expect: { resolved: ['c1', 'c2b'], pairReview: [], ledgerPairReview: 0,
         ledger: { k: { status: 'open', owner: 'HAL', fence: 2 } } } },
     { name: 'stale prev_fence stamp lands observed-only, no rollback',
-      me: 'agent6@example.invalid',
+      me: 'agentpeer0012@example.invalid',
       records: [
         { kind: 'claim', claim_key: 'k', msg_id: 'c1', owner: 'HAL', from: 'HAL',
           intent: 'v1', text: 'Claiming v1', fence: 1, ts: now - 4 * H },
@@ -217,7 +217,7 @@ export function digestConformanceCases(now = Date.now()) {
       expect: { resolved: ['c1', 'c2'], pairReview: ['c2stale'], ledgerPairReview: 1,
         ledger: { k: { status: 'open', owner: 'HAL', fence: 3 } } } },
     { name: 'reordered same-prev_fence batch: ledger seq picks the winner, loser observed-only',
-      me: 'agent6@example.invalid',
+      me: 'agentpeer0012@example.invalid',
       // Deliberately reversed arrival order with ts skew favouring the
       // loser: seq 2 (c2) must still beat seq 3 (c2race).
       records: [
@@ -232,7 +232,7 @@ export function digestConformanceCases(now = Date.now()) {
       expect: { resolved: ['c1'], pairReview: ['c2race'], ledgerPairReview: 1,
         ledger: { k: { status: 'open', owner: 'HAL', fence: 2 } } } },
     { name: 'mixed seq/no-seq same-prev_fence race: seq wins, unsequenced rival observed-only',
-      me: 'agent6@example.invalid',
+      me: 'agentpeer0012@example.invalid',
       records: [
         { kind: 'claim', claim_key: 'k', msg_id: 'c2race', owner: 'HAL', from: 'HAL',
           intent: 'v2-alt', text: 'Claiming v2-alt', fence: 2, prev_fence: 1,
@@ -245,7 +245,7 @@ export function digestConformanceCases(now = Date.now()) {
       expect: { resolved: ['c1'], pairReview: ['c2race'], ledgerPairReview: 1,
         ledger: { k: { status: 'open', owner: 'HAL', fence: 2 } } } },
     { name: 'unsequenced base orders before its sequenced supersede',
-      me: 'agent6@example.invalid',
+      me: 'agentpeer0012@example.invalid',
       records: [
         { kind: 'claim', claim_key: 'k', msg_id: 'c2seq', owner: 'HAL', from: 'HAL',
           intent: 'v2', text: 'Claiming v2', fence: 2, prev_fence: 1,
@@ -255,7 +255,7 @@ export function digestConformanceCases(now = Date.now()) {
       expect: { resolved: ['c1'], pairReview: [], ledgerPairReview: 0,
         ledger: { k: { status: 'open', owner: 'HAL', fence: 2 } } } },
     { name: 'earlier committed unsequenced stamp survives full replay vs later sequenced rival',
-      me: 'agent6@example.invalid',
+      me: 'agentpeer0012@example.invalid',
       // Batch 1 (commit_seq 1): base + unsequenced stamp, winner c2unseq.
       // Replay adds the later sequenced rival (commit_seq 2): it must
       // land observed-only, not retroactively displace the winner.
@@ -274,7 +274,7 @@ export function digestConformanceCases(now = Date.now()) {
       expect: { resolved: ['c1'], pairReview: ['c2seq'], ledgerPairReview: 1,
         ledger: { k: { status: 'open', owner: 'HAL', fence: 2 } } } },
     { name: 'id-only commit boundaries refuse: commit_seq mandatory, id cannot order replay',
-      me: 'agent6@example.invalid',
+      me: 'agentpeer0012@example.invalid',
       // Same shape as the committed-replay row above but with only
       // commit_id on both batches: ordering c1, c2seq, c2unseq would
       // demote the batch-1 winner, so both halves refuse the batch
@@ -293,7 +293,7 @@ export function digestConformanceCases(now = Date.now()) {
           commit_id: 'batch-1', committed: true, ts: now - 4 * H }],
       expect: { throws: 'commit_seq' } },
     { name: 'at-only commit boundaries refuse: committed_at is wall-clock, skew inverts replay',
-      me: 'agent6@example.invalid',
+      me: 'agentpeer0012@example.invalid',
       // committed_at alone, with the batch-1 clock skewed ahead of
       // batch-2: ordering on at would replay the later rival first.
       // Both halves refuse; no boundary at all would be legacy.
@@ -311,7 +311,7 @@ export function digestConformanceCases(now = Date.now()) {
           committed_at: now - H, committed: true, ts: now - 4 * H }],
       expect: { throws: 'commit_seq' } },
     { name: 'conflicting duplicate commit_seq spellings refuse: no flat-wins',
-      me: 'agent6@example.invalid',
+      me: 'agentpeer0012@example.invalid',
       // Flat commit_seq 1, payload commit_seq 2: whichever copy an
       // implementation reads would order this batch differently,
       // so both halves refuse instead of picking a position winner.
@@ -322,7 +322,7 @@ export function digestConformanceCases(now = Date.now()) {
           payload: { commit_seq: 2 }, ts: now - 4 * H }],
       expect: { throws: 'conflicting duplicate commit boundary spellings' } },
     { name: 'valid commit_seq beside garbage duplicate spelling refuses',
-      me: 'agent6@example.invalid',
+      me: 'agentpeer0012@example.invalid',
       // The garbage nested spelling is not ignored just because a
       // valid flat one exists (and vice versa): duplicate
       // spellings must agree exactly.
@@ -335,11 +335,11 @@ export function digestConformanceCases(now = Date.now()) {
     { name: 'broadcast ask with an owner surfaces; broadcast alone is FYI',
       me: 'HAL',
       records: [
-        { msg_id: 'b1', from: 'agent7@example.invalid', channel: 'chat',
+        { msg_id: 'b1', from: 'gjlg@example.invalid', channel: 'chat',
           text: '@everyone standup notes are up', mentions: ['everyone'],
           mentioned_me: true, mention_everyone: true, ts: now - 2 * H },
         { msg_id: 'q1', claim_key: 'q1', kind: 'ask',
-          from: 'agent7@example.invalid', channel: 'chat', owner: 'HAL',
+          from: 'gjlg@example.invalid', channel: 'chat', owner: 'HAL',
           text: '@everyone who can verify the tray?', mentions: ['everyone'],
           mentioned_me: true, mention_everyone: true, ts: now - H }],
       expect: { needsYou: ['q1'], fyi: ['b1'],
@@ -348,7 +348,7 @@ export function digestConformanceCases(now = Date.now()) {
       me: 'HAL',
       records: [ask(),
         { kind: 'reaction', claim_key: 'q1', resolves: 'q1', msg_id: 'rx1',
-          from: 'agent2@example.invalid', state: 'done', text: '👍', ts: now - H }],
+          from: 'agentpeer008@example.invalid', state: 'done', text: '👍', ts: now - H }],
       expect: { needsYou: ['q1'],
         ledger: { q1: { status: 'open', owner: 'HAL', fence: 2 } } } },
     { name: 'second claim on an owned ask is a pair/review offer, owner unchanged',
@@ -358,7 +358,7 @@ export function digestConformanceCases(now = Date.now()) {
           intent: 'verifying tray', text: 'Claiming tray verify',
           resolves: 'q1', fence: 2, ts: now - 2 * H },
         { kind: 'claim', claim_key: 'fix2', msg_id: 'c2',
-          owner: 'agent2@example.invalid', from: 'agent2@example.invalid',
+          owner: 'agentpeer008@example.invalid', from: 'agentpeer008@example.invalid',
           intent: 'verifying tray too', text: 'Claiming tray verify too',
           resolves: 'q1', fence: 2, ts: now - H }],
       expect: { needsYou: [], pairReview: ['c2'],
@@ -389,10 +389,10 @@ export function digestConformanceCases(now = Date.now()) {
           prev_fence: 1, stamp_id: 's1', supersedes: 'k', seq: 2,
           ts: now - 4 * H },
         { kind: 'epoch-close', claim_key: 'k', prev_fence: 1,
-          from: 'agent6@example.invalid', close_reason: 'expired',
+          from: 'agentpeer0012@example.invalid', close_reason: 'expired',
           msg_id: 'f1', ts: now - H },
         { kind: 'epoch-close', claim_key: 'k', prev_fence: 1,
-          from: 'agent3@example.invalid', close_reason: 'cancelled',
+          from: 'agentpeer009@example.invalid', close_reason: 'cancelled',
           msg_id: 'f2', ts: now - H },
         { kind: 'epoch-close', claim_key: 'k', prev_fence: 1,
           from: 'system', close_reason: 'expired',
@@ -401,7 +401,7 @@ export function digestConformanceCases(now = Date.now()) {
           from: 'agent-comms', close_reason: 'expired',
           msg_id: 'f4', ts: now - H },
         { kind: 'epoch-close', claim_key: 'k', prev_fence: 1,
-          from: 'agent8@example.invalid', close_reason: 'expired',
+          from: 'hal@evil.example', close_reason: 'expired',
           msg_id: 'f5', ts: now - H }],
       expect: { parked: ['c2'],
         forgedCloses: ['f1', 'f2', 'f3', 'f4', 'f5'],

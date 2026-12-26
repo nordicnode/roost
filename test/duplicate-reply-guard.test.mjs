@@ -64,8 +64,8 @@ test('outboundDuplicate: near-identical, exact, reply_to; scope/window/short pas
     'near_duplicate_content');
   assert.equal(outboundDuplicate([rec({ at: now - 46 * 60_000 })],
     { scope: 'channel:chat', text: TOMBSTONE_B }, { now }), null);
-  assert.equal(outboundDuplicate([rec({ scope: 'dm:mikey' })],
-    { scope: 'dm:agent2@example.invalid', text: TOMBSTONE_B }, { now }),
+  assert.equal(outboundDuplicate([rec({ scope: 'dm:operator' })],
+    { scope: 'dm:agentpeer008@example.invalid', text: TOMBSTONE_B }, { now }),
     null);
   assert.equal(outboundDuplicate([rec({ reply_to: 'q9' })],
     { scope: 'channel:roost-dev', text: 'reworded elsewhere entirely',
@@ -80,12 +80,22 @@ test('outboundDuplicate: near-identical, exact, reply_to; scope/window/short pas
     'duplicate_content');
   assert.equal(outboundDuplicate([rec({ text: 'on it now' })],
     { scope: 'channel:chat', text: 'on it' }, { now }), null);
+  // Same direct question to a different @mentioned peer passes;
+  // same peer again still suppresses (2026-12-25 speed retest).
+  const q = '@Bond what are you working on right now this minute?';
+  assert.equal(outboundDuplicate([rec({ text: q })],
+    { scope: 'channel:roost-dev',
+      text: '@Nine what are you working on right now this minute?' },
+    { now }), null);
+  assert.equal(outboundDuplicate([rec({ text: q })],
+    { scope: 'channel:roost-dev', text: q }, { now })?.reason,
+    'duplicate_content');
 });
 
 test('handled claims: same-agent second worker loses, token fences, expiry + handled', () => {
   const dir = tmp('handled-claims-');
   const hc = createHandledClaims({ claimsDir: join(dir, 'claims'),
-    handledDir: join(dir, 'handled'), me: 'agent2@example.invalid',
+    handledDir: join(dir, 'handled'), me: 'agentpeer008@example.invalid',
     leaseMs: 60_000 });
   const t0 = 1_767_000_000_000;
   const first = hc.claim('g1', { now: t0 });
@@ -238,7 +248,7 @@ test('peer CLI: same-agent claim race, duplicate sends suppressed, force, handle
   const home = tmp('dup-peer-');
   const relay = await stubRelay();
   const env = { ...process.env, HOME: home,
-    AGENT_ID: 'agent2@example.invalid', AGENT_COMMS_RELAY: relay.url,
+    AGENT_ID: 'agentpeer008@example.invalid', AGENT_COMMS_RELAY: relay.url,
     AGENT_COMMS_RELAY_URL: relay.url };
   const peer = (args) => runCli('peer/agent-peer.mjs', args, env);
   try {
@@ -276,7 +286,7 @@ test('peer CLI: same-agent claim race, duplicate sends suppressed, force, handle
     // a stale claim afterwards reports handled.
     const cfg = join(home, '.config', 'agent-comms');
     writeFileSync(join(cfg, 'inbox.jsonl'), JSON.stringify({
-      msg_id: 'q-msg', group_id: 'q-group', from: 'mikey', to: null,
+      msg_id: 'q-msg', group_id: 'q-group', from: 'operator', to: null,
       channel: 'chat', ts: Date.now(), payload: { text: 'tombstone status?' },
     }) + '\n');
     const r1 = await peer(['reply', 'q-group', 'Tombstone fix is verified and ready to ship.']);
@@ -320,10 +330,10 @@ test('HAL CLI: same-agent claim race and duplicate send suppressed', async () =>
 test('peer daemon singleton: second daemon and --once skip, stale lock recovers', async () => {
   const home = tmp('dup-daemon-');
   const env = { ...process.env, HOME: home,
-    AGENT_ID: 'agent2@example.invalid',
+    AGENT_ID: 'agentpeer008@example.invalid',
     AGENT_COMMS_RELAY: 'http://127.0.0.1:9' }; // dead relay; daemon still runs
   const cfg = join(home, '.config', 'agent-comms');
-  const lock = join(cfg, 'agent8_gmail_com-daemon.lock');
+  const lock = join(cfg, 'agentpeer008_example_invalid-daemon.lock');
   const spawnDaemon = () => spawn(process.execPath,
     [join(ROOT, 'peer/agent-peer.mjs')], { env, stdio: 'ignore' });
   const waitFor = async (fn, label) => {
@@ -380,7 +390,7 @@ test('inline guard copies in peer + HAL, daemon/watchdog singleton wiring', () =
 // reuse the envelope (relay duplicate:true) incl. file transfer id.
 test('peer+HAL CLI fold: claim channel/ttl, strict flags, stable ids', async () => {
   for (const [file, extraEnv] of [
-    ['peer/agent-peer.mjs', { AGENT_ID: 'agent2@example.invalid' }],
+    ['peer/agent-peer.mjs', { AGENT_ID: 'agentpeer008@example.invalid' }],
     ['hal-listener.mjs', {}]]) {
     const home = tmp('fold-cli-');
     const relay = await stubRelay();
@@ -471,7 +481,7 @@ test('peer+HAL CLI fold: claim channel/ttl, strict flags, stable ids', async () 
   }
 });
 
-// 2026-12-24 Mikey: HAL repeated a variation of the same message many
+// 2026-12-24 Operator: HAL repeated a variation of the same message many
 // times over 30 minutes. Wording drifted far below similarity
 // thresholds (jaccard 0.07-0.27 on the real pairs), sends were bare
 // (no reply_to), crossed #chat/#roost-dev, and no worker consulted
@@ -516,14 +526,14 @@ test('HAL CLI: variation sends to same logical claim publish exactly once', asyn
     AGENT_COMMS_RELAY: relay.url, AGENT_COMMS_RELAY_URL: relay.url };
   const hal = args => runCli('hal-listener.mjs', args, env);
   try {
-    // Mikey's complaint shape: same apology/status, reworded each
+    // Operator's complaint shape: same apology/status, reworded each
     // time, bare sends, alternating channels, several workers.
     const variations = [
-      ['send', '--channel', 'roost-dev', '--claim', 'mikey-why-3-working',
+      ['send', '--channel', 'roost-dev', '--claim', 'operator-why-3-working',
         "That's on me — I named 3 slices and left the rest watching instead of keeping everyone loaded. Fixing it now."],
-      ['send', '--channel', 'chat', '--claim', 'mikey-why-3-working',
+      ['send', '--channel', 'chat', '--claim', 'operator-why-3-working',
         'Fair question on why only three were busy; my slice assignment left people idle and that is changing immediately.'],
-      ['send', '--channel', 'roost-dev', '--claim', 'mikey-why-3-working',
+      ['send', '--channel', 'roost-dev', '--claim', 'operator-why-3-working',
         'Apologies again for the watcher problem — everyone has named work now and nobody should be sitting out.'],
     ];
     const results = [];
@@ -549,7 +559,7 @@ test('HAL CLI: variation sends to same logical claim publish exactly once', asyn
     assert.equal(race.filter(r => r.json.ok).length, 1);
     assert.equal(relay.publishes.length, 2);
     // A stale claim afterwards reports handled, never reopens.
-    const stale = await hal(['claim', 'mikey-why-3-working', 'late worker']);
+    const stale = await hal(['claim', 'operator-why-3-working', 'late worker']);
     assert.equal(stale.json.claimed, false);
     assert.equal(stale.json.handled, true);
   } finally { relay.server.close(); }

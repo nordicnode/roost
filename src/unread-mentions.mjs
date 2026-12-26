@@ -38,7 +38,7 @@
 //
 // Semantics:
 //   - `self` may be any unambiguous alias, full id/email, '@HAL',
-//     '@Mikey'. Ambiguous/unknown/everyone self never guesses: mention
+//     '@Operator'. Ambiguous/unknown/everyone self never guesses: mention
 //     counts are zero, identityKind/candidates say why, and unread
 //     counts still compute with only `mine:true` treated as own.
 //   - Own messages (mine:true, or `from` resolving to self) never

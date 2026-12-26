@@ -1,5 +1,5 @@
 // Required conformance gate for digest + ledger + decision pins
-// (agent9, 2026-12-24). Built against digest eeaae670 and
+// (agentpeer009, 2026-12-24). Built against digest eeaae670 and
 // decision-pins 7bdef8a2. A fold is not landable unless green:
 //  1. export-surface smoke imports fail BY NAME (digest:
 //     tagsOf/MARKERS/BROADCAST_MENTIONS/ACK_STATES/buildDigest/
@@ -234,9 +234,9 @@ function runFixtureRows({ buildDigest, buildLedger }, fixture) {
 // checked against a ledger with known source authors.
 const AUTH_LEDGER = [
   { kind: 'msg', msg_id: 'auth-hal', from: 'HAL' },
-  { kind: 'msg', msg_id: 'auth-0012', from: 'agent6@example.invalid' },
+  { kind: 'msg', msg_id: 'auth-0012', from: 'agentpeer0012@example.invalid' },
   { kind: 'msg', msg_id: 'auth-dup', from: 'HAL' },
-  { kind: 'msg', msg_id: 'auth-dup', from: 'agent6@example.invalid' },
+  { kind: 'msg', msg_id: 'auth-dup', from: 'agentpeer0012@example.invalid' },
   { kind: 'msg', msg_id: 'auth-anon' },
   { kind: 'decision', id: 'auth-pin-src', from: 'HAL' },
   { kind: 'msg', msg_id: 'auth-dual-author', from: 'HAL', author: 'attacker' },
@@ -302,7 +302,7 @@ function runAuthorshipRows(pins) {
         let flips = 0;
         const r = pins.makePin({ slug: 'flip', call: 'c', source_msg_id: 'auth-hal',
           source_author: 'HAL', pinned_by: 'gate',
-          get decided_by() { return ++flips === 1 ? 'HAL' : 'Mikey'; } });
+          get decided_by() { return ++flips === 1 ? 'HAL' : 'Operator'; } });
         if (r.ok && r.pin.decided_by !== 'HAL') throw fail('CONFORMANCE_ROW_FAILED',
           'authorship "getter flip": stored decider was never checked');
       } else if (row.special === 'padded-identity') {

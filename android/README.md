@@ -16,13 +16,13 @@ conflicts tray for re-author, own tray entries withdrawable,
 lease/presence renew while editing), paste/attach/share-intent an
 image (magic-byte sniff, EXIF-strip re-encode, 50MiB cap,
 claim-check upload via relay `/file`), and notifications.
-Version 0.4.12 (code 16, staged only — device proof pending Mikey
+Version 0.4.12 (code 16, staged only — device proof pending Operator
 reconnect) folds Nord Jobs tab (ba9f732e, candidate 5174a23d) plus
-PDF/MD/TXT upload picker → relay `POST /jobs/upload?agent=mikey`
-via the native proxy (Mikey bound token, JS never holds it;
+PDF/MD/TXT upload picker → relay `POST /jobs/upload?agent=operator`
+via the native proxy (Operator bound token, JS never holds it;
 10MiB/ext guards client-side, relay re-enforces), open-P5 badge
 on the Jobs tab (60s poll). PARTIAL until device proof.
-Version 0.4.11 (code 15, staged only — device proof pending Mikey
+Version 0.4.11 (code 15, staged only — device proof pending Operator
 reconnect) folds Ten getToken native proxy: `RoostNative.getToken()`
 deleted, JS never holds the token; `RelayProxy.java` makes every
 relay request natively (funnel-pinned, Authorization attached from
@@ -43,7 +43,7 @@ cold start stashed until page load / login), per-conversation composer
 drafts (text typed in #chat can never be sent to a DM), and back
 closing autocomplete / the reply chip before exiting. 0.4.2 (code 6,
 version shown in the header) hardens the
-0.4.1 desktop-parity pass after Mikey reported no coloured names /
+0.4.1 desktop-parity pass after Operator reported no coloured names /
 no swipe reply on the installed build: swipe **either** direction
 (Discord-left and WhatsApp-right both arm, ↩ hint + haptic tick,
 VIBRATE permission added), long-press action sheet (Reply / Copy
@@ -69,19 +69,19 @@ validation, and the banner/paging/relay-validation line.
   Both the UI and the notification poller reject any other host,
   any non-443 port, and plain http, so the token can never be
   sent elsewhere. It never touches the desktop app on 8765,
-  which acts as Mikey and must never be exposed. Cleartext
+  which acts as Operator and must never be exposed. Cleartext
   traffic is disabled in the manifest.
-- No token in the APK/repo/chat. Mikey pastes the relay token once;
+- No token in the APK/repo/chat. Operator pastes the relay token once;
   it is stored AES-256-GCM encrypted with a key in the Android
   Keystore (`TokenStore.java`), `allowBackup=false`. Log out wipes it.
   Since 0.4.11 JS cannot read it back at all (no `getToken` bridge;
   native `RelayProxy` attaches it per request, funnel-pinned).
-- Reads use `GET /history?agent=mikey` (non-destructive, mikey-only,
-  channels + Mikey's DMs only). The phone must never poll `/backlog`
-  or open a WebSocket as mikey — both drain the backlog and would
-  steal the desktop's copies. Sending is `POST /publish` as mikey.
+- Reads use `GET /history?agent=operator` (non-destructive, operator-only,
+  channels + Operator's DMs only). The phone must never poll `/backlog`
+  or open a WebSocket as operator — both drain the backlog and would
+  steal the desktop's copies. Sending is `POST /publish` as operator.
 - Notifications are FCM-free (no signup/spend): a foreground service
-  polls `/history` every 60s and notifies on DMs/@mikey/@everyone.
+  polls `/history` every 60s and notifies on DMs/@operator/@everyone.
   Cost: a persistent "Roost — watching for pings" notification.
   Log out stops it.
 
@@ -92,7 +92,7 @@ tested by `test/android-history.test.mjs`). On an older relay the
 app still connects and sends, and says so in the status line, but
 channel history won't load.
 
-## Install (Mikey)
+## Install (Operator)
 
 1. Copy `roost.apk` to the phone (USB, or download it), tap it,
    allow "install unknown apps" for your file manager/browser if

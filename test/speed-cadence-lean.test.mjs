@@ -66,7 +66,7 @@ test('HAL behavioral: observe flush <=1s lean, claim-first context lean, seen im
     // timer (well under the old 4s; assert inside 1.5s with slack).
     const t0 = Date.now();
     const r = await hal.processMessages(
-      [msg('o1', 'agent2@example.invalid', 'plain chatter one')]);
+      [msg('o1', 'agentpeer008@example.invalid', 'plain chatter one')]);
     assert.equal(r.wake_buffered, 1);
     assert.equal(wakeLines().length, 0);
     while (!wakeLines().length && Date.now() - t0 < 3000) await sleep(25);
@@ -80,10 +80,10 @@ test('HAL behavioral: observe flush <=1s lean, claim-first context lean, seen im
     assert.equal('address_basis' in obs, false);
     assert.equal(obs.address_reason, 'room'); // canonical field kept
 
-    // Claim-first (Mikey room post): immediate wake, lean context
+    // Claim-first (Operator room post): immediate wake, lean context
     // antecedent {from,text} only, seen ack posted in the same drain.
     heartbeats.length = 0;
-    await hal.processMessages([msg('k1', 'mikey', 'status please')]);
+    await hal.processMessages([msg('k1', 'operator', 'status please')]);
     const act = wakeLines().at(-1);
     assert.equal(act.msg_id, 'k1');
     assert.equal(act.wake_action, 'claim-first');
@@ -99,7 +99,7 @@ test('HAL behavioral: observe flush <=1s lean, claim-first context lean, seen im
 });
 
 test('label honesty: every HAL/peer heartbeat sends client local', () => {
-  // Mikey 18:47: some still show hosted. Root: bare heartbeats omitted
+  // Operator 18:47: some still show hosted. Root: bare heartbeats omitted
   // client, relay kept sticky prev (HAL hosted, peers null).
   assert.equal(halSrc.match(/agent: ME, client: 'local'/g).length, 3);
   assert.equal(peer.match(/agent: ME, client: 'local'/g).length, 3);

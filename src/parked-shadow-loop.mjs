@@ -4,7 +4,7 @@
 // read-only wake/backlog snapshot), classifies, drafts a reply *plan*,
 // measures discovery->shadow-ready latency, and exercises handoff
 // summary generation + successor verification. It cannot post, ack,
-// claim, or answer Mikey/peers: every live action refuses, and live
+// claim, or answer Operator/peers: every live action refuses, and live
 // transfer is gated on identity + ack-cursor (see liveGateStatus).
 // A shadow draft is a plan ({action:'would-reply', channel, claimKey}),
 // never reply text — answering from shadow is exactly what is refused.

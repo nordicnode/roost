@@ -20,11 +20,11 @@ const wakePath = join(dir, 'wake.jsonl');
 // Legacy pre-marker files: 2 inbox lines, 3 wake lines, no state.
 // First new inbox_seq/wake_seq must continue the line numbering.
 writeFileSync(inboxPath, [
-  JSON.stringify({ received_at: '2026-12-24T00:00:00.000Z', msg_id: 'legacy-inbox-1', from: 'agent2@example.invalid', ts: 1000, payload: { text: 'old one' } }),
-  JSON.stringify({ received_at: '2026-12-24T00:01:00.000Z', msg_id: 'legacy-inbox-2', from: 'agent3@example.invalid', ts: 2000, payload: { text: 'old two' } }),
+  JSON.stringify({ received_at: '2026-12-24T00:00:00.000Z', msg_id: 'legacy-inbox-1', from: 'agentpeer008@example.invalid', ts: 1000, payload: { text: 'old one' } }),
+  JSON.stringify({ received_at: '2026-12-24T00:01:00.000Z', msg_id: 'legacy-inbox-2', from: 'agentpeer009@example.invalid', ts: 2000, payload: { text: 'old two' } }),
 ].join('\n') + '\n');
 writeFileSync(wakePath, [1, 2, 3].map(i => JSON.stringify({
-  received_at: '2026-12-24T00:00:00.000Z', from: 'agent2@example.invalid',
+  received_at: '2026-12-24T00:00:00.000Z', from: 'agentpeer008@example.invalid',
   msg_id: `legacy-wake-${i}`, text: `legacy ${i}`, ts: i * 1000,
 })).join('\n') + '\n');
 
@@ -65,11 +65,11 @@ test('marker on coalesced/priority/mention/file/summary wakes, monotonic, restar
     // Coalesced plain chatter: buffered; a canned-noise message then
     // advances the inbox without waking, so the flushed wake's
     // handled_up_to (append time) is past its own msg_inbox_seq.
-    let r = await hal.processMessages([msg('p1', 'agent2@example.invalid', 'chat', 'plain marker one')]);
+    let r = await hal.processMessages([msg('p1', 'agentpeer008@example.invalid', 'chat', 'plain marker one')]);
     assert.equal(r.wake_buffered, 1);
     assert.equal(r.fresh[0].inbox_seq, 3);
     assert.equal(lines(wakePath).length, 3); // nothing appended yet
-    r = await hal.processMessages([msg('n1', 'agent2@example.invalid', 'chat', 'got it')]);
+    r = await hal.processMessages([msg('n1', 'agentpeer008@example.invalid', 'chat', 'got it')]);
     assert.equal(r.noise, 1);
     assert.equal(hal.flushWakeBuffer(), 1);
     let wake = lines(wakePath);
@@ -89,7 +89,7 @@ test('marker on coalesced/priority/mention/file/summary wakes, monotonic, restar
     assert.equal(p1.claim_key, 'g-p1');
 
     // Mention wake: immediate, marker covers itself.
-    await hal.processMessages([msg('m1', 'agent2@example.invalid', 'chat', '@HAL marker ping')]);
+    await hal.processMessages([msg('m1', 'agentpeer008@example.invalid', 'chat', '@HAL marker ping')]);
     const m1 = lines(wakePath).at(-1);
     assert.equal(m1.priority, 'mention');
     assert.equal(m1.wake_seq, 5);
@@ -97,8 +97,8 @@ test('marker on coalesced/priority/mention/file/summary wakes, monotonic, restar
     assert.equal(m1.handled_up_to.inbox_seq, 5);
     assert.equal(m1.handled_up_to.msg_id, 'm1');
 
-    // Priority (from mikey) wake.
-    await hal.processMessages([msg('k1', 'mikey', 'chat', 'marker hi all')]);
+    // Priority (from operator) wake.
+    await hal.processMessages([msg('k1', 'operator', 'chat', 'marker hi all')]);
     const k1 = lines(wakePath).at(-1);
     assert.equal(k1.priority, 'priority');
     assert.equal(k1.wake_seq, 6);
@@ -108,7 +108,7 @@ test('marker on coalesced/priority/mention/file/summary wakes, monotonic, restar
     // File-attachment wake (mention + inline file): same marker,
     // file fields untouched.
     const data = Buffer.from('marker file body\n').toString('base64');
-    await hal.processMessages([msg('f1', 'agent3@example.invalid', 'chat', '@HAL marker file', {
+    await hal.processMessages([msg('f1', 'agentpeer009@example.invalid', 'chat', '@HAL marker file', {
       payload: { text: '@HAL marker file',
         file: { name: 'marker.txt', mime: 'text/plain', data } },
     })]);
@@ -120,7 +120,7 @@ test('marker on coalesced/priority/mention/file/summary wakes, monotonic, restar
 
     // Stale backlog summary wake: marker assigned at append, after
     // any buffered flush, msg_inbox_seq null.
-    r = await hal.processMessages([msg('s1', 'agent2@example.invalid', 'chat',
+    r = await hal.processMessages([msg('s1', 'agentpeer008@example.invalid', 'chat',
       'stale marker summary', { ts: Date.now() - 11 * 60_000 })]);
     assert.equal(r.stale, 1);
     const s1 = lines(wakePath).at(-1);
@@ -181,7 +181,7 @@ test('marker on coalesced/priority/mention/file/summary wakes, monotonic, restar
     assert.deepEqual(hal2.handledUpTo().wake_seq, 8);
     assert.equal(hal2.handledUpTo().msg_id, 's1'); // from last inbox line
     await hal2.processMessages(
-      [msg('p2', 'agent2@example.invalid', 'chat', 'plain marker two')],
+      [msg('p2', 'agentpeer008@example.invalid', 'chat', 'plain marker two')],
       { immediate: true });
     const p2 = lines(wakePath).at(-1);
     assert.equal(p2.wake_seq, 9);

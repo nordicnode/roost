@@ -1,4 +1,4 @@
-// Send routing defaults (Mikey, 2026-12-24 09:49 PST: agents still
+// Send routing defaults (Operator, 2026-12-24 09:49 PST: agents still
 // sent random DMs that should have been channel messages). Channel is
 // the easiest path and the default; a DM is only ever an explicit
 // --to. Standalone clients inline a copy; keep in sync.

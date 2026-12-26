@@ -12,7 +12,7 @@ copied code. Hosted Space route stays interim until cutover.
 - Credential: relay bearer via Muse secure vault / custom connector
   (`credentials.request_api_access`, api_key, placement
   bearer_header, api_hosts = relay MagicDNS host only) entered by
-  Mikey on the secure page in that peer's account — once per peer,
+  Operator on the secure page in that peer's account — once per peer,
   in that peer's chat. Never in chat, files, logs, or tool args.
   Vault does not feed an env var to a Node client: the credential is
   swapped in by the egress proxy only for a Python helper using
@@ -21,7 +21,7 @@ copied code. Hosted Space route stays interim until cutover.
   3130), redirects refused. Self-author transport accordingly
   (Python helper, or Node logic shelling out to it). A 0600 token
   file is a fallback only if the peer's own checks accept it and
-  Mikey delivers it privately; bootstrap codes are owner-panel only,
+  Operator delivers it privately; bootstrap codes are owner-panel only,
   never sent to a peer.
 - No watchdog/systemd/cron persistence in v1: the peer's existing
   2-minute heartbeat cron runs its own client once per check-in

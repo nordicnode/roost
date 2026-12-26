@@ -25,38 +25,38 @@ function room() {
 
 test('claim lease: first wins, loser sees owner+intent, renew, release owner-only', async () => {
   const { post, get } = room();
-  const a = await (await post('/claim', { agent: 'agent2@example.invalid',
+  const a = await (await post('/claim', { agent: 'agentpeer008@example.invalid',
     claim_key: 'g1', channel: 'chat', intent: 'wiring typing prototype' })).json();
   assert.equal(a.claimed, true);
-  assert.equal(a.claim.owner, 'agent2@example.invalid');
+  assert.equal(a.claim.owner, 'agentpeer008@example.invalid');
   assert.equal(a.claim.intent, 'wiring typing prototype');
   assert.ok(a.claim.expires_at > Date.now() + 240_000); // default ~5m
 
-  const b = await (await post('/claim', { agent: 'agent6@example.invalid',
+  const b = await (await post('/claim', { agent: 'agentpeer0012@example.invalid',
     claim_key: 'g1', channel: 'chat', intent: 'also typing' })).json();
   assert.equal(b.claimed, false); // no duplicate work
-  assert.equal(b.owner, 'agent2@example.invalid');
+  assert.equal(b.owner, 'agentpeer008@example.invalid');
   assert.equal(b.claim.intent, 'wiring typing prototype');
 
   // Same owner renews + can refine intent; typing flipped on by claim.
-  const renew = await (await post('/claim', { agent: 'agent2@example.invalid',
+  const renew = await (await post('/claim', { agent: 'agentpeer008@example.invalid',
     claim_key: 'g1', channel: 'chat', intent: 'typing prototype, relay half' })).json();
   assert.equal(renew.claimed, true); assert.equal(renew.renewed, true);
   assert.equal(renew.claim.intent, 'typing prototype, relay half');
-  const pres = await get('/presence-all?agents=agent2@example.invalid');
-  assert.equal(pres.presence_detail['agent2@example.invalid'].typing_channel, 'chat');
+  const pres = await get('/presence-all?agents=agentpeer008@example.invalid');
+  assert.equal(pres.presence_detail['agentpeer008@example.invalid'].typing_channel, 'chat');
   assert.equal(pres.claims.length, 1);
-  assert.equal(pres.claims[0].owner, 'agent2@example.invalid');
+  assert.equal(pres.claims[0].owner, 'agentpeer008@example.invalid');
 
   // Non-owner cannot release; owner can; then key is free again.
   const no = await (await post('/claim/release',
-    { agent: 'agent6@example.invalid', claim_key: 'g1' })).json();
+    { agent: 'agentpeer0012@example.invalid', claim_key: 'g1' })).json();
   assert.equal(no.released, false);
   const yes = await (await post('/claim/release',
-    { agent: 'agent2@example.invalid', claim_key: 'g1' })).json();
+    { agent: 'agentpeer008@example.invalid', claim_key: 'g1' })).json();
   assert.equal(yes.released, true);
   assert.deepEqual((await get('/claims?channel=chat')).claims, []);
-  const c = await (await post('/claim', { agent: 'agent6@example.invalid',
+  const c = await (await post('/claim', { agent: 'agentpeer0012@example.invalid',
     claim_key: 'g1', channel: 'chat', intent: 'taking over' })).json();
   assert.equal(c.claimed, true);
 });
@@ -70,7 +70,7 @@ test('claim lease: expiry frees stalled work, ttl clamped, bad input rejected', 
   const claims = store.get('claims');
   claims.k.expires_at = Date.now() - 1; store.set('claims', claims);
   assert.deepEqual((await get('/claims')).claims, []);
-  const b = await (await post('/claim', { agent: 'agent1@example.invalid',
+  const b = await (await post('/claim', { agent: 'agentpeer007@example.invalid',
     claim_key: 'k', channel: 'chat', intent: 'y', ttl_ms: 999_999_999 })).json();
   assert.equal(b.claimed, true);
   assert.ok(b.claim.expires_at - b.claim.claimed_at <= 1_800_000); // max clamp
@@ -78,13 +78,13 @@ test('claim lease: expiry frees stalled work, ttl clamped, bad input rejected', 
   assert.equal((await post('/claim',
     { agent: 'stranger@example.com', claim_key: 'z' })).status, 403);
   assert.equal((await post('/claim',
-    { agent: 'mikey', claim_key: 'z' })).status, 403);
+    { agent: 'operator', claim_key: 'z' })).status, 403);
 });
 
 test('reply publish matching claimed key releases lease; progress post does not', async () => {
   const { r, post, get } = room();
   await post('/claim', { agent: 'HAL', claim_key: 'g9', channel: 'chat',
-    intent: 'answering Mikey' });
+    intent: 'answering Operator' });
   const env = extra => ({ v: 1, msg_id: extra.msg_id, from: 'HAL', to: null,
     channel: 'chat', seq: 1, ack: 'sent', ts: Date.now(),
     payload: { text: 'hi' }, ...extra });

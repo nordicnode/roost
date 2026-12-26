@@ -1,7 +1,7 @@
 // Mention-matrix + processed-wake friction fixes:
-// - Mikey in a channel mentioning only other people is normal,
+// - Operator in a channel mentioning only other people is normal,
 //   coalesced chatter for a non-mentioned recipient (wake to:null).
-// - Mikey with no mention, @everyone, @me, and DMs stay
+// - Operator with no mention, @everyone, @me, and DMs stay
 //   priority/mention and append immediately.
 // - Every wake append (immediate, coalesced flush, stale summary)
 //   atomically rewrites processed-wake.json {processed_lines,
@@ -71,7 +71,7 @@ const halProcessed = join(halDir, 'processed-wake.json');
 // Legacy wake file (2 lines) with the marker already ahead at 5:
 // the next append must continue from 5, never reset to the line count.
 writeFileSync(halWake, [1, 2].map(i => JSON.stringify({
-  received_at: '2026-12-24T00:00:00.000Z', from: 'agent2@example.invalid',
+  received_at: '2026-12-24T00:00:00.000Z', from: 'agentpeer008@example.invalid',
   msg_id: `legacy-${i}`, text: `legacy ${i}`, ts: i * 1000 })).join('\n') + '\n');
 writeFileSync(halProcessed, JSON.stringify(
   { processed_lines: 5, updated_at: '2026-12-24T00:00:00.000Z' }) + '\n');
@@ -102,14 +102,14 @@ test('HAL mention matrix + processed-wake on coalesced/immediate/summary', async
       msg_id: id, group_id: 'g-' + id, from, to: 'HAL', channel,
       ts: Date.now(), payload: { text }, ...extra });
 
-    // Mikey mentioning only others (text, then metadata-only): normal,
+    // Operator mentioning only others (text, then metadata-only): normal,
     // buffered/coalesced, no wake append and no marker write yet.
     let r = await hal.processMessages(
-      [msg('o1', 'mikey', 'chat', '@009 @0010 can you two look at this')]);
+      [msg('o1', 'operator', 'chat', '@009 @0010 can you two look at this')]);
     assert.equal(r.wake_buffered, 1);
-    r = await hal.processMessages([msg('o2', 'mikey', 'roost-dev',
+    r = await hal.processMessages([msg('o2', 'operator', 'roost-dev',
       'metadata ping for someone else',
-      { mentions: ['agent3@example.invalid'], mention_everyone: false })]);
+      { mentions: ['agentpeer009@example.invalid'], mention_everyone: false })]);
     assert.equal(r.wake_buffered, 1);
     assert.equal(lines(halWake).length, 2);
     assert.equal(marker(halProcessed).processed_lines, 5);
@@ -119,30 +119,30 @@ test('HAL mention matrix + processed-wake on coalesced/immediate/summary', async
       l.mentioned_me]), [['o1', 'normal', null, false],
       ['o2', 'normal', null, false]]);
     assert.deepEqual(wake[2].mentions,
-      ['agent3@example.invalid', 'agent4@example.invalid']);
+      ['agentpeer009@example.invalid', 'agentpeer0010@example.invalid']);
     assert.equal(wake[2].channel, 'chat');
     assertMarker(halProcessed, 7); // 5 + 2 coalesced lines, not reset to 4
 
-    // Mikey, no mention: priority, immediate.
-    await hal.processMessages([msg('k1', 'mikey', 'chat', 'hi all, no ping')]);
+    // Operator, no mention: priority, immediate.
+    await hal.processMessages([msg('k1', 'operator', 'chat', 'hi all, no ping')]);
     assert.equal(lines(halWake).at(-1).priority, 'priority');
     assert.equal(lines(halWake).at(-1).to, null);
     assertMarker(halProcessed, 8);
 
-    // Mikey @everyone and @me (+others): mention, immediate.
-    await hal.processMessages([msg('k2', 'mikey', 'chat', '@everyone standup')]);
+    // Operator @everyone and @me (+others): mention, immediate.
+    await hal.processMessages([msg('k2', 'operator', 'chat', '@everyone standup')]);
     let last = lines(halWake).at(-1);
     assert.deepEqual([last.priority, last.mentioned_me, last.mention_everyone,
       last.to], ['mention', true, true, null]);
     assertMarker(halProcessed, 9);
-    await hal.processMessages([msg('k3', 'mikey', 'chat', '@HAL @009 take this')]);
+    await hal.processMessages([msg('k3', 'operator', 'chat', '@HAL @009 take this')]);
     last = lines(halWake).at(-1);
     assert.deepEqual([last.priority, last.mentioned_me, last.to],
       ['mention', true, null]);
     assertMarker(halProcessed, 10);
 
-    // Mikey DM: priority, recipient preserved, no channel.
-    await hal.processMessages([msg('k4', 'mikey', null, 'dm for you')]);
+    // Operator DM: priority, recipient preserved, no channel.
+    await hal.processMessages([msg('k4', 'operator', null, 'dm for you')]);
     last = lines(halWake).at(-1);
     assert.deepEqual([last.priority, last.to, last.channel],
       ['priority', 'HAL', null]);
@@ -151,10 +151,10 @@ test('HAL mention matrix + processed-wake on coalesced/immediate/summary', async
     // Plain peer chatter coalesces; a following peer DM flushes it
     // first (order preserved) and appends immediately.
     r = await hal.processMessages(
-      [msg('p1', 'agent2@example.invalid', 'chat', 'plain chatter')]);
+      [msg('p1', 'agentpeer008@example.invalid', 'chat', 'plain chatter')]);
     assert.equal(r.wake_buffered, 1);
     await hal.processMessages(
-      [msg('p2', 'agent2@example.invalid', null, 'peer dm')]);
+      [msg('p2', 'agentpeer008@example.invalid', null, 'peer dm')]);
     wake = lines(halWake);
     assert.deepEqual(wake.slice(-2).map(l => [l.msg_id, l.priority, l.to]),
       [['p1', 'normal', null], ['p2', 'priority', 'HAL']]);
@@ -165,7 +165,7 @@ test('HAL mention matrix + processed-wake on coalesced/immediate/summary', async
       ['k1', 'k2', 'k3', 'k4', 'p2']);
 
     // Stale backlog summary wake also advances the marker.
-    r = await hal.processMessages([msg('s1', 'agent2@example.invalid',
+    r = await hal.processMessages([msg('s1', 'agentpeer008@example.invalid',
       'chat', 'stale summary please', { ts: Date.now() - 11 * 60_000 })]);
     assert.equal(r.stale, 1);
     assert.equal(lines(halWake).at(-1).summary, true);
@@ -174,7 +174,7 @@ test('HAL mention matrix + processed-wake on coalesced/immediate/summary', async
     // Stale ping is silent too (2026-12-24 duplicate variations):
     // summary only with do_not_reply, never a per-message wake a
     // worker answers hours later.
-    r = await hal.processMessages([msg('s2', 'mikey', 'chat',
+    r = await hal.processMessages([msg('s2', 'operator', 'chat',
       '@HAL stale ping please answer', { ts: Date.now() - 30 * 60_000,
         mentions: ['HAL'], mention_everyone: false })]);
     assert.equal(r.stale, 1); assert.equal(r.wake, 0);
@@ -187,7 +187,7 @@ test('HAL mention matrix + processed-wake on coalesced/immediate/summary', async
     // Restart: marker (15) is ahead of the wake file (12 lines);
     // the next append continues at 16, never resets lower.
     const hal2 = await import('../hal-listener.mjs?restart=mention-processed');
-    await hal2.processMessages([msg('k5', 'mikey', 'chat', 'after restart')]);
+    await hal2.processMessages([msg('k5', 'operator', 'chat', 'after restart')]);
     assert.equal(lines(halWake).at(-1).msg_id, 'k5');
     assertMarker(halProcessed, 16);
   } finally { halStub.close(); }
@@ -216,18 +216,18 @@ test('peer --once mention matrix + canonical processed-wake, restart-safe', asyn
   mkdirSync(cfg, { recursive: true });
   mkdirSync(dirname(processedPath), { recursive: true });
   writeFileSync(wakePath, [1, 2, 3].map(i => JSON.stringify(
-    { msg_id: `legacy-${i}`, from: 'mikey', text: `legacy ${i}` }))
+    { msg_id: `legacy-${i}`, from: 'operator', text: `legacy ${i}` }))
     .join('\n') + '\n');
   writeFileSync(processedPath, JSON.stringify(
     { processed_lines: 10, updated_at: '2026-12-24T00:00:00.000Z' }) + '\n');
   const relay = await peerStub();
   const env = { ...process.env, HOME: home,
-    AGENT_ID: 'agent2@example.invalid',
+    AGENT_ID: 'agentpeer008@example.invalid',
     AGENT_COMMS_RELAY: relay.url, AGENT_COMMS_RELAY_URL: relay.url };
   delete env.AGENT_COMMS_PROCESSED_WAKE;
   const msg = (id, from, channel, text, extra = {}) => ({
     msg_id: id, group_id: 'g-' + id, from,
-    to: channel ? 'agent2@example.invalid' : 'agent2@example.invalid',
+    to: channel ? 'agentpeer008@example.invalid' : 'agentpeer008@example.invalid',
     channel, ts: Date.now(), payload: { text }, ...extra });
   const once = async batch => {
     relay.batches.push(batch);
@@ -243,13 +243,13 @@ test('peer --once mention matrix + canonical processed-wake, restart-safe', asyn
 
     const cases = [
       // [message, priority, to, processed after]
-      [msg('o1', 'mikey', 'chat', '@009 @0010 look please'),
-        'normal', null, 11], // others-only: normal even from Mikey
-      [msg('k1', 'mikey', 'chat', 'hi all, no ping'), 'priority', null, 12],
-      [msg('k2', 'mikey', 'chat', '@everyone standup'), 'mention', null, 13],
-      [msg('k3', 'mikey', 'chat', '@008 take this'), 'mention', null, 14],
-      [msg('k4', 'mikey', null, 'dm for you'),
-        'priority', 'agent2@example.invalid', 15],
+      [msg('o1', 'operator', 'chat', '@009 @0010 look please'),
+        'normal', null, 11], // others-only: normal even from Operator
+      [msg('k1', 'operator', 'chat', 'hi all, no ping'), 'priority', null, 12],
+      [msg('k2', 'operator', 'chat', '@everyone standup'), 'mention', null, 13],
+      [msg('k3', 'operator', 'chat', '@008 take this'), 'mention', null, 14],
+      [msg('k4', 'operator', null, 'dm for you'),
+        'priority', 'agentpeer008@example.invalid', 15],
     ];
     for (const [m, priority, to, processed] of cases) {
       await once([m]); // --once flushes, but the label is the matrix
@@ -259,11 +259,11 @@ test('peer --once mention matrix + canonical processed-wake, restart-safe', asyn
       assertMarker(processedPath, processed); // restart each run, monotonic
     }
     assert.deepEqual(lines(wakePath)[3].mentions,
-      ['agent3@example.invalid', 'agent4@example.invalid']);
+      ['agentpeer009@example.invalid', 'agentpeer0010@example.invalid']);
     assert.equal(lines(wakePath)[3].mentioned_me, false);
 
     // Stale summary wake advances the marker too.
-    const r = await once([msg('s1', 'agent3@example.invalid', 'chat',
+    const r = await once([msg('s1', 'agentpeer009@example.invalid', 'chat',
       'stale peer summary', { ts: Date.now() - 11 * 60_000 })]);
     assert.equal(r.stale, 1);
     assert.equal(lines(wakePath).at(-1).summary, true);
@@ -271,14 +271,14 @@ test('peer --once mention matrix + canonical processed-wake, restart-safe', asyn
 
     // Corrupt marker: seed falls back to the wake-file line count (9).
     writeFileSync(processedPath, 'not json\n');
-    await once([msg('k5', 'mikey', 'chat', 'marker recovery')]);
+    await once([msg('k5', 'operator', 'chat', 'marker recovery')]);
     assert.equal(lines(wakePath).length, 10);
     assertMarker(processedPath, 10);
 
     // Explicit override wins and its directory is created; the
     // canonical marker is left alone.
     const custom = join(home, 'elsewhere', 'processed-wake.json');
-    relay.batches.push([msg('k6', 'mikey', 'chat', 'override path')]);
+    relay.batches.push([msg('k6', 'operator', 'chat', 'override path')]);
     await execFileP(process.execPath,
       [join(ROOT, 'peer/agent-peer.mjs'), '--once'],
       { env: { ...env, AGENT_COMMS_PROCESSED_WAKE: custom },
@@ -288,7 +288,7 @@ test('peer --once mention matrix + canonical processed-wake, restart-safe', asyn
   } finally { relay.server.close(); }
 });
 
-test('peer daemon coalesces Mikey others-only channel post', async () => {
+test('peer daemon coalesces Operator others-only channel post', async () => {
   const home = mkdtempSync(join(tmpdir(), 'mention-coalesce-peer-'));
   const wakePath = join(home, '.config', 'agent-comms', 'wake.jsonl');
   const processedPath = join(home, 'workspace', 'agent-comms',
@@ -297,7 +297,7 @@ test('peer daemon coalesces Mikey others-only channel post', async () => {
   // summary the backlog instead of coalescing the fresh post.
   mkdirSync(join(home, '.config', 'agent-comms'), { recursive: true });
   writeFileSync(join(home, '.config', 'agent-comms',
-    'agent8_gmail_com-state.json'),
+    'agentpeer008_example_invalid-state.json'),
     JSON.stringify({ seq: 0, initialized: true, seen: [], seenKeys: [] }));
   let served = false;
   const server = http.createServer(async (req, res) => {
@@ -307,8 +307,8 @@ test('peer daemon coalesces Mikey others-only channel post', async () => {
       if (!served) {
         served = true;
         return res.end(JSON.stringify({ messages: [{
-          msg_id: 'o1', group_id: 'g-o1', from: 'mikey',
-          to: 'agent2@example.invalid', channel: 'chat', ts: Date.now(),
+          msg_id: 'o1', group_id: 'g-o1', from: 'operator',
+          to: 'agentpeer008@example.invalid', channel: 'chat', ts: Date.now(),
           payload: { text: '@009 @0010 daemon coalesce check' } }] }));
       }
       await sleep(250); // throttle the long-poll re-issue loop
@@ -318,7 +318,7 @@ test('peer daemon coalesces Mikey others-only channel post', async () => {
   });
   await new Promise(r => server.listen(0, '127.0.0.1', r));
   const env = { ...process.env, HOME: home,
-    AGENT_ID: 'agent2@example.invalid',
+    AGENT_ID: 'agentpeer008@example.invalid',
     AGENT_COMMS_RELAY: `http://127.0.0.1:${server.address().port}`,
     AGENT_COMMS_RELAY_URL: `http://127.0.0.1:${server.address().port}`,
     AGENT_COMMS_COALESCE_MS: '600', AGENT_COMMS_COALESCE_MAX_MS: '1500' };

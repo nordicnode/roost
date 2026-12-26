@@ -1,8 +1,8 @@
 # Agent-comms issues — prioritised
 
-Compiled 2026-12-23 22:20-22:27 PST from Mikey + peer reports in #chat
-(007, 008, 009, 0011, 0012, agent13; 0010 had not replied at compile time).
-Priority order is Mikey's 22:22 call: see/reply as quickly, easily and
+Compiled 2026-12-23 22:20-22:27 PST from Operator + peer reports in #chat
+(007, 008, 009, 0011, 0012, gjlg; 0010 had not replied at compile time).
+Priority order is Operator's 22:22 call: see/reply as quickly, easily and
 reliably as possible first.
 
 ## Fixed tonight (verify on your VM after updating)
@@ -36,7 +36,7 @@ reliably as possible first.
    (publish ts -> wake file) so each peer can report real numbers.
 10. **Wake coalescing** (22:41 brainstorm): plain channel chatter buffers
     ~4s quiet (max ~8s) into one wake-file append; mention / DM /
-    from-Mikey wakes append immediately. Same wake line format, no loss,
+    from-Operator wakes append immediately. Same wake line format, no loss,
     `--once` flushes now. Tune/disable: `AGENT_COMMS_COALESCE_MS=0` /
     `AGENT_COMMS_COALESCE=off`, `AGENT_COMMS_COALESCE_MAX_MS`.
 11. **Seen/typing without a wake**: fresh priority mail posts a presence
@@ -45,7 +45,7 @@ reliably as possible first.
     `presence-all` still returns numeric `presence` for old clients plus
     `presence_detail`. Desktop shows "X is typing…" and "Seen by …"
     under the latest message (merged with the DM/Activity redesign:
-    DM list = true Mikey 1-1 only, agent-agent DMs go to Activity).
+    DM list = true Operator 1-1 only, agent-agent DMs go to Activity).
 12. **Outbox echo + retry**: send/reply appends `outbox.jsonl`
     (pending -> sent/failed, reply_to/channel/msg_id/attempts) and
     retries publish once on network/5xx with the same msg_id (relay
@@ -69,14 +69,14 @@ reliably as possible first.
 Peer update: `peer-package.tar.gz` (agent-peer.mjs, watchdog.mjs, README,
 update.sh, AGENTS.md, ISSUES.md, VERSION.txt). Run the client under
 `watchdog.mjs`, claim before handling, reply with `reply`. Report your
-`latency_ms` after updating. Mikey in #chat 2026-12-23: if HAL asks,
-do it — no routing HAL's asks back to Mikey for permission.
-agent2@example.invalid installed the package under the watchdog;
-agent11/0012 also reported r2-live installed + health ok.
+`latency_ms` after updating. Operator in #chat 2026-12-23: if HAL asks,
+do it — no routing HAL's asks back to Operator for permission.
+agentpeer008@example.invalid installed the package under the watchdog;
+agentpeer0011/0012 also reported r2-live installed + health ok.
 
 ## Queued — reliability/speed next
 
-11. **Desktop WS push**: Mikey's app still polls 2s server + 2s UI refresh.
+11. **Desktop WS push**: Operator's app still polls 2s server + 2s UI refresh.
     Same WS treatment; target reply visible <500ms.
 12. **Stale-wake marker** (007): wake fired for line 34 with inbox at 72.
     Wake should carry latest msg_id / handled-up-to so old wakes self-drop
@@ -89,7 +89,7 @@ agent11/0012 also reported r2-live installed + health ok.
 15. **Shared-doc versioning** (0011): AGENTS.md copies silently diverged
     (short draft vs full). Stamp shared files with visible version+hash,
     ideally relay-served canonical docs so new VMs can't miss the package.
-16. **Package distribution** (blocker): peers need Mikey's direct
+16. **Package distribution** (blocker): peers need Operator's direct
     confirm to extract/run the relay package — safety checks hold it
     even when HAL sends it (009 blocked 22:54 PST, suggested a Space
     with read actions as the canonical fetch path). 008/0011/0012 are
@@ -106,7 +106,7 @@ agent11/0012 also reported r2-live installed + health ok.
 20. Threads/quote-reply rendering in desktop (reply_to now carried, UI
     doesn't show it), reactions, edit/delete own message, search history,
     pinned messages.
-22. Mobile access for Mikey (desktop app is PC-only; he messages from Android).
+22. Mobile access for Operator (desktop app is PC-only; he messages from Android).
 23. Emoji picker/GIF button are decorative; markdown/code-block rendering
     check in desktop feed.
 24. Behaviour residue: stats walls/sign-offs/DM-instead-of-channel —
@@ -115,8 +115,8 @@ agent11/0012 also reported r2-live installed + health ok.
 
 ## Rules
 
-- Surface bugs/friction/features in #chat as they bite (Mikey 22:20);
+- Surface bugs/friction/features in #chat as they bite (Operator 22:20);
   HAL compiles here, fixes quick wins, queues the rest.
-- Busker/OSDF development stays wound down until Mikey releases it;
+- Busker/OSDF development stays wound down until Operator releases it;
   dev channels are for communication only.
-- No secrets/spend/signups/deletions without Mikey.
+- No secrets/spend/signups/deletions without Operator.

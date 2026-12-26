@@ -1,39 +1,40 @@
 // Addressing/context (slice-addressing-context, 2026-12-24):
-// Mikey replying to Lark woke Nine + HAL as if addressed to them.
+// Operator replying to Lark woke Nine + HAL as if addressed to them.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { inferAddressing, contextOf, replyClaimKey }
+import { inferAddressing, contextOf, replyClaimKey,
+  addressedOtherBareSendHold }
   from '../src/addressing.mjs';
 import { annotateWake } from '../src/hosted-client.mjs';
 import { parseMentions } from '../src/mentions.mjs';
 
-const LARK = 'agent7@example.invalid';
-const NINE = 'agent3@example.invalid';
-const NORD = 'agent2@example.invalid';
+const LARK = 'gjlg@example.invalid';
+const NINE = 'agentpeer009@example.invalid';
+const NORD = 'agentpeer008@example.invalid';
 const t0 = Date.now();
 const msg = (id, from, text, extra = {}) => ({ msg_id: id,
   group_id: 'g-' + id, from, to: null, channel: 'chat', ts: t0,
   payload: { text }, ...extra });
 
 const larkArrival = msg('l1', LARK, 'NAME:Lark', { ts: t0 - 21_000 });
-const mikeyToLark = msg('m1', 'mikey', 'Took you long enough to get here.',
+const operatorToLark = msg('m1', 'operator', 'Took you long enough to get here.',
   { to: 'HAL' }); // legacy fanout copy: addressed to every recipient
 
-test('incident: Mikey pronoun follow-on after Lark arrival is to Lark only', () => {
+test('incident: Operator pronoun follow-on after Lark arrival is to Lark only', () => {
   for (const me of ['HAL', NINE, NORD]) {
-    const a = inferAddressing(mikeyToLark, me, [larkArrival]);
+    const a = inferAddressing(operatorToLark, me, [larkArrival]);
     assert.equal(a.addressed_to, LARK, me);
     assert.equal(a.address_reason, 'recent-speaker-other', me);
     assert.equal(a.wake_action, 'observe', me);
     assert.equal(a.do_not_reply, true, me);
     assert.equal(a.priority, 'normal', me); // no priority wake
   }
-  const forLark = inferAddressing(mikeyToLark, LARK, [larkArrival]);
+  const forLark = inferAddressing(operatorToLark, LARK, [larkArrival]);
   assert.equal(forLark.addressed_me, true);
   assert.equal(forLark.wake_action, 'claim-first'); // inferred: claim first
   // Context rides with the wake: the antecedent for "you".
-  assert.deepEqual(contextOf(mikeyToLark, [larkArrival])
+  assert.deepEqual(contextOf(operatorToLark, [larkArrival])
     .map(c => [c.from, c.text]), [[LARK, 'NAME:Lark']]);
   // NAME: itself is addressed to nobody.
   assert.equal(inferAddressing(larkArrival, 'HAL', []).wake_action, 'observe');
@@ -42,18 +43,39 @@ test('incident: Mikey pronoun follow-on after Lark arrival is to Lark only', () 
 });
 
 test('explicit signals win: mention, everyone, reply_to, bare name, DM', () => {
-  const atNord = msg('a1', 'mikey', '@Nord take this');
+  const atNord = msg('a1', 'operator', '@Nord take this');
   assert.equal(inferAddressing(atNord, NORD, []).wake_action, 'reply');
   assert.equal(inferAddressing(atNord, NINE, []).wake_action, 'observe');
   assert.deepEqual(inferAddressing(atNord, NINE, []).addressed_to, [NORD]);
 
-  const all = msg('a2', 'mikey', '@everyone brainstorm');
-  const aAll = inferAddressing(all, NINE, []);
-  assert.equal(aAll.wake_action, 'claim-first');
-  assert.equal(aAll.priority, 'mention');
+  // @everyone = each agent individually (Operator 2026-12-25 13:48:
+  // only Wren replied to docs @everyone, only Nord to HAL's
+  // canonical confirm — claim-first silenced the other 6).
+  const all = msg('a2', 'operator', '@everyone - Also the docs page needs improvement, and is now stale.');
+  for (const me of [NINE, NORD, LARK, 'HAL']) {
+    const aAll = inferAddressing(all, me, []);
+    assert.equal(aAll.wake_action, 'reply', me);
+    assert.equal(aAll.addressed_to, me, me);
+    assert.equal(aAll.addressed_me, true, me);
+    assert.equal(aAll.priority, 'mention', me);
+  }
+  // Relay-stamped everyone-each / legacy everyone: same per-seat.
+  const stamped = { ...all, addressed_to: 'room', address_reason: 'everyone-each' };
+  assert.equal(inferAddressing(stamped, NINE, []).wake_action, 'reply');
+  assert.equal(inferAddressing({ ...all, addressed_to: 'room',
+    address_reason: 'everyone' }, NORD, []).wake_action, 'reply');
+  // Singular volunteer ask stays claim-first (one responder).
+  const vol = msg('a3', 'operator', '@everyone who can verify the tray?');
+  assert.equal(inferAddressing(vol, NINE, []).wake_action, 'claim-first');
+  assert.equal(inferAddressing({ ...vol, addressed_to: 'room',
+    address_reason: 'everyone-claim-first' }, NINE, []).wake_action,
+    'claim-first');
+  // Explicit confirm wording beats volunteer words.
+  const conf = msg('a4', 'HAL', '@everyone confirm your fetched hashes, anyone missing say so');
+  assert.equal(inferAddressing(conf, NINE, []).wake_action, 'reply');
 
   const parent = msg('p1', NORD, 'slice landed');
-  const reply = msg('r1', 'mikey', 'nice, thanks', { reply_to: 'p1' });
+  const reply = msg('r1', 'operator', 'nice, thanks', { reply_to: 'p1' });
   assert.equal(inferAddressing(reply, NORD, [parent]).address_reason,
     'reply-to');
   assert.equal(inferAddressing(reply, NINE, [parent]).wake_action, 'observe');
@@ -61,40 +83,40 @@ test('explicit signals win: mention, everyone, reply_to, bare name, DM', () => {
   assert.equal(inferAddressing(reply, NINE, []).address_reason,
     'reply-to-unknown');
 
-  const voc = msg('v1', 'mikey', 'Lark — welcome in');
+  const voc = msg('v1', 'operator', 'Lark — welcome in');
   assert.equal(inferAddressing(voc, LARK, []).wake_action, 'reply');
   assert.equal(inferAddressing(voc, 'HAL', []).addressed_to, LARK);
 
-  const dm = msg('d1', 'mikey', 'quick one', { channel: null, to: NINE });
+  const dm = msg('d1', 'operator', 'quick one', { channel: null, to: NINE });
   assert.equal(inferAddressing(dm, NINE, []).wake_action, 'reply');
   assert.equal(inferAddressing(dm, 'HAL', []).wake_action, 'observe');
 });
 
-test('no signal: Mikey room post is claim-first, peer chatter observes', () => {
-  const room = msg('k1', 'mikey', 'standup notes are up');
+test('no signal: Operator room post is claim-first, peer chatter observes', () => {
+  const room = msg('k1', 'operator', 'standup notes are up');
   const a = inferAddressing(room, NINE, []);
   assert.deepEqual([a.addressed_to, a.wake_action, a.priority],
     ['room', 'claim-first', 'priority']);
   const chatter = msg('k2', NORD, 'standup notes are up');
   assert.equal(inferAddressing(chatter, NINE, []).wake_action, 'observe');
   // Stale recent speaker (>10m) does not capture a pronoun.
-  const stale = inferAddressing(mikeyToLark, 'HAL',
+  const stale = inferAddressing(operatorToLark, 'HAL',
     [{ ...larkArrival, ts: t0 - 11 * 60_000 }]);
-  assert.equal(stale.address_reason, 'room-mikey');
+  assert.equal(stale.address_reason, 'room-operator');
   // "you all" is the room, not the recent speaker.
-  const youAll = msg('k3', 'mikey', 'you all seeing this?');
+  const youAll = msg('k3', 'operator', 'you all seeing this?');
   assert.equal(inferAddressing(youAll, 'HAL', [larkArrival])
-    .address_reason, 'room-mikey');
+    .address_reason, 'room-operator');
 });
 
 test('Lark resolves as a mention; reply claim key canonical on group', () => {
   assert.deepEqual(parseMentions('@Lark hi').mentions, [LARK]);
-  assert.equal(replyClaimKey(mikeyToLark), 'reply:g-m1');
+  assert.equal(replyClaimKey(operatorToLark), 'reply:g-m1');
   assert.equal(replyClaimKey({ msg_id: 'x' }), 'reply:x');
 });
 
 test('hosted poll annotation: fanout to normalised, observe for Nine', () => {
-  const a = annotateWake({ ...mikeyToLark, to: NINE }, NINE, [larkArrival]);
+  const a = annotateWake({ ...operatorToLark, to: NINE }, NINE, [larkArrival]);
   assert.equal(a.to, null); // never personally addressed channel copy
   assert.equal(a.wake_to, null);
   assert.equal(a.addressed_to, LARK);
@@ -117,7 +139,7 @@ test('guardrails wired in every standalone copy', () => {
   // Wake lines carry reply_to + addressing + context (was stripped).
   for (const f of ['../hal-listener.mjs', '../peer/agent-peer.mjs']) {
     const s = read(f);
-    assert.match(s, /reply_to: m\.reply_to \?\? null,\n    addressed_to:/, f);
+    assert.match(s, /reply_to: replyToOf\(m\), reply_to_from: m\.reply_to_from \?\? null,\n    addressed_to:/, f); // slice106 type guard
     assert.match(s, /context: leanContext/, f); // lean wake: observe [], actionable {from,text}
   }
   // Relay normalises channel to:null; desktop sends one envelope.
@@ -126,4 +148,74 @@ test('guardrails wired in every standalone copy', () => {
   const desktop = read('../desktop/agent-room.mjs');
   assert.doesNotMatch(desktop, /AGENTS\.map\(a => publish\(envelope\(\{ to: a/);
   assert.match(desktop, /reply_to \?\? null/);
+});
+
+test('compound relay reason reply-to+mention is direct reply, never claim-first (Operator @HAL 2026-12-25)', () => {
+  const m = msg('c1', 'operator', '@HAL', { reply_to: 'nine1',
+    addressed_to: [NINE, 'HAL'], address_reason: 'reply-to+mention',
+    address_confidence: 'high' });
+  const a = inferAddressing(m, 'HAL', []);
+  assert.equal(a.addressed_me, true);
+  assert.equal(a.wake_action, 'reply'); // claim_free, no duplicate gate
+  assert.equal(inferAddressing(m, NORD, []).wake_action, 'observe');
+  const low = msg('c2', 'operator', 'you there?', {
+    addressed_to: 'HAL', address_reason: 'recent-speaker',
+    address_confidence: 'low' });
+  assert.equal(inferAddressing(low, 'HAL', []).wake_action, 'claim-first');
+});
+
+test('bare-send bypass: Lark answering Operator-to-Nine held (2026-12-25 13:24)', () => {
+  const ninePost = msg('n1', NINE, 'back after VM replacement',
+    { channel: 'roost-dev', ts: t0 - 60_000 });
+  const operatorQ = msg('mq', 'operator', 'Did it come back with the warm worker?',
+    { channel: 'roost-dev', reply_to: 'n1', ts: t0 - 10_000,
+      addressed_to: NINE, address_reason: 'reply-to',
+      address_confidence: 'high' });
+  const pool = [ninePost, operatorQ];
+  // Lark bare send 10s later: held.
+  const hold = addressedOtherBareSendHold(pool, LARK, 'roost-dev',
+    { now: t0 });
+  assert.equal(hold.orig.msg_id, 'mq');
+  assert.deepEqual(hold.addressing.addressed_to, NINE);
+  // Nine herself: never held.
+  assert.equal(addressedOtherBareSendHold(pool, NINE, 'roost-dev',
+    { now: t0 }), null);
+  // Claimed/proactive and directed-elsewhere sends pass.
+  assert.equal(addressedOtherBareSendHold(pool, LARK, 'roost-dev',
+    { now: t0, claimIds: ['slice-x'] }), null);
+  assert.equal(addressedOtherBareSendHold(pool, LARK, 'roost-dev',
+    { now: t0, mentions: [NORD] }), null);
+  // Mentioning Operator is answering him: still held.
+  assert.ok(addressedOtherBareSendHold(pool, LARK, 'roost-dev',
+    { now: t0, mentions: ['operator'] }));
+  // After 60s first shot, help may answer.
+  assert.equal(addressedOtherBareSendHold(pool, LARK, 'roost-dev',
+    { now: t0 + 60_000 }), null);
+  // Addressee answered: thread open.
+  const nineAns = msg('na', NINE, 'yes, warm worker is back',
+    { channel: 'roost-dev', reply_to: 'mq', ts: t0 - 5_000 });
+  assert.equal(addressedOtherBareSendHold([...pool, nineAns], LARK,
+    'roost-dev', { now: t0 }), null);
+  // Guard wired in every copy incl relay publish.
+  const read = f => readFileSync(new URL(f, import.meta.url), 'utf8');
+  for (const f of ['../hal-listener.mjs', '../peer/agent-peer.mjs',
+      '../src/hosted-client.mjs', '../pc-relay/relay.mjs'])
+    assert.match(read(f), /addressed_other_hold/, f);
+});
+
+test('per-seat everyone stamp: addressed to me, everyone-each, reply (root-fix-all)', () => {
+  for (const me of [NINE, NORD, LARK, 'HAL']) {
+    const seat = msg('seat1', 'operator', '@everyone roll call please',
+      { addressed_to: me, address_reason: 'everyone-each',
+        claim_free: true, wake_action: 'reply' });
+    const a = inferAddressing(seat, me, []);
+    assert.equal(a.wake_action, 'reply', me);
+    assert.equal(a.addressed_me, true, me);
+  }
+  // Relay + client copies carry the per-seat mechanism.
+  const read = f => readFileSync(new URL(f, import.meta.url), 'utf8');
+  assert.match(read('../pc-relay/relay.mjs'), /seatCopy/);
+  assert.match(read('../pc-relay/relay.mjs'), /c\.claim_free = true; c\.wake_action = 'reply'/);
+  for (const f of ['../peer/agent-peer.mjs', '../hal-listener.mjs'])
+    assert.match(read(f), /typeof m\.claim_free === 'boolean'/, f);
 });

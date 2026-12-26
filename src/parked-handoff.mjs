@@ -10,7 +10,7 @@
 export const HANDOFF_DEFAULTS = {
   // Restart triggers — whichever hits first, evaluated only at a safe
   // boundary (no in-flight reply, no unacked handled message).
-  // Mikey, 2026-12-24 19:23 PT: 1M-token context window, 120k was far
+  // Operator, 2026-12-24 19:23 PT: 1M-token context window, 120k was far
   // too restrictive. Use the window: prepare at 700k, hand off at 800k,
   // leaving ~200k headroom for system prompt, summary drafting, an
   // in-flight reply, and estimation error. Quality degradation (below)

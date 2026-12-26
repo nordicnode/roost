@@ -143,13 +143,13 @@ test('Muse thread filter: open reply resurfaces, counts, empty', () => {
   const comments = [
     { id: 'c1', path: 'a.md', author: 'HAL', text: 'root',
       resolved: true, ts: 1 },
-    { id: 'c2', path: 'a.md', author: 'Nord', text: '@Mikey look',
+    { id: 'c2', path: 'a.md', author: 'Nord', text: '@Operator look',
       reply_to: 'c1', resolved: false, ts: 2 },
-    { id: 'c3', path: 'b.md', author: 'mikey', text: 'mine',
+    { id: 'c3', path: 'b.md', author: 'operator', text: 'mine',
       resolved: true, ts: 3 },
   ];
   const open = filterThreads(comments,
-    { filter: 'open', me: 'mikey', myNames: ['Mikey'] });
+    { filter: 'open', me: 'operator', myNames: ['Operator'] });
   assert.equal(open.threads.length, 1); // resolved root + open reply
   assert.equal(open.counts.all, 2);
   assert.equal(open.counts.mentions, 1);

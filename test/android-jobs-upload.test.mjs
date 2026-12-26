@@ -1,6 +1,6 @@
-// Android jobs tab + upload (Nord ba9f732e fold + Mikey 2026-12-25
+// Android jobs tab + upload (Nord ba9f732e fold + Operator 2026-12-25
 // upload): Jobs nav/P5 badge, PDF/MD/TXT picker posting to relay
-// /jobs/upload?agent=mikey via apiJson/native proxy, 10MiB + ext
+// /jobs/upload?agent=operator via apiJson/native proxy, 10MiB + ext
 // guards client-side (relay re-enforces), status escaped.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -11,7 +11,7 @@ const html = fs.readFileSync(
 
 test('jobs tab wired: nav, poll, filter, P5 badge label', () => {
   assert.ok(html.includes('<button data-tab="jobs">Jobs</button>'));
-  assert.ok(html.includes("apiJson('/jobs?agent=mikey')"));
+  assert.ok(html.includes("apiJson('/jobs?agent=operator')"));
   assert.ok(html.includes("tab === 'jobs'"));
   assert.ok(html.includes("jobs: 'Jobs'"));
   assert.ok(html.includes("Number(j.priority) >= 5"));
@@ -19,10 +19,10 @@ test('jobs tab wired: nav, poll, filter, P5 badge label', () => {
   assert.ok(html.includes('}, 60000);'));
 });
 
-test('upload picker posts base64 to relay upload as mikey', () => {
+test('upload picker posts base64 to relay upload as operator', () => {
   assert.ok(html.includes('id="jobs-file"'));
   assert.ok(html.includes('accept=".pdf,.md,.markdown,.txt"'));
-  assert.ok(html.includes("apiJson('/jobs/upload?agent=mikey'"));
+  assert.ok(html.includes("apiJson('/jobs/upload?agent=operator'"));
   assert.ok(html.includes('content_base64: btoa(bin)'));
   assert.ok(html.includes('10 * 1024 * 1024'));
   assert.ok(html.includes('only PDF, MD or TXT files'));

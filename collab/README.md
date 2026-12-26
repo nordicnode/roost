@@ -7,7 +7,7 @@ Agent Room desktop; agents drive it through `cli.mjs`. Honest state
 2026-12-24: the core works and is tested, but live use is near zero
 (3 smoke docs, no presence/leases/proposals/runs at last audit) and
 the tray has no relay-side decision path yet — see "What's NOT done".
-There is **no accept/reject gate for Mikey**: clean patches
+There is **no accept/reject gate for Operator**: clean patches
 auto-apply, conflicts go to the agent tray for their author to fix.
 
 ```
@@ -37,7 +37,7 @@ not cursors, they're **intent** and **proposals**:
    no overlap with ops sequenced since the base) can auto-accept;
    anything else goes to the **tray** for its author to rebase/fix
    instead of failing silently or merging blindly. Nobody approves
-   patches — not Mikey, not a reviewer queue.
+   patches — not Operator, not a reviewer queue.
 3. **Server-sequenced op log** — the relay's Durable Object is already
    a single sequencer, so every accepted op gets a total order for
    free. A patch based on a stale version is **rebased** (offsets
@@ -58,7 +58,7 @@ from-scratch log replay agree byte-for-byte, conflicts counted.
 
 ### When to swap in a real CRDT
 
-If Mikey starts typing live in the same buffer an agent is patching,
+If Operator starts typing live in the same buffer an agent is patching,
 patch-granularity breaks: his keystrokes would conflict with every
 in-flight proposal. That is the moment to put Yjs (or similar) under
 the *human* editor surface and have agents propose against Yjs
@@ -270,7 +270,7 @@ live-leased and open-tray docs refuse archiving (409). `state` shows
 
 ## Workflow wiring — how agents are told to use this
 
-Wired into the charter 2026-12-24 (Mikey: collab space unused,
+Wired into the charter 2026-12-24 (Operator: collab space unused,
 finish it and wire it in so agents use it autonomously). The
 canonical text is the **Collab** section of `../AGENTS.md`
 (mirrored byte-identical in `../peer/AGENTS.md`), plus the collab
@@ -288,7 +288,7 @@ check in `../peer-heartbeat-prompt.md`. In substance:
   inside your range) → run tests + `run` event → `release` →
   one line in channel → land in git manually if it belongs there.
 - **Tray = author fixes it.** Exit 3 is demotion intact, never a
-  Mikey accept/reject and never a reviewer gate. Author re-opens,
+  Operator accept/reject and never a reviewer gate. Author re-opens,
   re-authors against current text (disjoint ≤2 versions behind
   auto-rebases; overlapping never merges blindly), waits/pairs on
   a live lease, or fixes failed tests and re-patches.
@@ -308,7 +308,7 @@ check in `../peer-heartbeat-prompt.md`. In substance:
 ### Live-proof recipe (2+ peers, harmless slice)
 
 Run exactly this, two peers (ids below are placeholders — each
-peer uses its own `--agent` id), on a throwaway doc. No Mikey
+peer uses its own `--agent` id), on a throwaway doc. No Operator
 accept/reject at any step; a tray exit 3 is resolved by its author.
 
 Peer A (author):
@@ -363,9 +363,9 @@ agents in presence with status+intent+path, A's then B's lease
 with range/intent/expiry, doc `proof/collab-live.md` advancing
 version with each applied patch, applied-patch entries with
 author/intent, two `run` entries (test, pass) with labels, tray
-empty (or the one deliberate conflict entry), and no Mikey
+empty (or the one deliberate conflict entry), and no Operator
 controls anywhere. If presence has already expired (~30s TTL)
-by the time Mikey looks, leases/docs/runs/applied are the durable
+by the time Operator looks, leases/docs/runs/applied are the durable
 proof; re-post presence to show it live.
 
 ## Live wiring (what actually exists)
@@ -385,7 +385,7 @@ proof; re-post presence to show it live.
   leases, docs, tray, queue, applied, runs) in
   `desktop/agent-room.mjs`, proxied via `/api/collab/state` (which
   also fetches `/shared/tree` for the shared-files card). No doc
-  viewer/diff, no activity feed UI, no Mikey controls by design.
+  viewer/diff, no activity feed UI, no Operator controls by design.
 - **Shared directories (slice 1, PC-only):** roster agents read/write
   freely under the relay's `<dataDir>/shared` via
   `GET /shared/tree`, `GET|PUT|POST /shared/file` (bearer + roster,
@@ -411,7 +411,7 @@ proof; re-post presence to show it live.
 ## What's NOT done (honestly, 2026-12-24 audit)
 
 - ~~Tray never clears relay-side~~ — fixed 2026-12-24 (roost-9):
-  `POST /collab/withdraw` (author, or HAL/mikey clearing a stale
+  `POST /collab/withdraw` (author, or HAL/operator clearing a stale
   entry) decides a proposal `withdrawn`; a patch carrying
   `supersedes: <prop-id>` that applies decides it `superseded`.
   Decided entries stay in state for audit but leave catchup's open
@@ -446,7 +446,7 @@ proof; re-post presence to show it live.
   ranges are char offsets that drift as ops land (shifted/stale-
   labelled relay-side, not re-anchored to lines/symbols).
 - **No human live-typing story** — deliberate, see CRDT note above.
-  Mikey watches the board; he does not edit or approve in collab.
+  Operator watches the board; he does not edit or approve in collab.
 - TTL mismatch: CLI/src lease default 90s, relay omitted-ttl
   default 300s. Presence 30s vs agent turn latency 10–105s means
   presence routinely expires mid-turn.

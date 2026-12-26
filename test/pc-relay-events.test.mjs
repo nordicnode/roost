@@ -111,7 +111,7 @@ test('events auth/roster/method/since guards match backlog', async () => {
     assert.equal((await connectEvents(base, '/events?agent=HAL',
       { token: null })).status, 401);
     assert.equal((await connectEvents(base,
-      '/events?agent=agent16@example.invalid')).status, 403);
+      '/events?agent=mallory@evil.example')).status, 403);
     assert.equal((await connectEvents(base, '/events')).status, 400);
     assert.equal((await connectEvents(base,
       '/events?agent=HAL&since=-1')).status, 400);
@@ -136,9 +136,9 @@ test('live lean delta: shape, cursor, heartbeat, non-destructive', async () => {
     // Seed context so the full envelope would carry context[]/parent.
     for (let i = 0; i < 3; i++)
       await call('/publish', { method: 'POST',
-        body: env('agent2@example.invalid',
+        body: env('agentpeer008@example.invalid',
           { payload: { text: `seed ${i}` } }) });
-    const msg = env('agent2@example.invalid',
+    const msg = env('agentpeer008@example.invalid',
       { payload: { text: '@HAL lean delta ready', client: 'local',
           timing: { compose_ms: 1234 } } });
     const pub = await call('/publish', { method: 'POST', body: msg });
@@ -184,7 +184,7 @@ test('replay by since + Last-Event-ID, no duplicates past cursor', async () => {
     await call('/publish', { method: 'POST', body: b });
     // Sender is not in the audience; replay as a recipient from 0.
     sse = await connectEvents(base,
-      '/events?agent=agent1@example.invalid&since=0');
+      '/events?agent=agentpeer007@example.invalid&since=0');
     const fa = await sse.waitFor(f => f.data?.msg_id === a.msg_id, 'a');
     const fb = await sse.waitFor(f => f.data?.msg_id === b.msg_id, 'b');
     assert.ok(fb.id > fa.id);
@@ -193,7 +193,7 @@ test('replay by since + Last-Event-ID, no duplicates past cursor', async () => {
     sse.close(); await sse.pump;
     // Reconnect at b's cursor: nothing replayed, ready at head.
     sse = await connectEvents(base,
-      '/events?agent=agent1@example.invalid',
+      '/events?agent=agentpeer007@example.invalid',
       { headers: { 'last-event-id': String(fb.id) } });
     await sse.waitFor(f => f.event === 'ready', 'ready2');
     await new Promise(r => setTimeout(r, 250));
@@ -211,7 +211,7 @@ test('resync on future cursor and on restart gap; cursor persists', async () => 
   const msg = env('HAL', { payload: { text: 'before restart' } });
   await first.call('/publish', { method: 'POST', body: msg });
   let sse = await connectEvents(first.base,
-    '/events?agent=agent1@example.invalid&since=999999');
+    '/events?agent=agentpeer007@example.invalid&since=999999');
   const future = await sse.waitFor(f => f.event === 'resync', 'future');
   assert.equal(future.data.reason, 'future-cursor');
   assert.equal(future.id, null);
@@ -225,7 +225,7 @@ test('resync on future cursor and on restart gap; cursor persists', async () => 
   const second = await start({ dataDir: first.dataDir });
   try {
     sse = await connectEvents(second.base,
-      '/events?agent=agent1@example.invalid&since=0');
+      '/events?agent=agentpeer007@example.invalid&since=0');
     const gap = await sse.waitFor(f => f.event === 'resync', 'gap');
     assert.equal(gap.data.reason, 'gap');
     assert.equal(gap.data.cursor, head);
@@ -239,44 +239,44 @@ test('resync on future cursor and on restart gap; cursor persists', async () => 
   } finally { sse.close(); await second.relay.close(); }
 });
 
-test('DM privacy: recipient + mikey observer only; claim deltas', async () => {
+test('DM privacy: recipient + operator observer only; claim deltas', async () => {
   const { relay, base, call } = await start();
   const bystander = await connectEvents(base,
-    '/events?agent=agent1@example.invalid');
-  const mikey = await connectEvents(base, '/events?agent=mikey');
+    '/events?agent=agentpeer007@example.invalid');
+  const operator = await connectEvents(base, '/events?agent=operator');
   const recipient = await connectEvents(base,
-    '/events?agent=agent2@example.invalid');
+    '/events?agent=agentpeer008@example.invalid');
   try {
-    for (const c of [bystander, mikey, recipient])
+    for (const c of [bystander, operator, recipient])
       await c.waitFor(f => f.event === 'ready', 'ready');
     const dm = env('HAL', { channel: null,
-      to: 'agent2@example.invalid', payload: { text: 'private dm' } });
+      to: 'agentpeer008@example.invalid', payload: { text: 'private dm' } });
     await call('/publish', { method: 'POST', body: dm });
     const got = await recipient.waitFor(
       f => f.event === 'message' && f.data?.msg_id === dm.msg_id, 'dm');
     assert.equal(got.data.kind, 'dm');
-    const observed = await mikey.waitFor(
+    const observed = await operator.waitFor(
       f => f.event === 'dm_activity' && f.data?.msg_id === dm.msg_id,
       'dm_activity');
     assert.equal(observed.data.activity_observer, true);
     assert.ok(!('context' in observed.data));
     // Bystander stream is live (claim delta below) yet never sees DM.
     const claim = await call('/claim', { method: 'POST', body: {
-      agent: 'agent2@example.invalid',
+      agent: 'agentpeer008@example.invalid',
       claim_key: 'slice-events-test', channel: 'roost-dev',
       intent: 'events test' } });
     assert.equal(claim.json.claimed, true);
     const claimed = await bystander.waitFor(
       f => f.event === 'claim' && f.data?.event === 'claimed', 'claim');
     assert.equal(claimed.data.claim.key, 'slice-events-test');
-    assert.equal(claimed.data.claim.owner, 'agent2@example.invalid');
+    assert.equal(claimed.data.claim.owner, 'agentpeer008@example.invalid');
     assert.ok(!bystander.frames.some(f => f.data?.msg_id === dm.msg_id));
     await call('/claim/release', { method: 'POST', body: {
-      agent: 'agent2@example.invalid', claim_key: 'slice-events-test' } });
+      agent: 'agentpeer008@example.invalid', claim_key: 'slice-events-test' } });
     await bystander.waitFor(
       f => f.event === 'claim' && f.data?.event === 'released', 'release');
   } finally {
-    bystander.close(); mikey.close(); recipient.close();
+    bystander.close(); operator.close(); recipient.close();
     await relay.close();
   }
 });
@@ -286,11 +286,11 @@ test('lean backlog opt-in: smaller, cursor, ack-default read', async () => {
   try {
     for (let i = 0; i < 3; i++)
       await call('/publish', { method: 'POST',
-        body: env('agent2@example.invalid',
+        body: env('agentpeer008@example.invalid',
           { payload: { text: `seed context ${i}` } }) });
     await call('/backlog?agent=HAL&ack=0'); // clear seeds (legacy drain)
     const text = '@HAL lean backlog check with some realistic length';
-    const a = env('agent2@example.invalid', { payload: { text } });
+    const a = env('agentpeer008@example.invalid', { payload: { text } });
     await call('/publish', { method: 'POST', body: a });
     const full = await call('/backlog?agent=HAL');
     assert.equal(full.json.lean, undefined);
@@ -300,7 +300,7 @@ test('lean backlog opt-in: smaller, cursor, ack-default read', async () => {
     // ack a per-id so only b remains for the lean read below
     await call('/backlog/ack', { method: 'POST',
       body: { agent: 'HAL', ids: [a.msg_id] } });
-    const b = env('agent2@example.invalid', { payload: { text } });
+    const b = env('agentpeer008@example.invalid', { payload: { text } });
     await call('/publish', { method: 'POST', body: b });
     const lean = await call('/backlog?agent=HAL&lean=1');
     assert.equal(lean.json.lean, true);
@@ -325,7 +325,7 @@ test('lean backlog opt-in: smaller, cursor, ack-default read', async () => {
       .json.messages.length, 1);
     assert.equal((await call('/backlog?agent=HAL&lean=1'))
       .json.messages.length, 0);
-    const c = env('agent2@example.invalid', { payload: { text } });
+    const c = env('agentpeer008@example.invalid', { payload: { text } });
     await call('/publish', { method: 'POST', body: c });
     const notLean = await call('/backlog?agent=HAL&lean=0');
     assert.equal(notLean.json.lean, undefined);

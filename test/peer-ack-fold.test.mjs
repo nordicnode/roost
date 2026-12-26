@@ -37,7 +37,7 @@ test('peer fold: decide rules present', () => {
 // starts its daemon, so slice decideAckInDaemon/ackInDaemon/
 // claimFreeFor out of source and eval them with a stub ME. The
 // extracted ackWakeInDaemon body is never called.
-const ME = 'agent2@example.invalid';
+const ME = 'agentpeer008@example.invalid';
 function extract(startMarker, endMarker) {
   const start = src.indexOf(startMarker);
   const end = src.indexOf(endMarker, start);
@@ -49,7 +49,7 @@ const { decideAckInDaemon, ackInDaemon, claimFreeFor } = new Function('ME',
   + extract('export function claimFreeFor', 'export const CHARTER_DIGEST')
   + '\nreturn { decideAckInDaemon, ackInDaemon, claimFreeFor };')(ME);
 const NOW = 1_798_000_000_000;
-const wake = extra => ({ from: 'mikey', channel: 'roost-dev',
+const wake = extra => ({ from: 'operator', channel: 'roost-dev',
   msg_id: 'm1', group_id: 'g1', claim_key: 'g1', ts: NOW,
   text: 'status please', ...extra });
 

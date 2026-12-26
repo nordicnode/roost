@@ -7,7 +7,7 @@ import worker from '../worker/relay-worker.mjs';
 // Canonical package metadata lives in peer-package-manifest.json,
 // served by the PC relay at /package-version (verified live against
 // the manifest for 2026-12-24-1220-roost15-mention-docs). The
-// Cloudflare worker is retired (Mikey moved the relay to his PC,
+// Cloudflare worker is retired (Operator moved the relay to his PC,
 // 2026-12-24) and still hardcodes the 1156 metadata in
 // worker/relay-worker.mjs, so it is checked for shape/alias/health
 // only -- asserting it equals the current tarball kept this suite
@@ -15,7 +15,7 @@ import worker from '../worker/relay-worker.mjs';
 // Updating or deleting the worker copy is its owner's call.
 const env = { FILES: {}, RELAY: { idFromName: () => { throw new Error('DO must not be touched'); } } };
 const get = (path, method = 'GET') =>
-  worker.fetch(new Request(`https://agent-comms-relay.nordicnode.workers.dev${path}`, { method }), env);
+  worker.fetch(new Request(`https://agent-comms-relay.agentpeer.workers.dev${path}`, { method }), env);
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const read = rel => readFile(new URL(rel, import.meta.url));
 

@@ -177,6 +177,168 @@ process.on('uncaughtException', e => {
 // exit, but the watchdog would restart-churn it). Exit instead; stale
 // locks (dead/recycled owner) are recovered.
 const WATCHDOG_LOCK = join(CFG, `${safe}-watchdog.lock`);
+// --- lock-owner node flags (slice-wren-lock-owner-node-flags) ---
+// Owner cmdline parsing: skip recognized Node/V8 options between
+// argv[0] and the script so a flag-started daemon/watchdog
+// (node --max-old-space-size=512 ...) is not judged dead and its
+// live lock stolen; argv[0] must be node* so a recycled pid like
+// `grep agent-peer.mjs file` is not an owner. Fail closed (null)
+// on -e/--eval, -p/--print, -c/--check and unknown options.
+// Keep-in-sync inline copy: agent-peer.mjs + watchdog.mjs +
+// lock-owner-node-flags-wren.mjs (reference module).
+// Boolean Node/V8 options (no value consumed; "=true/false" is
+// accepted by Node for its own booleans and skipped as one
+// token). --experimental-* booleans are matched by prefix below
+// after the value/fail sets, so new experimental booleans do
+// not need list upkeep; --harmony* likewise (V8).
+const NODE_BOOL_OPTS = new Set((
+  'abort-on-uncaught-exception allow-addons allow-child-process '
+  + 'allow-inspector allow-openssl-store allow-wasi allow-worker '
+  + 'always-compact cpu-prof disable-sigusr1 disable-wasm-trap-handler '
+  + 'disallow-code-generation-from-strings enable-etw-stack-walking '
+  + 'enable-fips enable-network-family-autoselection enable-source-maps '
+  + 'entry-url expose-gc force-context-aware frozen-intrinsics gc-global '
+  + 'harmony heap-prof insecure-http-parser interactive interpret '
+  + 'interpreted-frames-native-stack jitless no-addons '
+  + 'no-async-context-frame no-deprecation no-experimental-detect-module '
+  + 'no-experimental-global-navigator no-experimental-repl-await '
+  + 'no-experimental-require-module no-experimental-sqlite '
+  + 'no-experimental-websocket no-extra-info-on-fatal-exception '
+  + 'no-force-async-hooks-checks no-global-search-paths '
+  + 'no-network-family-autoselection no-require-module no-strip-types '
+  + 'no-warnings node-memory-debug openssl-legacy-provider '
+  + 'openssl-shared-config optimize-for-size pending-deprecation '
+  + 'permission permission-audit preserve-symlinks preserve-symlinks-main '
+  + 'prof report-compact report-exclude-env report-exclude-network '
+  + 'report-on-fatalerror report-on-signal report-uncaught-exception '
+  + 'require-module test test-coverage test-force-exit test-only '
+  + 'test-update-snapshots throw-deprecation tls-max-v1.0 tls-max-v1.1 '
+  + 'tls-max-v1.2 tls-max-v1.3 tls-min-v1.0 tls-min-v1.1 tls-min-v1.2 '
+  + 'tls-min-v1.3 trace-deprecation trace-env trace-env-js-stack '
+  + 'trace-env-native-stack trace-exit trace-promises trace-sigint '
+  + 'trace-sync-io trace-tls trace-uncaught trace-warnings '
+  + 'track-heap-objects use-bundled-ca use-env-proxy use-openssl-ca '
+  + 'use-strict use-system-ca watch watch-preserve-output '
+  + 'zero-fill-buffers'
+).split(' '));
+
+// Node options taking a value as --opt=value OR --opt value
+// (verified on Node v24: --title/--conditions/--require/--import
+// all accept the separate form).
+const NODE_VALUE_OPTS = new Set((
+  'allow-fs-read allow-fs-write build-snapshot-config conditions '
+  + 'cpu-prof-dir cpu-prof-interval cpu-prof-name debug-port '
+  + 'diagnostic-dir disable-proto disable-warning dns-result-order '
+  + 'env-file env-file-if-exists experimental-config-file '
+  + 'experimental-default-config-file experimental-loader '
+  + 'experimental-package-map experimental-sea-config '
+  + 'experimental-test-isolation experimental-test-tag-filter '
+  + 'heap-prof-dir heap-prof-interval heap-prof-name '
+  + 'heapsnapshot-near-heap-limit heapsnapshot-signal icu-data-dir '
+  + 'import input-type inspect-port inspect-publish-uid loader '
+  + 'localstorage-file max-http-header-size '
+  + 'network-family-autoselection-attempt-timeout openssl-config '
+  + 'redirect-warnings report-dir report-directory report-filename '
+  + 'report-signal require secure-heap secure-heap-min snapshot-blob '
+  + 'test-concurrency test-coverage-branches test-coverage-exclude '
+  + 'test-coverage-functions test-coverage-lines test-global-setup '
+  + 'test-isolation test-name-pattern test-reporter '
+  + 'test-reporter-destination test-rerun-failures test-shard '
+  + 'test-skip-pattern test-timeout title tls-cipher-list tls-keylog '
+  + 'trace-event-categories trace-event-file-pattern trace-require-module '
+  + 'unhandled-rejections use-largepages v8-pool-size watch-kill-signal '
+  + 'watch-path'
+).split(' '));
+
+// Value options that require "=" (V8 flags: a separate value is
+// an illegal-value startup error in real Node, so a bare token
+// cannot be a running daemon's cmdline — fail closed), plus
+// optional-value flags (bare or =value, next token never eaten).
+const NODE_EQ_VALUE_OPTS = new Set((
+  'heap-growing-percent max-heap-size max-inlined-bytecode-size '
+  + 'max-new-space-size max-old-space-size max-old-space-size-percentage '
+  + 'max-semi-space-size semi-space-growth-factor stack-trace-limit'
+).split(' '));
+const NODE_OPTIONAL_VALUE_OPTS = new Set(
+  ['force-fips', 'inspect', 'inspect-brk', 'inspect-wait']);
+
+// Options under which no daemon script executes: fail closed
+// even if a script-looking token follows.
+const NODE_FAIL_OPTS = new Set((
+  'build-snapshot c check completion-bash e eval h help p print '
+  + 'prof-process run v v8-options version'
+).split(' '));
+
+// Short options: -r/-C take a separate value only (attached or
+// -r= forms are "bad option" in real Node); -i is boolean;
+// -e/-p/-c/-h/-v fail closed via NODE_FAIL_OPTS.
+const NODE_SHORT_VALUE_OPTS = new Set(['C', 'r']);
+const NODE_SHORT_BOOL_OPTS = new Set(['i']);
+
+function nodeScriptAndCmd(argv) {
+  if (!Array.isArray(argv) || argv.length < 2) return null;
+  if (typeof argv[0] !== 'string'
+    || !basename(argv[0]).startsWith('node')) return null;
+  let i = 1;
+  for (; i < argv.length; i++) {
+    const tok = argv[i];
+    if (typeof tok !== 'string' || tok === '') return null;
+    if (tok === '--') { i++; break; }
+    if (!tok.startsWith('-') || tok === '-') break;
+    if (tok.startsWith('--')) {
+      const eq = tok.indexOf('=');
+      const name = eq >= 0 ? tok.slice(2, eq) : tok.slice(2);
+      if (!name || NODE_FAIL_OPTS.has(name)) return null;
+      if (NODE_VALUE_OPTS.has(name)) {
+        if (eq < 0) i++; // consume the separate value token
+        continue;
+      }
+      if (NODE_EQ_VALUE_OPTS.has(name)) {
+        if (eq < 0) return null; // V8 value flags require =
+        continue;
+      }
+      if (NODE_OPTIONAL_VALUE_OPTS.has(name)) continue;
+      if (NODE_BOOL_OPTS.has(name)) continue;
+      if (name.startsWith('experimental-')
+        || name.startsWith('harmony')) continue;
+      return null; // unknown option: fail closed
+    }
+    // Short option cluster: real Node accepts only the single
+    // forms handled here; anything else is a bad option there.
+    if (tok.length !== 2) return null;
+    const name = tok[1];
+    if (NODE_FAIL_OPTS.has(name)) return null;
+    if (NODE_SHORT_VALUE_OPTS.has(name)) { i++; continue; }
+    if (NODE_SHORT_BOOL_OPTS.has(name)) continue;
+    return null;
+  }
+  const script = argv[i];
+  if (typeof script !== 'string' || script === '' || script === '-')
+    return null;
+  return { script, cmd: argv[i + 1] ?? null };
+}
+// Peer CLI verbs, derived from the actual main dispatch in
+// agent-peer.mjs (cmd === ... / cmd.startsWith(...) chain):
+// send, reply, claim, claims, release, typing, job-* (dispatch
+// is the job- prefix; invalid job-* verbs exit usage, they do
+// not become the daemon), warm-register/state/wait,
+// task-handoff* (dispatch is the task-handoff prefix:
+// task-handoff, task-handoffs, task-handoff-ack/-done/-relayed;
+// folded in by this slice — the old CLI_CMDS omitted them),
+// health, --once. Anything else (including no cmd) falls
+// through to daemon() in the dispatch, so it is owner-shaped.
+const PEER_CLI_CMDS = Object.freeze([
+  'send', 'reply', 'claim', 'claims', 'release', 'typing',
+  'warm-register', 'warm-state', 'warm-wait', 'health', '--once', 'jobs-list',
+]);
+function isPeerCliCmd(cmd) {
+  return typeof cmd === 'string'
+    && (PEER_CLI_CMDS.includes(cmd)
+      || cmd.startsWith('job-')
+      || cmd.startsWith('task-handoff')
+      || cmd.startsWith('forge-'));
+}
+// --- end lock-owner node flags ---
 function acquireWatchdogLock() {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -192,8 +354,9 @@ function acquireWatchdogLock() {
         ownerPid = Number(JSON.parse(readFileSync(WATCHDOG_LOCK, 'utf8'))?.pid);
         const argv = readFileSync(`/proc/${ownerPid}/cmdline`, 'utf8')
           .split('\0').filter(Boolean);
+        const parsed = nodeScriptAndCmd(argv);
         live = ownerPid > 0 && ownerPid !== process.pid
-          && basename(argv[1] || '') === 'watchdog.mjs';
+          && !!parsed && basename(parsed.script) === 'watchdog.mjs';
       } catch {}
       if (live) return { acquired: false, owner_pid: ownerPid };
       try {

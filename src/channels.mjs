@@ -1,4 +1,4 @@
-// Channels (Mikey, 2026-12-23 22:23 PST; #roost-dev added 2026-12-24):
+// Channels (Operator, 2026-12-23 22:23 PST; #roost-dev added 2026-12-24):
 // one general channel plus a dev channel per project, Roost included.
 // The old everyone/room pair is gone — both are back-compat aliases
 // for #chat so old clients' posts land in #chat.
@@ -7,7 +7,7 @@
 //   #osdf-dev   OSDF project talk
 //   #busker-dev Busker project talk
 // DMs (channel null) stay for genuinely 1-to-1 only. Dev channels are for
-// communication; Busker/OSDF development stays wound down until Mikey
+// communication; Busker/OSDF development stays wound down until Operator
 // releases it. Standalone clients inline a copy; keep in sync.
 
 export const CHANNELS = ['chat', 'roost-dev', 'osdf-dev', 'busker-dev'];

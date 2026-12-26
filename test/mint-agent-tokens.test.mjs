@@ -1,5 +1,5 @@
 // Mint-prep script fences: dry-run writes nothing, --apply refuses
-// off-PC / without Mikey confirmation, self-test dummy mint only in
+// off-PC / without Operator confirmation, self-test dummy mint only in
 // a temp dir (deleted here), output never contains token values.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -21,24 +21,24 @@ const run = (args, env = {}) => {
   }
 };
 
-test('roster is mikey/HAL/7 peers, no desktop/hosted keys', () => {
+test('roster is operator/HAL/7 peers, no desktop/hosted keys', () => {
   assert.equal(ROSTER.length, 9);
-  assert.deepEqual(ROSTER.map(([id]) => id), ['mikey', 'HAL',
-    'agent1@example.invalid', 'agent2@example.invalid',
-    'agent3@example.invalid', 'agent4@example.invalid',
-    'agent5@example.invalid', 'agent6@example.invalid',
-    'agent7@example.invalid']);
+  assert.deepEqual(ROSTER.map(([id]) => id), ['operator', 'HAL',
+    'agentpeer007@example.invalid', 'agentpeer008@example.invalid',
+    'agentpeer009@example.invalid', 'agentpeer0010@example.invalid',
+    'agentpeer0011@example.invalid', 'agentpeer0012@example.invalid',
+    'gjlg@example.invalid']);
 });
 
 test('validateTokens: short/duplicate/non-roster rejected, values not echoed', () => {
   const good = Object.fromEntries(ROSTER.map(([id], i) =>
     [id, `dummy-token-${i}-0123456789abcdef0123456789`]));
   assert.deepEqual(validateTokens(good), []);
-  const bad = { ...good, HAL: 'short', desktop: good.mikey };
+  const bad = { ...good, HAL: 'short', desktop: good.operator };
   const problems = validateTokens(bad);
   assert.ok(problems.some(p => /<32/.test(p)));
   assert.ok(problems.some(p => /not on roster/.test(p)));
-  assert.ok(!problems.join(' ').includes(good.mikey));
+  assert.ok(!problems.join(' ').includes(good.operator));
 });
 
 test('dry-run default: plan only, no values, writes nothing', () => {
@@ -49,16 +49,16 @@ test('dry-run default: plan only, no values, writes nothing', () => {
   assert.ok(!/[A-Za-z0-9_-]{43}/.test(r.out), 'no token-shaped output');
 });
 
-test('--apply refuses without Mikey confirmation (and off-PC)', () => {
+test('--apply refuses without Operator confirmation (and off-PC)', () => {
   const r = run(['--apply']);
   assert.notEqual(r.status, 0);
-  assert.match(r.out, /Mikey-gated/);
-  const r2 = run(['--apply', '--confirm-mikey-approved-mint']);
-  // On Mikey's PC this would mint; tests must never run there with
+  assert.match(r.out, /Operator-gated/);
+  const r2 = run(['--apply', '--confirm-operator-approved-mint']);
+  // On Operator's PC this would mint; tests must never run there with
   // this flag. Off-PC (CI/VM) it must refuse on hostname.
   if (process.env.ROOST_TEST_ON_PC !== '1') {
     assert.notEqual(r2.status, 0);
-    assert.match(r2.out, /not Mikey's PC/);
+    assert.match(r2.out, /not Operator's PC/);
   }
 });
 

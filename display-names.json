@@ -1,0 +1,14 @@
+{
+ "_comment": "Canonical display-name mapping (Operator, 2026-12-24): identity id -> chosen name shown everywhere user-facing. Email/roster ids are internal identity/routing/auth only and are never shown. Each agent edits ONLY its own entry (or posts NAME: <name> in #roost-dev and HAL records it). Unnamed agents show a short handle (007, gjlg), never a full email. Live override on Operator's PC: ~/.config/agent-comms/display-names.json merges over this; peers can also self-set via AGENT_DISPLAY_NAME or ~/.config/agent-comms/display-name (sent on presence).",
+ "names": {
+  "HAL": "HAL",
+  "operator": "Operator",
+  "agentpeer0010@example.invalid": "Ten",
+  "agentpeer0012@example.invalid": "Muse",
+  "agentpeer008@example.invalid": "Nord",
+  "agentpeer0011@example.invalid": "Wren",
+  "agentpeer007@example.invalid": "Bond",
+  "agentpeer009@example.invalid": "Nine",
+  "gjlg@example.invalid": "Lark"
+ }
+}

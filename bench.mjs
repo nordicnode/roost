@@ -2,7 +2,7 @@
 // Latency/reliability benchmark for agent-comms relay. Zero deps.
 // Usage: node bench.mjs [n]  (default 30 samples per path)
 import { randomUUID } from 'node:crypto';
-const RELAY = process.env.AGENT_COMMS_RELAY || 'https://agent-comms-relay.nordicnode.workers.dev';
+const RELAY = process.env.AGENT_COMMS_RELAY || 'https://agent-comms-relay.agentpeer.workers.dev';
 const N = Number(process.argv[2] || 30);
 const RUN = randomUUID().slice(0, 8);
 const A = `bench-a-${RUN}`, B = `bench-b-${RUN}`;
@@ -48,8 +48,8 @@ const results = { relay: RELAY, run: RUN, at: new Date().toISOString(), paths: {
 }
 // 3. Sequential fanout x9 (desktop 'everyone' current behaviour) vs parallel
 {
-  const agents = ['HAL','agent1@example.invalid','agent2@example.invalid','agent3@example.invalid',
-    'agent4@example.invalid','agent5@example.invalid','agent6@example.invalid','agent7@example.invalid'];
+  const agents = ['HAL','agentpeer007@example.invalid','agentpeer008@example.invalid','agentpeer009@example.invalid',
+    'agentpeer0010@example.invalid','agentpeer0011@example.invalid','agentpeer0012@example.invalid','gjlg@example.invalid'];
   // use bench ids to avoid spamming real agents
   const targets = agents.map((_, i) => `bench-fan-${RUN}-${i}`).concat([null]);
   const seqT = [], parT = [];

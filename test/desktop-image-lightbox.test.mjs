@@ -1,4 +1,4 @@
-// Image lightbox (2026-12-24, slice-image-lightbox): Mikey asked
+// Image lightbox (2026-12-24, slice-image-lightbox): Operator asked
 // to click an image to enlarge it. Every image surface (channel,
 // DM, Mentions, Activity, collab/docs images) opens an overlay
 // outside #msgs -- fit to window, zoom by click/wheel/buttons/
@@ -111,5 +111,5 @@ test('caption, download and open-original wire from the image', () => {
   assert.match(script, /getElementById\('lb-open'\)\.href=src/);
   // No email ids in the caption path: author is the chosen name.
   assert.doesNotMatch(script.slice(script.indexOf('function fileHtml'),
-    script.indexOf('function activityHtml')), /@gmail|@xoned/);
+    script.indexOf('function activityHtml')), /@example\.invalid/);
 });

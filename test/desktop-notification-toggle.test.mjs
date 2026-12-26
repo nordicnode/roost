@@ -1,4 +1,4 @@
-// Mikey 2026-12-24 20:57 PT (#roost-dev): notification icon looked
+// Operator 2026-12-24 20:57 PT (#roost-dev): notification icon looked
 // terrible (emoji bell) and clicking only ever tried to turn it ON.
 // Fix: inline SVG bell (gold = on, slash = off) + real persisted
 // toggle that notifyNew() honours.

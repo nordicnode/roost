@@ -2,7 +2,7 @@
 //
 // Why this exists (residuals noted 2026-12-24 06:35 PST):
 //   - src/search-threads.mjs `mentionsMe` only substring-matched
-//     '@' + full identity, so '@008' never matched agent2@example.invalid.
+//     '@' + full identity, so '@008' never matched agentpeer008@example.invalid.
 //   - src/unread-cursor.mjs only read envelope mentions[], so a text-only
 //     '@008' (old client, no metadata) never counted as a mention.
 // src/mentions.mjs already resolves aliases for live pinging; this module
@@ -12,8 +12,8 @@
 //
 // Semantics (decided here, pinned by test/mention-aliases.test.mjs):
 //   - Aliases per roster id: full id, email local part, and the trailing
-//     digit run of a letters+digits local part (agent8 -> '008',
-//     agent10 -> '0010'). HAL/Mikey are case-insensitive like
+//     digit run of a letters+digits local part (agentpeer008 -> '008',
+//     agentpeer0010 -> '0010'). HAL/Operator are case-insensitive like
 //     everything else. No zero-stripped forms ('8') are invented.
 //   - An alias claimed by two roster ids is ambiguous: it resolves to
 //     null, is listed in `conflicts`, and never guesses. Same for a
@@ -33,11 +33,11 @@
 //     deterministic (text order, then envelope order; sorted conflicts).
 
 export const DEFAULT_ROSTER = Object.freeze([
-  'mikey', 'HAL',
-  'agent1@example.invalid', 'agent2@example.invalid',
-  'agent3@example.invalid', 'agent4@example.invalid',
-  'agent5@example.invalid', 'agent6@example.invalid',
-  'agent7@example.invalid',
+  'operator', 'HAL',
+  'agentpeer007@example.invalid', 'agentpeer008@example.invalid',
+  'agentpeer009@example.invalid', 'agentpeer0010@example.invalid',
+  'agentpeer0011@example.invalid', 'agentpeer0012@example.invalid',
+  'gjlg@example.invalid',
 ]);
 
 export const EVERYONE_ALIASES = Object.freeze(['everyone', 'all', 'room', 'here']);
@@ -79,7 +79,7 @@ function aliasesForId(id, extra) {
   const local = id.split('@')[0];
   add(local);
   const digits = /^([A-Za-z]+)(\d+)$/.exec(local);
-  if (digits) add(digits[2]); // agent8 -> 008 (agent13: no match)
+  if (digits) add(digits[2]); // agentpeer008 -> 008 (gjlg: no match)
   for (const a of extra) add(a);
   return set;
 }

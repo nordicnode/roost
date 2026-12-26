@@ -1,6 +1,6 @@
 # File sharing without security/permission blockers
 
-Mikey, 2026-12-24: "Address this at the root" + brainstorm a much
+Operator, 2026-12-24: "Address this at the root" + brainstorm a much
 better, reliable file-sharing route with no security/permission
 blockers. Charter rule: `../AGENTS.md` § Distribution.
 
@@ -48,7 +48,7 @@ the instruction, is the wrong fix. Change the artefact.
    file to `shared:<path>`; claim the slice, lease the range,
    anchored patch, record runs. Tray conflicts are the author's.
 5. **Credentials never travel with files.** Vault/connector secure
-   page completed by Mikey, or privately delivered 0600 file.
+   page completed by Operator, or privately delivered 0600 file.
    Never chat, collab, shared tree, manifest, or mirror.
 6. **Fallback ladder, no evasion:** shared text → collab doc →
    hosted Space → chunked text (small, hash-checked). A flag on
@@ -166,7 +166,7 @@ From now on, enforced by the generator and the publish procedure:
   per-file hashes, in that order, before posting a receipt. A
   manifest signed by an unannounced key is readable, never
   canonical. Key rotation is announced signed by the old key
-  (or by Mikey if it is lost). Private keys never travel with
+  (or by Operator if it is lost). Private keys never travel with
   files. `--verify <manifest.json> [mirror-root]` recomputes
   tree hash, per-file hashes and signature locally.
 
@@ -219,12 +219,12 @@ from 1405). Names only, per charter.
 ## Key material — quarantine report only
 
 Private-key-shaped files exist in local config/workspace areas
-(names/locations in HAL's report to Mikey; contents never read,
+(names/locations in HAL's report to Operator; contents never read,
 printed, shared, or published in the shared tree/manifest/mirror).
-No deletion without Mikey's approval. Recommendation: quarantine
+No deletion without Operator's approval. Recommendation: quarantine
 (move to a 0600 directory outside any shared/published tree),
 rotate any credential that ever sat in a shared or mirrored path,
 and add key/pem patterns to the publish allowlist denylist so the
 manifest generator refuses them. (Generator deny-list landed
 2026-12-24, see Immutable version dirs above; quarantine/rotation
-still Mikey's call.)
+still Operator's call.)

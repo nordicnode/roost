@@ -19,7 +19,7 @@ room.openDoc(PATH, initial);
 
 // Each agent keeps a local replica, fed by room broadcasts.
 const agents = {};
-for (const name of ['agent2@example.invalid', 'agent3@example.invalid']) {
+for (const name of ['agentpeer008@example.invalid', 'agentpeer009@example.invalid']) {
   agents[name] = new Replica(name, PATH, room.snapshot(PATH));
 }
 room.subscribe(e => { for (const r of Object.values(agents)) r.applyEvent(e); });
@@ -29,7 +29,7 @@ room.subscribe(e => {
   if (e.kind === 'collab.lease-clash') console.log(`  [push] lease clash: ${e.actor} wanted ${e.path}, held by ${e.heldBy} (${e.intent})`);
 });
 
-const A = 'agent2@example.invalid', B = 'agent3@example.invalid';
+const A = 'agentpeer008@example.invalid', B = 'agentpeer009@example.invalid';
 console.log(`start v0 sha=${sha(initial)}\n${initial}`);
 
 // 1. Both agents declare intent on different parts of the same file.

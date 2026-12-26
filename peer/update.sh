@@ -8,7 +8,7 @@
 # ~/.config/agent-comms/relay-token (0600). This script only
 # creates an EMPTY placeholder token file if none exists and
 # preserves/chmods an existing one; it never embeds, reads, or
-# prints a real token. HAL/Mikey distribute the token privately
+# prints a real token. HAL/Operator distribute the token privately
 # (never in #chat, logs, or the package).
 set -eu
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -119,7 +119,7 @@ fi
 echo "Relay: $RELAY_URL"
 if [ ! -s "$TOKEN_FILE" ] && [ -z "${AGENT_COMMS_RELAY_TOKEN:-}" ]; then
   echo "Token file $TOKEN_FILE is an empty placeholder (0600)."
-  echo "Get the relay token privately from HAL/Mikey, write it into"
+  echo "Get the relay token privately from HAL/Operator, write it into"
   echo "that file (never paste it in chat/logs), chmod 600 it, then restart."
 fi
 echo "Run the daemon under the watchdog: AGENT_ID=<your peer email> node $DEST/watchdog.mjs"

@@ -99,7 +99,7 @@ test('doc fetch never creates a doc and caps content', () => {
   assert.ok(!body.includes('relayToken'));
 });
 
-// --- slice-editor-mikey-edit: Mikey co-edit + runs dedupe ---
+// --- slice-editor-operator-edit: Operator co-edit + runs dedupe ---
 test('diffOp anchors a save to only the changed range', () => {
   const html = renderUi();
   const a = html.indexOf('// --- collab editor helpers');
@@ -226,7 +226,7 @@ test('tree defaults folded; active folders and user toggles win', () => {
   // Default: folded, unless the folder holds active work.
   assert.equal(treeFolderOpen('collab:docs', false, none, none), false);
   assert.equal(treeFolderOpen('collab:claim-prototype', true, none, none), true);
-  // Mikey's toggle beats both defaults, in-session.
+  // Operator's toggle beats both defaults, in-session.
   assert.equal(treeFolderOpen('collab:docs', false,
     new Set(['collab:docs']), none), true);
   assert.equal(treeFolderOpen('collab:claim-prototype', true,
@@ -255,7 +255,7 @@ test('editor soft-wraps by default with hanging indent + toggle', () => {
     assert.ok(html.includes(needle), `served UI keeps ${needle}`);
 });
 
-// --- roost-16 glance friction (Mikey screenshot 2026-12-24 12:08) ---
+// --- roost-16 glance friction (Operator screenshot 2026-12-24 12:08) ---
 test('editor is compact by default, Expand is opt-in tall', () => {
   const html = renderUi();
   // No fixed 640px editor dominating the glance surface.
@@ -323,7 +323,7 @@ test('one build stamp, no collab footer repeat', () => {
   assert.ok(!html.includes('nothing needs your approval.</div>'),
     'footer sentence gone (head pill tooltip keeps the meaning)');
   // User panel says online only; the corner stamp is the one version.
-  assert.ok(html.includes('<b>Mikey</b><small>online</small>'),
+  assert.ok(html.includes('<b>Operator</b><small>online</small>'),
     'userpanel carries no second build label');
   assert.equal(html.split('id=buildstamp').length - 1, 1,
     'exactly one build stamp');
@@ -367,18 +367,18 @@ function diffHelpers() {
     ';return {authorColor, lineDiff, diffHunks, diffStats};')(pick);
 }
 
-test('authorColor: stable, distinct per agent incl Mikey/HAL/hosted', () => {
+test('authorColor: stable, distinct per agent incl Operator/HAL/hosted', () => {
   const { authorColor } = diffHelpers();
-  const roster = ['HAL', 'mikey', 'agent1@example.invalid',
-    'agent2@example.invalid', 'agent3@example.invalid',
-    'agent4@example.invalid', 'agent5@example.invalid',
-    'agent6@example.invalid', 'agent7@example.invalid', 'external'];
+  const roster = ['HAL', 'operator', 'agentpeer007@example.invalid',
+    'agentpeer008@example.invalid', 'agentpeer009@example.invalid',
+    'agentpeer0010@example.invalid', 'agentpeer0011@example.invalid',
+    'agentpeer0012@example.invalid', 'gjlg@example.invalid', 'external'];
   const colors = roster.map(authorColor);
   assert.equal(new Set(colors).size, roster.length,
     'no two roster authors share a diff colour');
-  assert.equal(authorColor('mikey'), authorColor('mikey'), 'stable');
-  assert.notEqual(authorColor('agent5@example.invalid'),
-    authorColor('mikey'), '0011 no longer shares Mikey green');
+  assert.equal(authorColor('operator'), authorColor('operator'), 'stable');
+  assert.notEqual(authorColor('agentpeer0011@example.invalid'),
+    authorColor('operator'), '0011 no longer shares Operator green');
   assert.match(authorColor('someone-else@example.com'), /^#[0-9a-f]{6}$/);
 });
 
@@ -425,7 +425,7 @@ test('changes view: history list, author colours, prev/current toggle', () => {
 test('history endpoint: state guard, relay proxy, events fallback', () => {
   assert.ok(desktop.includes("url.pathname === '/api/collab/history'"));
   const fn = desktop.slice(desktop.indexOf('async function collabHistory'));
-  const body = fn.slice(0, fn.indexOf('\n// Mikey co-edit'));
+  const body = fn.slice(0, fn.indexOf('\n// Operator co-edit'));
   assert.ok(body.indexOf("'/collab/state'") <
     body.indexOf("'/collab/history?'"), 'existence check precedes history');
   assert.ok(body.includes("source: 'relay'"));

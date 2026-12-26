@@ -1,7 +1,7 @@
 // CSRF/XSS fold (roost-41, Ten slice-desktop-csrf-android-xss,
 // generator shared roost-dev/security-csrf-xss-ten.mjs, 19/19 proof).
 // Desktop: Host/Origin/Sec-Fetch-Site guard + JSON-only mutations
-// (simple-request CSRF as Mikey + DNS rebinding), fileHtml mime/data
+// (simple-request CSRF as Operator + DNS rebinding), fileHtml mime/data
 // validation. Android: msgHtml validation + CSP + native relay pin +
 // scheme filter/bridge strip. Boots the real desktop on a scratch
 // port/HOME with a dead relay; no live relay/PC touched.

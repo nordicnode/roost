@@ -5,7 +5,7 @@
 <title>Roost</title>
 <style>
 :root{--bg:#1e1f22;--panel:#2b2d31;--panel2:#313338;--text:#dbdee1;--muted:#949ba4;
---accent:#f0b232;--link:#00a8fc;--green:#23a55a;--red:#f23f43}
+--accent:#f0b232;--link:#00a8fc;--green:#23a55a;--red:#f23f43;--blurple:#5865f2;--input:#383a40;--white:#f2f3f5;--faint:#80848e}
 *{box-sizing:border-box;margin:0;padding:0}
 body{background:var(--bg);color:var(--text);font:15px/1.45 system-ui,sans-serif;
 height:100dvh;display:flex;flex-direction:column}
@@ -18,9 +18,9 @@ button.primary{background:var(--accent);color:#111;font-weight:600;border:none}
 #chips{display:flex;gap:6px;padding:8px 10px;overflow-x:auto;background:var(--panel)}
 .chip{white-space:nowrap;border-radius:999px;padding:5px 14px;min-height:44px}
 .chip.on{background:var(--accent);color:#111;font-weight:600}
-main{flex:1;overflow-y:auto;padding:10px 14px}
+main{flex:1;overflow-y:auto;padding:10px 14px;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;overflow-anchor:none}
 .msg{margin:2px -6px;padding:3px 56px 3px 6px;border-radius:8px;position:relative;
-touch-action:pan-y;will-change:transform;
+touch-action:pan-y;content-visibility:auto;contain-intrinsic-size:auto 72px;
 -webkit-touch-callout:none;-webkit-user-select:none;user-select:none}
 .msg.armed{background:rgba(88,101,242,.28)}
 .msg.first{margin-top:14px}
@@ -57,7 +57,8 @@ padding:0 2px;font-weight:600}
 .divider{display:flex;align-items:center;gap:10px;color:var(--muted);
 font-size:12px;font-weight:700;margin:18px 0 4px}
 .divider:before,.divider:after{content:"";flex:1;border-top:1px solid #3f4147}
-.seenby{padding:2px 0 4px 42px;color:#80848e;font-size:12px}
+.divider.new{color:var(--red)}
+.divider.new:before,.divider.new:after{border-top-color:var(--red)}
 .typing{padding:8px 0 4px 42px;color:var(--muted);font-size:13px;font-style:italic}
 .badge{display:inline-block;min-width:18px;text-align:center;background:var(--red);
 color:#fff;border-radius:999px;font-size:11px;font-weight:700;padding:0 5px;margin-left:5px}
@@ -107,9 +108,19 @@ header .ver{color:var(--muted);font-size:11px;font-weight:400}
 padding-bottom:calc(8px + env(safe-area-inset-bottom))}
 #composer textarea{flex:1;background:var(--panel2);color:var(--text);border:none;
 border-radius:10px;padding:10px;font:inherit;resize:none;max-height:110px}
+/* 7 tabs must all fit (Operator 2026-12-25: Research offscreen).
+   Root: flex items default min-width:auto, so nowrap labels +
+   inline badges set a min-content floor wider than the phone and
+   the last tab was squeezed out. flex-basis 0 + min-width 0 lets
+   tabs shrink equally; badges overlay instead of widening a tab;
+   overflow-x is only a safety net for very narrow screens. */
 nav{display:flex;background:var(--panel);border-top:1px solid #111;
-padding-bottom:env(safe-area-inset-bottom)}
-nav button{flex:1;background:none;border:none;border-radius:0;padding:11px 0;min-height:52px;color:var(--muted);white-space:nowrap;font-size:13px}
+padding-bottom:env(safe-area-inset-bottom);overflow-x:auto;
+scrollbar-width:none}
+nav::-webkit-scrollbar{display:none}
+nav button{position:relative;flex:1 1 0;min-width:0;background:none;border:none;border-radius:0;padding:11px 1px;min-height:52px;color:var(--muted);white-space:nowrap;overflow:hidden;font-size:12px;letter-spacing:-.2px}
+nav .badge{position:absolute;top:3px;right:1px;margin-left:0;
+min-width:15px;padding:0 4px;font-size:10px;line-height:15px}
 nav button.on{color:var(--accent);font-weight:700}
 #login{padding:28px 20px;max-width:440px;margin:auto;width:100%}
 #login h1{margin-bottom:6px}#login p{color:var(--muted);margin-bottom:16px}
@@ -124,7 +135,7 @@ border-radius:10px;padding:12px;font:inherit}
 .card{background:var(--panel2);border-radius:10px;padding:10px 12px;margin:8px 0}
 .card small{color:var(--muted)}
 .card.tap{cursor:pointer}
-/* Mobile collab glance (0.4.6, Mikey: walls of text — who/what/
+/* Mobile collab glance (0.4.6, Operator: walls of text — who/what/
    where at a glance). People cards first, changed files compact,
    runs/leases/tray/all-docs/activity collapsed in folds, editor
    and diff only on tap. Every tappable row >=44px. */
@@ -215,9 +226,9 @@ pre.doc{white-space:pre-wrap;word-break:break-word;background:var(--panel2);
 border-radius:10px;padding:12px;font:13px/1.5 ui-monospace,monospace}
 #earlier{display:block;margin:4px auto 10px}
 #newPill{position:fixed;left:50%;transform:translateX(-50%);
-bottom:calc(150px + env(safe-area-inset-bottom));z-index:70;
+bottom:calc(138px + env(safe-area-inset-bottom));z-index:70;
 background:#5865f2;color:#fff;border:none;border-radius:999px;
-padding:8px 18px;font-weight:600;box-shadow:0 8px 24px rgba(0,0,0,.45)}
+min-height:44px;padding:10px 20px;font-size:15px;font-weight:600;box-shadow:0 8px 24px rgba(0,0,0,.45)}
 
 /* Doc reader + folder groups (0.4.7: Bond section_key reader;
    0.4.8: Bond ranked search/deep-link, Nord glance chips/empty;
@@ -277,6 +288,30 @@ color:var(--text);border:1px solid var(--panel2);padding:6px 12px;font-size:13px
 .thread-chips .chip.on{background:var(--accent);color:#111;font-weight:700}
 #previewList{color:var(--muted);font-size:13px;margin-left:8px;overflow-wrap:anywhere}
 .hidden{display:none!important}
+
+/* Research tab, Discord look (Operator 2026-12-25 16:45): shared
+   tokens, embed seat cards, blurple primary -- same as desktop. */
+.research-progress{height:6px;border-radius:999px;background:var(--bg);overflow:hidden;margin:8px 0 2px}
+.research-progress i{display:block;height:100%;background:var(--blurple)}
+.research-stage{display:inline-block;border-radius:999px;padding:1px 8px;font-size:11px;font-weight:700;background:var(--bg);color:var(--muted);text-transform:capitalize}
+.research-stage.researching{color:#8fc7f2}.research-stage.synthesis{color:var(--accent)}
+.research-stage.action{color:#7ee2a8}
+#research-q{width:100%;box-sizing:border-box;background:var(--input);color:var(--text);border:0;border-radius:8px;padding:11px 12px;font:inherit;font-size:15px;margin-top:8px}
+#research-q::placeholder{color:var(--faint)}
+.card.research-seat{border-left:4px solid #4e5058;border-radius:4px}
+.card.research-seat-dissent{border-left:4px solid var(--accent);border-radius:4px}
+.research-head{color:var(--muted);font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.02em}
+#research-preview,#research-launch{background:var(--blurple);color:#fff;border:0;border-radius:3px;font-weight:500}
+.research-plan-btn{background:none;border:0;padding:0;text-align:left;color:var(--white);font-size:15px}
+
+.profile-sheet h3{margin:4px 0 2px;font-size:20px}
+.usage-bar{height:8px;border-radius:999px;background:#1e1f22;overflow:hidden;margin:5px 0 12px}
+.usage-bar i{display:block;height:100%;background:#23a55a;border-radius:999px}
+.usage-bar i.low{background:#f0b232}.usage-bar i.crit{background:#f23f43}
+.usage-lab{display:flex;justify-content:space-between;font-size:14px}
+.usage-note{color:#b5bac1;font-size:13px;line-height:1.45}
+.bench-badge{display:inline-block;background:#f23f43;color:#fff;border-radius:4px;padding:2px 7px;font-size:11px;font-weight:700;text-transform:uppercase}
+.who[data-profile]{cursor:pointer}
 </style></head><body>
 
 <section id="login" class="hidden">
@@ -293,7 +328,7 @@ color:var(--text);border:1px solid var(--panel2);padding:6px 12px;font-size:13px
 </section>
 
 <div id="app" class="hidden" style="display:flex;flex-direction:column;height:100dvh">
-  <header><b>Roost <span class="ver">0.4.9</span></b><span class="sub" id="status">connecting…</span>
+  <header><b>Roost <span class="ver" id="app-ver">0.4.22</span></b><span class="sub" id="status">connecting…</span>
     <button id="logout">Log out</button></header>
   <div id="banner"></div>
   <div id="chips"></div>
@@ -315,6 +350,7 @@ color:var(--text);border:1px solid var(--panel2);padding:6px 12px;font-size:13px
     <button data-tab="activity">Activity</button>
     <button data-tab="collab">Collab</button>
     <button data-tab="jobs">Jobs</button>
+    <button data-tab="research">Research</button>
   </nav>
 </div>
 <div id="sheet" role="dialog" aria-modal="true" aria-label="Message actions">
@@ -334,11 +370,11 @@ color:var(--text);border:1px solid var(--panel2);padding:6px 12px;font-size:13px
 'use strict';
 // Internal roster ids are routing only; UI shows chosen names.
 const PEERS = [
-  ['HAL','HAL'], ['agent1@example.invalid','Bond'],
-  ['agent2@example.invalid','Nord'], ['agent3@example.invalid','Nine'],
-  ['agent4@example.invalid','Ten'], ['agent5@example.invalid','Wren'],
-  ['agent6@example.invalid','Muse'], ['agent7@example.invalid','Lark']];
-const NAME = Object.fromEntries([...PEERS, ['mikey','Mikey']]);
+  ['HAL','HAL'], ['agentpeer007@example.invalid','Bond'],
+  ['agentpeer008@example.invalid','Nord'], ['agentpeer009@example.invalid','Nine'],
+  ['agentpeer0010@example.invalid','Ten'], ['agentpeer0011@example.invalid','Wren'],
+  ['agentpeer0012@example.invalid','Muse'], ['gjlg@example.invalid','Lark']];
+const NAME = Object.fromEntries([...PEERS, ['operator','Operator']]);
 const CHANNELS = ['chat','roost-dev','osdf-dev','busker-dev'];
 const native = window.RoostNative || null;
 const store = {
@@ -375,6 +411,13 @@ let flashId = null;
 let gestureActive = false; // poll re-render must not kill a swipe/long-press
 let historyOk = true, lastOkAt = 0, authBad = false;
 let stickBottom = true, forceScroll = true;
+// NEW divider (parity with desktop roost-98, Operator 2026-12-25
+// 16:49 PST): snapshot read cursor on conversation entry, mark
+// first unread, dismiss once viewed at the bottom (dwell), on
+// composer touch/typing, send, or jump-to-latest. Android had
+// no NEW divider at all before this.
+let dividerAt = 0, dividerFor = '', dividerDismissed = false,
+  dividerTimer = 0;
 let collabFetchedAt = 0, collabStale = false, collabQuery = '';
 let collabDoc = null, collabLease = null, collabMsg = '';
 let collabFolds = new Set(); // open folds survive the 3s poll
@@ -389,25 +432,33 @@ let collabSummaries = {}; // path -> reader summary (content already
 let pendingDocLink = null; // deep link stashed before login
 let collabHist = null, collabHistKey = '', collabHistLoading = false;
 // Canonical identity id: envelope ids are canonical already, but a
-// stray 'hal'/'Mikey'/chosen-name/short-number author still maps to
+// stray 'hal'/'Operator'/chosen-name/short-number author still maps to
 // the roster id, so colour + name stay stable either way.
+const canonicalCache = new Map();
 function canonicalId(a) {
+  const raw = String(a ?? '');
+  if (canonicalCache.has(raw)) return canonicalCache.get(raw);
+  const out = canonicalIdUncached(a);
+  if (canonicalCache.size > 500) canonicalCache.clear();
+  canonicalCache.set(raw, out); return out;
+}
+function canonicalIdUncached(a) {
   const s = String(a ?? '').trim();
   if (NAME[s]) return s;
   const low = s.toLowerCase();
-  for (const [id, name] of [...PEERS, ['mikey','Mikey']])
+  for (const [id, name] of [...PEERS, ['operator','Operator']])
     if (id.toLowerCase() === low || name.toLowerCase() === low
         || id.split('@')[0].toLowerCase() === low) return id;
-  if (/^\d+$/.test(low)) return 'nordicnode' + low + '@gmail.com';
+  if (/^\d+$/.test(low)) return 'agentpeer' + low + '@example.invalid';
   return s || 'unknown';
 }
 // Desktop shortHandle: unnamed/unknown authors show 007/gjlg style,
 // never a full email and never a bare 'unknown' when a handle exists.
 const shortHandle = a => { const s = String(a ?? '').trim();
   if (s === 'HAL') return 'HAL';
-  if (s.toLowerCase() === 'mikey') return 'Mikey';
+  if (s.toLowerCase() === 'operator') return 'Operator';
   const local = s.split('@')[0] || 'unknown';
-  const m = /^nordicnode(\d+)$/i.exec(local); if (m) return m[1];
+  const m = /^agentpeer(\d+)$/i.exec(local); if (m) return m[1];
   const letters = (/^[A-Za-z]+/.exec(local) || [''])[0];
   return letters && letters.length < local.length
     ? letters.slice(0, 12) : local.slice(0, 16) || 'unknown'; };
@@ -418,11 +469,11 @@ const displayName = id => { const c = canonicalId(id);
 // Stable identity colours — exact desktop roster map (agent-room.mjs
 // AUTHOR_COLORS), keyed by identity id, never by chosen name, so a
 // rename keeps the colour and phone matches desktop.
-const AUTHOR_COLORS = {'HAL':'#f23f43','mikey':'#57f287',
-  'agent1@example.invalid':'#eb459e','agent2@example.invalid':'#3498db',
-  'agent3@example.invalid':'#00b8d9','agent4@example.invalid':'#e67e22',
-  'agent5@example.invalid':'#9b59b6','agent6@example.invalid':'#e3b341',
-  'agent7@example.invalid':'#5865f2','external':'#95a5a6','unknown':'#7f8c8d'};
+const AUTHOR_COLORS = {'HAL':'#f23f43','operator':'#57f287',
+  'agentpeer007@example.invalid':'#eb459e','agentpeer008@example.invalid':'#3498db',
+  'agentpeer009@example.invalid':'#00b8d9','agentpeer0010@example.invalid':'#e67e22',
+  'agentpeer0011@example.invalid':'#9b59b6','agentpeer0012@example.invalid':'#e3b341',
+  'gjlg@example.invalid':'#5865f2','external':'#95a5a6','unknown':'#7f8c8d'};
 function colorFor(a) {
   const k = canonicalId(a);
   if (AUTHOR_COLORS[k]) return AUTHOR_COLORS[k];
@@ -434,16 +485,16 @@ const initials = a => { const s = displayName(a);
   return /^\d+$/.test(s) ? s.slice(-2)
     : s.replace(/[^A-Za-z0-9]/g,'').slice(0,2).toUpperCase() || '??'; };
 const avatar = (a, big) => `<span class="av${big ? ' big' : ''}" style="background:${colorFor(a)}">${esc(initials(a))}</span>`;
-const whoHtml = a => `<span class="who" style="color:${colorFor(a)}">${esc(displayName(a))}</span>`;
-// Mention aliases mirror desktop: chosen names, HAL/mikey, numbers.
-const ALIAS = { hal: 'HAL', mikey: 'mikey' };
-for (const [id, name] of [...PEERS, ['mikey','Mikey']]) {
+const whoHtml = a => `<span class="who" data-profile="${esc(a)}" style="color:${colorFor(a)}">${esc(displayName(a))}</span>`;
+// Mention aliases mirror desktop: chosen names, HAL/operator, numbers.
+const ALIAS = { hal: 'HAL', operator: 'operator' };
+for (const [id, name] of [...PEERS, ['operator','Operator']]) {
   ALIAS[id.toLowerCase()] = id;
   ALIAS[id.split('@')[0].toLowerCase()] = id;
   ALIAS[name.toLowerCase()] = id;
 }
 for (const n of ['007','008','009','0010','0011','0012'])
-  ALIAS[n] = 'nordicnode' + n + '@gmail.com';
+  ALIAS[n] = 'agentpeer' + n + '@example.invalid';
 function parseMentions(text) {
   const mentions = []; let everyone = false;
   for (const m of String(text ?? '').matchAll(/@([A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)?)/g)) {
@@ -454,14 +505,18 @@ function parseMentions(text) {
   }
   return { mentions, everyone };
 }
+const menCache = new WeakMap();
 function menOf(m) {
+  if (m && typeof m === 'object' && menCache.has(m)) return menCache.get(m);
   const t = parseMentions(m?.payload?.text), out = [...t.mentions];
   for (const id of (Array.isArray(m?.mentions) ? m.mentions : []))
     if (!out.includes(id)) out.push(id);
-  return { mentions: out, everyone: t.everyone || m?.mention_everyone === true };
+  const r = { mentions: out, everyone: t.everyone || m?.mention_everyone === true };
+  if (m && typeof m === 'object') menCache.set(m, r);
+  return r;
 }
-const pingsMe = m => m.from !== 'mikey' && !!m.channel
-  && (menOf(m).mentions.includes('mikey') || menOf(m).everyone);
+const pingsMe = m => m.from !== 'operator' && !!m.channel
+  && (menOf(m).mentions.includes('operator') || menOf(m).everyone);
 function hiMentions(html) { // html is already escaped
   return html.replace(/@([A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)?)/g,
     (whole, tok) => {
@@ -469,18 +524,72 @@ function hiMentions(html) { // html is already escaped
       const ev = ['everyone','all','room','here'].includes(t);
       const id = ALIAS[t];
       if (!ev && !id) return whole;
-      return `<span class="mention${(ev || id === 'mikey') ? ' mention-me' : ''}">@${esc(ev ? 'everyone' : displayName(id))}</span>`;
+      return `<span class="mention${(ev || id === 'operator') ? ' mention-me' : ''}">@${esc(ev ? 'everyone' : displayName(id))}</span>`;
     });
 }
 const convKey = () => tab === 'dms' && dmPeer ? 'dm:' + dmPeer : '#' + channel;
+// Read cursor (pip resurrection root fix, 0.4.19): message
+// timestamps, never phone wall clock -- relay ts vs a skewed phone
+// clock left the cursor behind seen messages, so the pip hid while
+// viewing (current channel excluded from counts) and resurrected
+// on switching. Merge monotonically with storage on every write.
+function mergeReadAt(stored) {
+  if (!stored || typeof stored !== 'object') return;
+  for (const [k, v] of Object.entries(stored)) {
+    const n = Number(v) || 0;
+    if (n > (readAt[k] || 0)) readAt[k] = n;
+  }
+}
+function latestMsgTs(key) {
+  let latest = 0;
+  for (const m of messages) {
+    const hit = key === 'mentions' ? pingsMe(m)
+      : key.startsWith('#') ? m.channel === key.slice(1)
+      : key.startsWith('dm:') ? !m.channel
+          && (m.from === key.slice(3) || m.to === key.slice(3))
+      : false;
+    if (hit) latest = Math.max(latest, m.ts || 0);
+  }
+  return latest;
+}
 function markRead(key) {
-  readAt[key || convKey()] = Date.now();
+  const k = key || convKey();
+  try { mergeReadAt(JSON.parse(localStorage.getItem('roost_read') || '{}')); } catch {}
+  const latest = latestMsgTs(k);
+  if (latest > (readAt[k] || 0)) readAt[k] = latest;
   try { localStorage.setItem('roost_read', JSON.stringify(readAt)); } catch {}
 }
+// --- NEW divider lifecycle (test extracts this block) ---
+const DIVIDER_DWELL_MS = 2500;
+function dividerViewed(s) { return !!(s && s.dividerAt && !s.dismissed
+  && s.atBottom && s.focused && !s.hidden); }
+function dismissDivider() { clearTimeout(dividerTimer); dividerTimer = 0;
+  if (!dividerAt || dividerDismissed) return false;
+  dividerDismissed = true; render(); return true; }
+function maybeDismissDivider(delay) {
+  const m = $('main');
+  const viewed = dividerViewed({ dividerAt, dismissed: dividerDismissed,
+    atBottom: !!m && (stickBottom
+      || m.scrollHeight - m.scrollTop - m.clientHeight < 80),
+    focused: typeof document.hasFocus !== 'function'
+      || document.hasFocus(),
+    hidden: document.hidden });
+  if (!viewed) { clearTimeout(dividerTimer); dividerTimer = 0; return; }
+  if (delay === 0) { dismissDivider(); return; }
+  if (dividerTimer) return;
+  const forKey = convKey();
+  dividerTimer = setTimeout(() => { dividerTimer = 0;
+    if (convKey() === forKey) maybeDismissDivider(0); },
+    delay == null ? DIVIDER_DWELL_MS : delay);
+}
+function resetDivider(key) { clearTimeout(dividerTimer); dividerTimer = 0;
+  dividerAt = readAt[key] || 0; dividerFor = key;
+  dividerDismissed = false; }
+// --- end NEW divider lifecycle ---
 const badgeLabel = n => n > 99 ? '99+' : String(n);
-// Relay must be exactly Mikey's HTTPS funnel (PC 8766 behind
+// Relay must be exactly Operator's HTTPS funnel (PC 8766 behind
 // Tailscale Funnel, works on 5G). The desktop app on 8765 acts as
-// Mikey and must never be pointed at / exposed, and the token must
+// Operator and must never be pointed at / exposed, and the token must
 // never be sent to any other host a stray edit could name.
 const FUNNEL_HOST = 'relay.example.invalid';
 function relayError(v) {
@@ -583,7 +692,7 @@ function sameReplyTarget(a, b) {
 function targetFitsConversation(target, { channel = null, dmPeer = null } = {}) {
   if (!target?.msg_id) return false;
   if (channel) return target.channel === channel;
-  if (dmPeer) return !target.channel && (target.from === dmPeer || target.from === 'mikey');
+  if (dmPeer) return !target.channel && (target.from === dmPeer || target.from === 'operator');
   return false;
 }
 // Staged-file identity in send order: name+size+sha when known.
@@ -624,14 +733,15 @@ function makeAttempt(input) {
            fingerprint: sendAttemptFingerprint(input) };
 }
 
-async function publish({ to = null, channel: ch = null, text, file = null, reply_to = null, ids = null }) {
+async function publish({ to = null, channel: ch = null, text, file = null, reply_to = null, reply_to_from = null, ids = null }) {
   const men = parseMentions(text);
   const sendIds = ids || mintSendIds();
   const e = { v: 1, msg_id: sendIds.msg_id, group_id: sendIds.group_id,
-    from: 'mikey', to, channel: ch, seq: sendIds.seq, kind: file ? 'file' : (ch ? 'channel' : 'dm'),
+    from: 'operator', to, channel: ch, seq: sendIds.seq, kind: file ? 'file' : (ch ? 'channel' : 'dm'),
     payload: { text, idempotency_key: sendIds.msg_id, ...(file ? { file } : {}) },
-    mentions: men.mentions, mention_everyone: men.everyone,
-    reply_to, ts: Date.now(), ack: 'sent' };
+    mentions: reply_to_from && !men.mentions.includes(reply_to_from) ? [...men.mentions, reply_to_from] : men.mentions,
+    mention_everyone: men.everyone,
+    reply_to, reply_to_from, ts: Date.now(), ack: 'sent' };
   const r = await apiJson('/publish', { method: 'POST',
     headers: { 'content-type': 'application/json' }, body: JSON.stringify(e) });
   if (!r.ok) throw new Error('publish refused');
@@ -639,14 +749,25 @@ async function publish({ to = null, channel: ch = null, text, file = null, reply
   return r;
 }
 
+const msgById = new Map();
 function ingest(list) {
+  let added = 0;
   for (const m of list || []) {
     if (!m.msg_id || seenIds.has(m.msg_id)) continue;
-    seenIds.add(m.msg_id); messages.push(m);
+    seenIds.add(m.msg_id); messages.push(m); added++;
+    msgById.set(m.msg_id, m);
+    if (m.group_id && !msgById.has(m.group_id)) msgById.set(m.group_id, m);
     lastTs = Math.max(lastTs, Number(m.ts) || 0);
   }
+  if (!added) return 0; // poll no-op: no sort, caller skips render
   messages.sort((a, b) => (a.ts || 0) - (b.ts || 0));
-  if (messages.length > 3000) messages = messages.slice(-3000);
+  if (messages.length > 3000) {
+    messages = messages.slice(-3000);
+    msgById.clear();
+    for (const m of messages) { msgById.set(m.msg_id, m);
+      if (m.group_id && !msgById.has(m.group_id)) msgById.set(m.group_id, m); }
+  }
+  return added;
 }
 
 function showBanner() {
@@ -663,9 +784,11 @@ function showBanner() {
   } else b.style.display = 'none';
 }
 async function pollHistory() {
+  let added = 0;
   try {
-    const d = await apiJson('/history?agent=mikey&since=' + lastTs + '&limit=500');
-    historyOk = true; authBad = false; lastOkAt = Date.now(); ingest(d.messages);
+    const d = await apiJson('/history?agent=operator&since=' + lastTs + '&limit=500');
+    historyOk = true; authBad = false; lastOkAt = Date.now();
+    added = ingest(d.messages);
   } catch (e) {
     historyOk = false; // old relay without /history: send still works
     if (e.status === 401 || e.status === 403) authBad = true;
@@ -674,28 +797,56 @@ async function pollHistory() {
     : historyOk ? 'connected'
     : 'relay unreachable or needs the /history update — sending may still work';
   showBanner();
+  return added;
 }
 // Page backwards through relay history (before=<oldest ts>).
 async function loadEarlier() {
   const oldest = messages.length ? Math.min(...messages.map(m => m.ts || Infinity)) : 0;
   if (!oldest || !isFinite(oldest)) return 0;
-  const d = await apiJson('/history?agent=mikey&before=' + oldest + '&limit=500');
+  const d = await apiJson('/history?agent=operator&before=' + oldest + '&limit=500');
   const before = messages.length; ingest(d.messages);
   return messages.length - before;
 }
+let presenceSig = '';
 async function pollPresence() {
   try {
-    const ids = ['mikey', ...PEERS.map(p => p[0])].join(',');
+    const ids = ['operator', ...PEERS.map(p => p[0])].join(',');
     const d = await apiJson('/presence-all?agents=' + encodeURIComponent(ids));
     presence = d.live || {}; presDetail = d.presence_detail || {};
     const online = PEERS.filter(p => isOnline(p[0])).length;
     if (historyOk && !authBad) $('status').textContent = online + ' of 8 online';
-  } catch {}
+    // Render only when something the UI shows actually changed:
+    // online/typing-active buckets (so expiry still re-renders),
+    // display names. Seen markers are NOT in the sig (0.4.16:
+    // seen-by display removed, Operator 2026-12-25 15:50 PST) so a
+    // seen change cannot rebuild/shift the chat. Raw timestamps
+    // churn every heartbeat and must not rebuild the chat DOM.
+    const sig = PEERS.map(([id]) => { const v = presence[id] || {},
+      det = presDetail[id] || {};
+      return [id, v.display_name || '', isOnline(id) ? 1 : 0,
+        det.typing_channel || '',
+        Date.now() - (Number(det.typing_at) || 0) < 90000 ? det.typing_at : 0,
+        det.usage?.state || '', det.usage?.weekly_remaining_pct ?? '',
+        det.usage?.bonus_remaining_pct ?? '',
+        det.bench?.benched ? 'benched' : '',
+      ].join(':'); }).join('|');
+    const changed = sig !== presenceSig; presenceSig = sig;
+    return changed;
+  } catch { return false; }
 }
 function isOnline(id) {
   const v = presence[id]; if (!v) return false;
   return v.ws_live || v.polling
     || (v.last_seen_at && Date.now() - v.last_seen_at < (v.seen_window_ms || 45000));
+}
+// Exact running build (Operator 2026-12-25 13:53 PST): one version
+// constant for header + presence, compared with canonical
+// android_version so the People list can flag an outdated phone.
+const ANDROID_VERSION = '0.4.22';
+const ANDROID_STARTED_AT = Date.now();
+function androidClientInfo() {
+  return { kind: 'android', version: ANDROID_VERSION,
+    started_at: ANDROID_STARTED_AT };
 }
 async function heartbeat() {
   // Seen marker for the newest message in the open conversation, so
@@ -709,22 +860,22 @@ async function heartbeat() {
         group_id: latest.group_id || null, at: Date.now() } : undefined;
   try { await api('/heartbeat', { method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ agent: 'mikey', client: 'android', seen }) }); } catch {}
+    body: JSON.stringify({ agent: 'operator', client: 'android', client_info: androidClientInfo(), seen }) }); } catch {}
 }
 let lastTypingAt = 0, lastTypingTarget = '';
 async function sendTyping(on) {
   const target = tab === 'dms' && dmPeer ? dmPeer : channel;
   try { await api('/typing', { method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ agent: 'mikey', channel: target, on }) }); } catch {}
+    body: JSON.stringify({ agent: 'operator', channel: target, on, client: 'android', client_info: androidClientInfo() }) }); } catch {}
 }
 async function pollActivity() {
-  try { activity = (await apiJson('/activity?agent=mikey')).messages || []; }
+  try { activity = (await apiJson('/activity?agent=operator')).messages || []; }
   catch {}
 }
 async function pollCollab() {
   try {
-    collab = await apiJson('/collab/state?agent=mikey');
+    collab = await apiJson('/collab/state?agent=operator');
     collabFetchedAt = Date.now(); collabStale = false;
   } catch { collabStale = true; } // keep last glance, labelled stale below
 }
@@ -732,7 +883,7 @@ async function pollCollab() {
 function parentOf(m) {
   if (m.parent && m.parent.from) return m.parent;
   if (!m.reply_to) return null;
-  return messages.find(r => r.msg_id === m.reply_to || r.group_id === m.reply_to)
+  return msgById.get(m.reply_to)
     || activity.find(r => r.msg_id === m.reply_to || r.group_id === m.reply_to) || null;
 }
 function replyQuoteHtml(m) {
@@ -743,16 +894,10 @@ function replyQuoteHtml(m) {
   const txt = String(p.text || p.payload?.text || p.payload?.file?.name || '').slice(0, 140);
   return `<div class="replyquote" data-jump="${esc(p.msg_id || '')}" style="border-left-color:${colorFor(p.from)}">↩ <b style="color:${colorFor(p.from)}">${esc(displayName(p.from))}</b>${where}: ${esc(txt)}</div>`;
 }
-function seenByFor(m) {
-  return PEERS.map(p => p[0]).filter(a => a !== m.from
-    && [presDetail[a]?.seen, ...(presDetail[a]?.seen_history || [])]
-      .filter(Boolean)
-      .some(x => x.msg_id === m.msg_id || (m.group_id && x.group_id === m.group_id)));
-}
 function typingHtml(target) {
   const who = PEERS.map(p => p[0]).filter(a => isOnline(a)
     && (presDetail[a]?.typing_channel === target
-      || (a === target && presDetail[a]?.typing_channel === 'mikey'))
+      || (a === target && presDetail[a]?.typing_channel === 'operator'))
     && Date.now() - (Number(presDetail[a]?.typing_at) || 0) < 90000);
   if (!who.length) return '';
   const names = who.slice(0, 4).map(a =>
@@ -766,14 +911,14 @@ function typingHtml(target) {
 const BASIS_LABEL = {'dm':'DM','mention':'@mention','reply-to':'reply',
   'reply-to+mention':'reply + @mention','name':'named',
   'recent-speaker':'recent speaker','recent-speaker-other':'recent speaker',
-  'everyone':'@everyone','room':'room','room-mikey':'room',
+  'everyone':'@everyone','room':'room','room-operator':'room',
   'reply-to-unknown':'reply (parent unseen)','name-announce':'announcement'};
 function addressedOf(m, opts = {}) {
   if (m.address_reason && 'addressed_to' in m)
     return { to: m.addressed_to, basis: m.address_basis || m.address_reason,
       confidence: m.address_confidence || 'medium' };
   if (opts.activity) return { to: m.to, basis: 'dm', confidence: 'high' };
-  if (!m.channel) return { to: m.to || 'mikey', basis: 'dm', confidence: 'high' };
+  if (!m.channel) return { to: m.to || 'operator', basis: 'dm', confidence: 'high' };
   const men = menOf(m);
   if (men.everyone) return { to: 'room', basis: 'everyone', confidence: 'high' };
   if (men.mentions.length) return { to: men.mentions, basis: 'mention', confidence: 'high' };
@@ -793,7 +938,7 @@ function addressedOf(m, opts = {}) {
       && (Number(m.ts) || 0) - (Number(r.ts) || 0) <= 5 * 60e3);
     if (prior) return { to: prior.from, basis: 'recent-speaker', confidence: 'low' };
   }
-  return { to: 'room', basis: m.from === 'mikey' ? 'room-mikey' : 'room',
+  return { to: 'room', basis: m.from === 'operator' ? 'room-operator' : 'room',
     confidence: 'medium' };
 }
 function addressedChip(m, opts = {}) {
@@ -860,39 +1005,75 @@ function msgHtml(m, opts = {}) {
     ? `<div class="head">${avatar(m.from, true)}${whoHtml(m.from)}
        <span class="when">${new Date(m.ts).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'})}</span>${addressedChip(m, opts)}</div>`
     : '';
-  const sb = opts.seen ? seenByFor(m) : [];
-  const seen = sb.length
-    ? `<div class="seenby">Seen by ${sb.map(a => `<span style="color:${colorFor(a)}">${esc(displayName(a))}</span>`).join(', ')}</div>` : '';
   return `<div class="msg${first ? ' first' : ' grouped'}${pingsMe(m) ? ' pinged' : ''}${flashId === m.msg_id ? ' flash' : ''}" id="msg-${esc(m.msg_id)}" data-msgid="${esc(m.msg_id)}"${opts.noReply ? ' data-noswipe="1"' : ''}>
     ${opts.noReply ? '' : `<button class="replybtn" data-reply="${esc(m.msg_id)}" title="Reply">↩</button>`}
     ${head}${replyQuoteHtml(m)}
-    <div class="body">${hiMentions(esc(m.payload?.text || ''))}</div>${img}</div>${seen}`;
+    <div class="body">${hiMentions(esc(m.payload?.text || ''))}</div>${img}</div>`;
 }
-// Grouped list with date dividers, like desktop: header only on the
-// first of a run (same author within 5 min), seen-by on Mikey's /
-// @everyone / latest messages.
+// Grouped list with date dividers, like desktop: header only on
+// the first of a run (same author within 5 min). No seen-by row
+// (0.4.16, Operator 2026-12-25 15:50 PST); the heartbeat seen
+// marker above still posts for agents.
 function msgListHtml(list, opts = {}) {
-  let html = '', prev = null, prevDay = '';
-  const latest = list[list.length - 1];
+  let html = '', prev = null, prevDay = '', newShown = false;
   for (const m of list) {
     const day = new Date(m.ts).toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' });
     if (day !== prevDay) { html += `<div class="divider"><span>${esc(day)}</span></div>`; prevDay = day; prev = null; }
+    if (!newShown && opts.dividerAt && !dividerDismissed
+        && (m.ts || 0) > opts.dividerAt && m.from !== 'operator') {
+      html += '<div class="divider new"><span>NEW</span></div>';
+      newShown = true; prev = null;
+    }
     const first = !prev || prev.from !== m.from || (m.ts - prev.ts) > 5 * 60e3 || !!m.reply_to;
     prev = m;
-    html += msgHtml(m, { first, noReply: opts.noReply, activity: opts.activity,
-      seen: m === latest || m.from === 'mikey' || menOf(m).everyone });
+    html += msgHtml(m, { first, noReply: opts.noReply, activity: opts.activity });
   }
   return html;
 }
+// Delegated message wiring (0.4.15 perf): one listener set on
+// #main for every message, however long the list. The old code
+// attached 5 listeners + 2 hint spans to EVERY rendered message
+// on EVERY poll re-render, which is what made scrolling jank.
+let msgWiringDone = false;
 function wireMessages() {
-  document.querySelectorAll('[data-reply]').forEach(b =>
-    b.onclick = e => { e.stopPropagation(); startReply(b.dataset.reply); });
-  document.querySelectorAll('[data-jump]').forEach(q =>
-    q.onclick = () => jumpTo(q.dataset.jump));
-  document.querySelectorAll('.msg:not([data-noswipe])').forEach(el => wireSwipe(el));
+  if (msgWiringDone) return; msgWiringDone = true;
+  const main = $('main');
+  main.addEventListener('click', e => {
+    const rb = e.target.closest && e.target.closest('[data-reply]');
+    if (rb) { e.stopPropagation(); startReply(rb.dataset.reply); return; }
+    const q = e.target.closest && e.target.closest('[data-jump]');
+    if (q) jumpTo(q.dataset.jump);
+  });
+  main.addEventListener('contextmenu', e => { // contextmenu preventDefault on messages
+    if (e.target.closest && e.target.closest('.msg')) e.preventDefault(); });
+  main.addEventListener('touchstart', e => {
+    const el = e.target.closest && e.target.closest('.msg:not([data-noswipe])');
+    if (el) wireSwipe(el, e);
+  }, { passive: true });
+  main.addEventListener('touchmove', e => swipeMove(e), { passive: true });
+  main.addEventListener('touchend', e => swipeEnd(e));
+  main.addEventListener('touchcancel', e => swipeEnd(e));
 }
 function jumpTo(id) {
-  const el = id && document.getElementById('msg-' + id);
+  let el = id && document.getElementById('msg-' + id);
+  if (!el && id) {
+    // Target older than the rendered window: widen the window to
+    // include it, re-render once, then jump.
+    const m = msgById.get(id);
+    if (m) {
+      const list = m.channel
+        ? messages.filter(x => x.channel === m.channel)
+        : messages.filter(x => !x.channel
+            && (x.from === dmPeer || x.to === dmPeer));
+      const i = list.findIndex(x => x.msg_id === id);
+      if (i >= 0) {
+        windowByKey[convKey()] = Math.max(windowByKey[convKey()] || 0,
+          list.length - i + 20);
+        forceScroll = false; render();
+        el = document.getElementById('msg-' + id);
+      }
+    }
+  }
   if (!el) return;
   flashId = id; el.classList.add('flash');
   el.scrollIntoView({ block: 'center', behavior: 'smooth' });
@@ -914,7 +1095,8 @@ function startReply(id) {
 // with a ↩ hint + haptic tick. Long-press (450ms, still finger)
 // opens the action sheet (Reply / Copy). The ↩ button stays for
 // discoverability. Horizontal intent only: vertical scroll
-// (touch-action:pan-y) is never hijacked.
+// (touch-action:pan-y) is never hijacked. Hints are created lazily
+// for the one touched message, never for the whole list.
 const SWIPE_ARM = 56;
 function openSheet(id) {
   const m = messages.find(x => x.msg_id === id)
@@ -939,68 +1121,115 @@ function openSheet(id) {
   };
   if (navigator.vibrate) navigator.vibrate(20);
 }
+
+// Agent profile sheet (Operator 2026-12-25 16:47 PST): tap an
+// author name to see weekly + bonus remaining, reset,
+// stale/unknown, bench state.
+function openProfile(id) {
+  const det = presDetail[id] || {}, live = presence[id] || {};
+  const u = det.usage || live.usage || null;
+  const b = det.bench || live.bench || null;
+  const bar = (label, rem, extra) => rem === null || rem === undefined
+    ? `<div class="usage-lab"><span>${label}</span><b>unknown</b></div>`
+    : `<div class="usage-lab"><span>${label}${extra ? ' · ' + esc(extra) : ''}</span><b>${rem}% remaining</b></div>`
+      + `<div class="usage-bar"><i class="${rem <= 10 ? 'crit' : rem <= 25 ? 'low' : ''}" style="width:${Math.max(0, Math.min(100, rem))}%"></i></div>`;
+  const fmtT = n => n === null || n === undefined ? ''
+    : n >= 1e9 ? (Math.round(n / 1e8) / 10) + 'B tokens left'
+    : n >= 1e6 ? (Math.round(n / 1e5) / 10) + 'M tokens left'
+    : n + ' tokens left';
+  let usage;
+  if (!u || u.state === 'unknown')
+    usage = '<p class="usage-note">Usage unknown — this agent has not reported yet.</p>';
+  else {
+    const ageMin = u.checked_at
+      ? Math.max(0, Math.round((Date.now() - u.checked_at) / 60000)) : null;
+    usage = bar('Weekly', u.weekly_remaining_pct)
+      + bar('Bonus', u.bonus_remaining_pct, fmtT(u.bonus_tokens_left))
+      + '<p class="usage-note">'
+      + (u.total_remaining_pct !== null && u.total_remaining_pct !== undefined
+        ? 'Total remaining <b>' + u.total_remaining_pct + '%</b> · ' : '')
+      + (u.weekly_reset_at ? 'Weekly reset ' + esc(new Date(u.weekly_reset_at).toLocaleString())
+        : u.weekly_reset_text ? 'Weekly reset ' + esc(u.weekly_reset_text) : 'Reset unknown')
+      + (ageMin !== null ? ' · reported ' + (ageMin < 1 ? 'just now' : ageMin + 'm ago') : '')
+      + (u.state === 'stale' ? ' · <b>Stale</b>' : '') + '</p>';
+  }
+  $('sheetPanel').innerHTML = '<div class="profile-sheet">'
+    + `<h3>${esc(displayName(id))}</h3>`
+    + (b?.benched ? '<span class="bench-badge">Benched</span>'
+      + '<p class="usage-note">Total remaining ' + (b.total_remaining_pct ?? '?')
+      + '% — blind to assignments, jobs, research and wakes except the bench notice; held work reassigned.</p>' : '')
+    + '<h4>Usage remaining</h4>' + usage
+    + (id !== 'operator' ? `<button class="primary" id="profileDm">Message ${esc(displayName(id))}</button>` : '')
+    + '<button id="profileClose">Close</button></div>';
+  $('sheet').style.display = 'block';
+  $('profileClose').onclick = closeSheet;
+  const dm = $('profileDm');
+  if (dm) dm.onclick = () => { closeSheet(); tab = 'dms'; dmPeer = id; render(); };
+}
+document.addEventListener('click', e => {
+  const a = e.target.closest?.('[data-profile]');
+  if (a) openProfile(a.dataset.profile);
+});
 function closeSheet() { $('sheet').style.display = 'none'; }
 const sheetOpen = () => $('sheet').style.display === 'block';
-function wireSwipe(el) {
-  let x0 = 0, y0 = 0, dx = 0, active = false, horiz = false;
-  let longTimer = null, longFired = false, ticked = false;
+let swipe = null;
+function wireSwipe(el, e) {
+  if (e.touches.length !== 1) return;
+  const t = e.touches[0];
   const hintL = document.createElement('span');
   hintL.className = 'swipehint left'; hintL.textContent = '↩';
   const hintR = document.createElement('span');
   hintR.className = 'swipehint right'; hintR.textContent = '↩';
   el.append(hintL, hintR);
-  const clearLong = () => { if (longTimer) clearTimeout(longTimer); longTimer = null; };
-  el.addEventListener('contextmenu', e => e.preventDefault());
-  el.addEventListener('touchstart', e => {
-    if (e.touches.length !== 1) { clearLong(); return; }
-    const t = e.touches[0]; x0 = t.clientX; y0 = t.clientY;
-    dx = 0; active = true; horiz = false; longFired = false; ticked = false;
-    gestureActive = true;
-    clearLong();
-    longTimer = setTimeout(() => {
-      if (!active || horiz) return;
-      longFired = true; el.classList.add('armed');
-      openSheet(el.dataset.msgid);
-    }, 450);
-  }, { passive: true });
-  el.addEventListener('touchmove', e => {
-    if (!active) return;
-    const t = e.touches[0], mx = t.clientX - x0, my = t.clientY - y0;
-    if (Math.abs(mx) > 10 || Math.abs(my) > 10) clearLong();
-    if (!horiz && Math.abs(mx) > 14 && Math.abs(mx) > Math.abs(my) * 1.6) horiz = true;
-    if (!horiz) return;
-    dx = Math.max(-90, Math.min(90, mx));
-    const armed = Math.abs(dx) > SWIPE_ARM;
-    if (armed && !ticked) { ticked = true;
-      if (navigator.vibrate) navigator.vibrate(15); }
-    if (!armed) ticked = false;
-    el.style.transition = 'none';
-    el.style.transform = `translateX(${dx}px)`;
-    const hint = dx >= 0 ? hintL : hintR, other = dx >= 0 ? hintR : hintL;
-    const k = Math.min(1, Math.abs(dx) / SWIPE_ARM);
-    hint.style.opacity = String(k);
-    hint.style.transform = `translateY(-50%) scale(${0.7 + 0.3 * k})`;
-    hint.classList.toggle('armed', armed);
-    other.style.opacity = '0';
-  }, { passive: true });
-  const end = e => {
-    clearLong();
-    if (!active) return; active = false; gestureActive = false;
-    el.classList.remove('armed');
-    el.style.transition = 'transform .18s';
-    el.style.transform = '';
-    for (const h of [hintL, hintR]) { h.style.opacity = '0';
-      h.classList.remove('armed'); }
-    if (longFired) { // swallow the click so it can't open the
-      // lightbox / jump / reply button under the sheet
-      const swallow = ev => { ev.preventDefault(); ev.stopPropagation(); };
-      el.addEventListener('click', swallow, { capture: true, once: true });
-      setTimeout(() => el.removeEventListener('click', swallow, true), 400);
-    } else if (horiz && Math.abs(dx) > SWIPE_ARM) startReply(el.dataset.msgid);
-    dx = 0; horiz = false; longFired = false;
-  };
-  el.addEventListener('touchend', end);
-  el.addEventListener('touchcancel', end);
+  swipe = { el, x0: t.clientX, y0: t.clientY, dx: 0, horiz: false,
+    longFired: false, ticked: false, hintL, hintR, longTimer: null };
+  gestureActive = true;
+  swipe.longTimer = setTimeout(() => {
+    if (!swipe || swipe.el !== el || swipe.horiz) return;
+    swipe.longFired = true; el.classList.add('armed');
+    openSheet(el.dataset.msgid);
+  }, 450);
+}
+function swipeMove(e) {
+  if (!swipe || e.touches.length !== 1) return;
+  const { el } = swipe, t = e.touches[0];
+  const mx = t.clientX - swipe.x0, my = t.clientY - swipe.y0;
+  if ((Math.abs(mx) > 10 || Math.abs(my) > 10) && swipe.longTimer) {
+    clearTimeout(swipe.longTimer); swipe.longTimer = null;
+  }
+  if (!swipe.horiz && Math.abs(mx) > 14 && Math.abs(mx) > Math.abs(my) * 1.6)
+    swipe.horiz = true;
+  if (!swipe.horiz) return;
+  swipe.dx = Math.max(-90, Math.min(90, mx));
+  const armed = Math.abs(swipe.dx) > SWIPE_ARM;
+  if (armed && !swipe.ticked) { swipe.ticked = true;
+    if (navigator.vibrate) navigator.vibrate(15); }
+  if (!armed) swipe.ticked = false;
+  el.style.transition = 'none';
+  el.style.transform = `translateX(${swipe.dx}px)`;
+  const hint = swipe.dx >= 0 ? swipe.hintL : swipe.hintR;
+  const other = swipe.dx >= 0 ? swipe.hintR : swipe.hintL;
+  const k = Math.min(1, Math.abs(swipe.dx) / SWIPE_ARM);
+  hint.style.opacity = String(k);
+  hint.style.transform = `translateY(-50%) scale(${0.7 + 0.3 * k})`;
+  hint.classList.toggle('armed', armed);
+  other.style.opacity = '0';
+}
+function swipeEnd(e) {
+  if (!swipe) return;
+  const { el, dx, horiz, longFired, hintL, hintR } = swipe;
+  if (swipe.longTimer) clearTimeout(swipe.longTimer);
+  swipe = null; gestureActive = false;
+  el.classList.remove('armed');
+  el.style.transition = 'transform .18s';
+  el.style.transform = '';
+  hintL.remove(); hintR.remove();
+  if (longFired) { // swallow the click so it can't open the
+    // lightbox / jump / reply button under the sheet
+    const swallow = ev => { ev.preventDefault(); ev.stopPropagation(); };
+    el.addEventListener('click', swallow, { capture: true, once: true });
+    setTimeout(() => el.removeEventListener('click', swallow, true), 400);
+  } else if (horiz && Math.abs(dx) > SWIPE_ARM) startReply(el.dataset.msgid);
 }
 function renderReplyChip() {
   const el = $('replyChip'), r = replyDrafts[convKey()];
@@ -1015,7 +1244,7 @@ async function hydrateImages() {
   for (const img of document.querySelectorAll('img[data-filekey]')) {
     const key = img.dataset.filekey; img.removeAttribute('data-filekey');
     try {
-      const r = await api('/file?agent=mikey&key=' + encodeURIComponent(key));
+      const r = await api('/file?agent=operator&key=' + encodeURIComponent(key));
       img.src = URL.createObjectURL(await r.blob());
     } catch { img.alt = 'image unavailable'; }
   }
@@ -1033,7 +1262,7 @@ async function collabPost(path, body) {
   // success; tray-shaped patch results still return for handling.
   const r = await relayFetch(path, { method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ agent: 'mikey', ...body }) });
+    body: JSON.stringify({ agent: 'operator', ...body }) });
   const d = await r.json().catch(() => ({}));
   if (d.status === 'tray' || d.tray || d.proposal_id) return d;
   if (!r.ok || d.ok === false)
@@ -2299,7 +2528,7 @@ async function loadCollabHist() {
   if (collabHistKey === key && collabHist) return;
   collabHistLoading = true;
   try {
-    const q = new URLSearchParams({ agent: 'mikey', path: d.path,
+    const q = new URLSearchParams({ agent: 'operator', path: d.path,
       version: String(d.version), against: 'prev' });
     collabHist = await apiJson('/collab/history?' + q);
     collabHistKey = key;
@@ -2345,17 +2574,48 @@ async function withdrawTray(id) {
 }
 
 function unreadFor(key, pred) {
-  return messages.filter(m => pred(m) && m.from !== 'mikey'
+  return messages.filter(m => pred(m) && m.from !== 'operator'
     && (m.ts || 0) > (readAt[key] || 0)).length;
 }
+// One pass over messages for every badge (nav + channel chips),
+// cached until messages/read-state/view change. The old code
+// re-scanned the whole pool ~12x per render, re-parsing mentions
+// each time.
+let countsCache = { key: '', val: null };
+function unreadCounts() {
+  const key = [messages.length, lastTs, tab, channel, dmPeer || '',
+    JSON.stringify(readAt)].join('|');
+  if (countsCache.key === key) return countsCache.val;
+  const val = { mention: 0, dm: 0, chan: {} };
+  for (const c of CHANNELS) val.chan[c] = [0, 0];
+  for (const m of messages) {
+    if (m.from === 'operator') continue;
+    const ts = m.ts || 0;
+    if (m.channel && val.chan[m.channel]) {
+      if (!(tab === 'chat' && m.channel === channel)
+          && ts > (readAt['#' + m.channel] || 0)) {
+        val.chan[m.channel][0]++;
+        if (pingsMe(m)) val.chan[m.channel][1]++;
+      }
+    } else if (!m.channel && !(tab === 'dms' && dmPeer === m.from)
+        && ts > (readAt['dm:' + m.from] || 0)) val.dm++;
+    // A ping read in its own channel must not resurrect on the
+    // Mentions pip (same rule as desktop roost-96).
+    if (tab !== 'mentions' && ts > (readAt.mentions || 0)
+        && ts > (readAt['#' + m.channel] || 0) && pingsMe(m))
+      val.mention++;
+  }
+  countsCache = { key, val };
+  return val;
+}
 function renderNavBadges() {
-  const mentionN = tab === 'mentions' ? 0
-    : unreadFor('mentions', m => pingsMe(m));
-  const dmN = PEERS.reduce((n, [id]) => n + (tab === 'dms' && dmPeer === id ? 0
-    : unreadFor('dm:' + id, m => !m.channel && m.from === id)), 0);
+  const counts = unreadCounts();
+  const mentionN = counts.mention;
+  const dmN = counts.dm;
   document.querySelectorAll('#nav button').forEach(b => {
     const label = { chat: 'Chat', mentions: 'Mentions', dms: 'DMs',
-      activity: 'Activity', collab: 'Collab', jobs: 'Jobs' }[b.dataset.tab];
+      activity: 'Activity', collab: 'Collab', jobs: 'Jobs',
+      research: 'Research' }[b.dataset.tab] ?? b.dataset.tab;
     const jobsP5 = jobsList
       .filter(j => j.state === 'open' && Number(j.priority) >= 5).length;
     const n = b.dataset.tab === 'mentions' ? mentionN
@@ -2376,28 +2636,67 @@ function saveDrafts() {
 // the topmost visible message, move live <img> nodes across, stick
 // to bottom only within 80px, pill new messages instead of jumping.
 let renderedLatestKey = null, renderedLatestId = null, newBelowCount = 0;
+// Render window (0.4.15 perf): only the newest MSG_WINDOW
+// messages of a conversation are in the DOM. Load earlier widens
+// the window over already-loaded history before fetching more.
+// A 500-message channel used to rebuild ~500 DOM subtrees with
+// listeners on every 3s/5s poll — that was the scroll jank.
+const MSG_WINDOW = 80;
+let windowByKey = {}, lastWindowHidden = 0, lastConvListLen = 0;
+let lastScrollAt = 0, scrollRenderTimer = null;
+function windowed(list, key) {
+  const n = windowByKey[key] || MSG_WINDOW;
+  lastConvListLen = list.length;
+  lastWindowHidden = Math.max(0, list.length - n);
+  return list.slice(-n);
+}
+// Anchor-preserve on ingest (0.4.17, th-d4a9403266bf86fc): Operator
+// scrolled up and new messages/tags shifted his reading position
+// even after 0.4.15/0.4.16. Roots: (1) the 80-message render
+// window evicted the oldest rendered message per arrival, so the
+// anchor message itself could fall out of the DOM and the numeric
+// scrollTop fallback shifted; (2) WebView native scroll anchoring
+// also adjusted scrollTop on rebuild, double-compensating the
+// manual align (overflow-anchor:none on main now); (3) late layout
+// (image hydrate, content-visibility sizing) moved content after
+// the one synchronous align. Fix: freeze the window start while
+// scrolled up (grow it by the arrival count), capture an anchor
+// CHAIN (topmost visible + next 4, first survivor wins), and
+// re-align on the next frame if the user has not scrolled since.
+function growWindowForIngest(o) {
+  // Pure: window size that keeps every previously rendered message
+  // rendered after arrivals, only while scrolled up in the same
+  // conversation. Near bottom / switched / forced: unchanged.
+  if (!o || !o.scrolledUp) return o ? o.window : MSG_WINDOW;
+  const arrived = Math.max(0, (o.listLen || 0) - (o.prevListLen || 0));
+  return Math.max(o.window || MSG_WINDOW,
+    (o.prevShown || 0) + arrived);
+}
+let renderedWin = { key: null, shown: 0, listLen: 0 };
 function scrollAnchorOf(main) {
   const mr = main.getBoundingClientRect();
-  const hit = document.elementFromPoint(mr.left + 60, mr.top + 8);
-  let el = hit && hit.closest ? hit.closest('.msg[id^="msg-"]') : null;
-  if (!el || !main.contains(el)) {
-    el = null;
-    for (const c of main.querySelectorAll('.msg[id^="msg-"]')) {
-      if (c.getBoundingClientRect().bottom > mr.top + 1) { el = c; break; }
-    }
-  }
-  if (!el) return null;
-  return { id: el.id.slice(4),
-    offset: Math.round(el.getBoundingClientRect().top - mr.top) };
+  const msgs = [...main.querySelectorAll('.msg[id^="msg-"]')];
+  let start = msgs.findIndex(c =>
+    c.getBoundingClientRect().bottom > mr.top + 1);
+  if (start < 0) return null;
+  const chain = msgs.slice(start, start + 5).map(el => ({
+    id: el.id.slice(4),
+    offset: Math.round(el.getBoundingClientRect().top - mr.top) }));
+  return { id: chain[0].id, offset: chain[0].offset, chain };
 }
 function alignScrollAnchor(main, a) {
-  if (!a || !a.id) return false;
-  const el = document.getElementById('msg-' + a.id);
-  if (!el || !main.contains(el)) return false;
+  if (!a) return false;
+  const chain = a.chain && a.chain.length ? a.chain : [a];
   const mr = main.getBoundingClientRect();
-  main.scrollTop += Math.round(el.getBoundingClientRect().top - mr.top)
-    - a.offset;
-  return true;
+  for (const c of chain) {
+    if (!c || !c.id) continue;
+    const el = document.getElementById('msg-' + c.id);
+    if (!el || !main.contains(el)) continue;
+    main.scrollTop += Math.round(el.getBoundingClientRect().top - mr.top)
+      - c.offset;
+    return true;
+  }
+  return false;
 }
 function preserveMsgImgs(main) {
   const map = new Map();
@@ -2417,22 +2716,31 @@ function restoreMsgImgs(main, map) {
 }
 function updateNewPill() {
   const pill = $('newPill'); if (!pill) return;
-  pill.classList.toggle('hidden', !newBelowCount);
-  if (newBelowCount) pill.textContent =
-    '\u2193 ' + newBelowCount + ' new message'
-    + (newBelowCount === 1 ? '' : 's');
+  const main = $('main');
+  const inConv = tab === 'chat' || (tab === 'dms' && dmPeer);
+  const dist = main ? main.scrollHeight - main.scrollTop
+    - main.clientHeight : 0;
+  // Jump-to-latest QoL: whenever scrolled up in a conversation,
+  // not only when new messages arrived below.
+  const show = inConv && (newBelowCount > 0 || dist > 400);
+  pill.classList.toggle('hidden', !show);
+  if (show) pill.textContent = newBelowCount
+    ? '\u2193 ' + newBelowCount + ' new message'
+      + (newBelowCount === 1 ? '' : 's')
+    : '\u2193 Latest';
+  pill.setAttribute('aria-label', 'Jump to latest message');
 }
 
 // --- jobs tab (slice-nord-android-jobs-ui-nord) ---
-// Upload (Mikey 2026-12-25): PDF/MD/TXT picker -> relay
-// POST /jobs/upload?agent=mikey via apiJson/native proxy (Mikey
+// Upload (Operator 2026-12-25): PDF/MD/TXT picker -> relay
+// POST /jobs/upload?agent=operator via apiJson/native proxy (Operator
 // bound token attached natively, JS never holds it). Relay
-// enforces Mikey/HAL only, 10MiB, sniff, extract/dedupe, nudge.
+// enforces Operator/HAL only, 10MiB, sniff, extract/dedupe, nudge.
 let jobsList = [], jobsError = '', jobsFilter = 'open';
-let jobsUploadStatus = 'HAL turns it into job postings';
+let jobsUploadStatus = 'HAL reviews it first, then approves job postings';
 async function pollJobs() {
   try {
-    const d = await apiJson('/jobs?agent=mikey');
+    const d = await apiJson('/jobs?agent=operator');
     jobsList = d.jobs || []; jobsError = '';
   } catch (e) { jobsError = String(e.message || e); }
 }
@@ -2450,13 +2758,18 @@ async function uploadJobsFile(file) {
     let bin = '';
     for (let i = 0; i < buf.length; i += 32768)
       bin += String.fromCharCode(...buf.subarray(i, i + 32768));
-    const r = await apiJson('/jobs/upload?agent=mikey', {
+    const r = await apiJson('/jobs/upload?agent=operator', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ filename: file.name,
         content_base64: btoa(bin) }) });
-    jobsUploadStatus = r.ok
-      ? 'done: ' + r.created + ' jobs created, ' + r.dupes_skipped
+    jobsUploadStatus = r.ok && r.status === 'already_reviewed'
+      ? 'already reviewed by HAL: identical file, no new jobs from '
+        + file.name
+      : r.ok
+      ? 'sent to HAL for review: ' + (r.pending_review ?? 0)
+        + ' candidates pending, ' + r.dupes_skipped
         + ' dupes skipped from ' + file.name
+        + ' — HAL approves before jobs open'
       : 'failed: ' + (r.error || 'upload refused');
     if (r.ok) await pollJobs();
   } catch (e) { jobsUploadStatus = 'failed: ' + (e.message || e); }
@@ -2484,8 +2797,180 @@ function jobsHtml() {
       + ' · ' + esc(j.id) + '</small></div>').join('')
       : '<div class="note">No ' + esc(jobsFilter) + ' jobs.</div>');
 }
+
+// --- research tab (Operator 2026-12-25 16:28 PST) ---
+// Composer -> preview -> approve/launch -> seats/synthesis/
+// dissent/action, same relay /research record as desktop.
+let researchPlans = [], researchSelId = '', researchPreviewA = null;
+let researchMsgA = '', researchBusyA = false, lastResearchHtml = '';
+let researchFormA = { question: '', intent: '', target: '', depth: '', seats: '', action: true };
+async function pollResearch() {
+  try {
+    const d = await apiJson('/research?agent=operator');
+    researchPlans = d.plans || [];
+    if (!researchPlans.some(pl => pl.id === researchSelId))
+      researchSelId = researchPlans.length ? researchPlans[0].id : '';
+  } catch (e) { researchMsgA = 'Failed: ' + (e.message || e); }
+}
+function researchSeatHtmlA(seat) {
+  const claims = (seat.packet && seat.packet.claims) || [];
+  return '<div class="card research-seat' + (seat.role === 'dissent' ? ' research-seat-dissent' : '') + '"><b>' + esc(seat.agent) + ' · ' + esc(seat.seat_id)
+    + '</b> <small>' + (seat.status === 'packet-in' ? 'packet in' : 'waiting')
+    + ' · ' + esc(seat.role) + ' · depth ' + esc(String(seat.depth)) + '</small>'
+    + '<br><small>' + esc(seat.subquestion) + '</small>'
+    + claims.map(c => '<br><small>• <b>' + esc(c.claim) + '</b> ['
+      + esc(c.kind) + ', ' + esc(c.confidence) + '] '
+      + '<a href="' + esc(c.source_url) + '">' + esc(c.source_title)
+      + '</a>, ' + esc(c.source_date) + '</small>').join('')
+    + ((seat.recommendations || []).length
+      ? '<br><small>Recommendations: '
+        + seat.recommendations.map(esc).join(' · ') + '</small>' : '')
+    + '</div>';
+}
+function researchHtml() {
+  const f = researchFormA;
+  const sel = (id, label, opts, val) => '<label>' + label + ' <select id="' + id + '">'
+    + opts.map(([v, l]) => '<option value="' + v + '"'
+      + (String(val) === v ? ' selected' : '') + '>' + l + '</option>').join('')
+    + '</select></label> ';
+  let h = '<div class="card"><span class="research-head">New research mission</span>'
+    + '<textarea id="research-q" rows="3" style="width:100%;box-sizing:border-box" '
+    + 'placeholder="Question or mission">' + esc(f.question) + '</textarea><br>'
+    + sel('research-intent', 'Intent', [['', 'auto'], ['pure-research', 'pure research'],
+      ['codebase', 'codebase'], ['bug-hunt', 'bug hunt'],
+      ['decision-act', 'decision → act'], ['ops', 'ops']], f.intent)
+    + '<label>Target <input type="text" id="research-target" value="'
+    + esc(f.target) + '"></label><br>'
+    + sel('research-depth', 'Depth', [['', 'auto'], ['1', '1'], ['2', '2'], ['3', '3']], f.depth)
+    + sel('research-seats', 'Seats', [['', 'auto'], ['3', '3'], ['5', '5'],
+      ['8', '8'], ['12', '12'], ['16', '16']], f.seats)
+    + '<label><input type="checkbox" id="research-action"'
+    + (f.action ? ' checked' : '') + '> Act on results</label><br>'
+    + '<button id="research-preview"' + (researchBusyA ? ' disabled' : '')
+    + '>Decompose &amp; preview</button>'
+    + (researchMsgA ? '<br><small>' + esc(researchMsgA) + '</small>' : '')
+    + '</div>';
+  if (researchPreviewA && researchPreviewA.plan) {
+    const pl = researchPreviewA.plan;
+    h += '<div class="card"><b>Plan preview — approve to launch</b><br><small>'
+      + esc(pl.type) + ' · ' + (pl.seats || []).length + ' seats · intent '
+      + esc(pl.intent && pl.intent.intent)
+      + (pl.intent && pl.intent.action_required
+        ? ' · action after synthesis' : ' · synthesis is the deliverable')
+      + '</small></div>'
+      + (researchPreviewA.seats || []).map(researchSeatHtmlA).join('')
+      + '<div class="card"><button id="research-launch"'
+      + (researchBusyA ? ' disabled' : '')
+      + '>Approve &amp; launch swarm</button> '
+      + '<button id="research-discard">Discard</button></div>';
+  }
+  if (!researchPlans.length && !researchMsgA)
+    h += '<div class="note">Loading research plans…</div>';
+  h += researchPlans.map(pl => '<div class="card"><span class="research-stage '
+    + esc(pl.stage) + '">' + esc(pl.stage) + '</span> '
+    + '<button class="research-plan-btn" data-research-id="' + esc(pl.id) + '"><b>'
+    + esc(pl.question) + '</b></button><br><small>' + esc(pl.id)
+    + ' · ' + pl.packets_in + '/' + pl.seats_total + ' packets · '
+    + pl.claims + ' claims</small>'
+    + '<div class="research-progress"><i style="width:'
+    + (pl.seats_total ? Math.round(100 * pl.packets_in / pl.seats_total) : 0)
+    + '%"></i></div></div>').join('');
+  const plan = researchPlans.find(pl => pl.id === researchSelId);
+  if (plan) {
+    h += '<div class="card"><b>' + esc(plan.question) + '</b><br><small>'
+      + esc(plan.stage) + ' · ' + plan.packets_in + '/' + plan.seats_total
+      + ' packets · ' + plan.claims + ' sourced claims · '
+      + plan.domains + ' domains</small></div>'
+      + '<div class="sec-title">Seats — live progress</div>'
+      + (plan.seats || []).map(researchSeatHtmlA).join('')
+      + '<div class="sec-title">Dissent</div><div class="card"><small>'
+      + (plan.dissent ? esc(plan.dissent.agent) + ' · ' + esc(plan.dissent.status)
+        + ((plan.dissent.recommendations || []).length
+          ? '<br>' + plan.dissent.recommendations.map(esc).join('<br>') : '')
+        : 'No dissent seat recorded.') + '</small></div>'
+      + '<div class="sec-title">Synthesis</div><div class="card"><small style="white-space:pre-wrap">'
+      + esc(plan.synthesis || 'Not yet — refused until core seats, dissent and source diversity land.')
+      + '</small></div>'
+      + '<div class="sec-title">Action &amp; verification</div>'
+      + (plan.action && (plan.action.decisions || []).length
+        ? plan.action.decisions.map(d => '<div class="card"><b>'
+          + esc(d.status || '') + ' — ' + esc(d.title || '') + '</b>'
+          + (d.verification ? '<br><small>Verify: ' + esc(d.verification) + '</small>' : '')
+          + (d.kill_criteria ? '<br><small>Kill: ' + esc(d.kill_criteria) + '</small>' : '')
+          + '</div>').join('')
+        : '<div class="card"><small>' + (plan.intent && plan.intent.action_required
+          ? 'Action required after synthesis.' : 'Pure research: synthesis is the deliverable.')
+          + '</small></div>');
+  } else if (!researchPlans.length)
+    h += '<div class="note">No research plans yet.</div>';
+  return h;
+}
+function wireResearch(main) {
+  const readForm = () => {
+    const g = id => { const el = main.querySelector('#' + id); return el ? el.value : ''; };
+    researchFormA.question = g('research-q');
+    researchFormA.intent = g('research-intent');
+    researchFormA.target = g('research-target');
+    researchFormA.depth = g('research-depth');
+    researchFormA.seats = g('research-seats');
+    const ac = main.querySelector('#research-action');
+    if (ac) researchFormA.action = ac.checked;
+  };
+  main.querySelectorAll('[data-research-id]').forEach(b => b.onclick = () => {
+    researchSelId = b.dataset.researchId; render(); });
+  const pv = main.querySelector('#research-preview');
+  if (pv) pv.onclick = async () => { readForm();
+    if (researchFormA.question.trim().length < 8) {
+      researchMsgA = 'Failed: question/mission too short.'; render(); return; }
+    researchBusyA = true; researchMsgA = 'Decomposing…'; render();
+    try {
+      const d = await apiJson('/research/preview?agent=operator', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(researchFormA) });
+      if (d.ok) { researchPreviewA = d; researchMsgA = 'Plan ready — approve to launch.'; }
+      else researchMsgA = 'Failed: ' + (d.error || 'preview refused');
+    } catch (e) { researchMsgA = 'Failed: ' + (e.message || e); }
+    researchBusyA = false; render(); };
+  const dc = main.querySelector('#research-discard');
+  if (dc) dc.onclick = () => { researchPreviewA = null; researchMsgA = ''; render(); };
+  const ln = main.querySelector('#research-launch');
+  if (ln) ln.onclick = async () => { readForm();
+    researchBusyA = true; researchMsgA = 'Launching swarm…'; render();
+    try {
+      const d = await apiJson('/research/launch?agent=operator', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(researchFormA) });
+      if (d.ok) { researchPreviewA = null; researchSelId = d.plan.id;
+        researchFormA.question = '';
+        researchMsgA = 'Launched ' + d.plan.id + ' — '
+          + (d.jobs || []).length + ' board jobs, team announced.'; }
+      else researchMsgA = 'Failed: ' + (d.error || 'launch refused');
+    } catch (e) { researchMsgA = 'Failed: ' + (e.message || e); }
+    researchBusyA = false; await pollResearch(); render(); };
+}
+
+function freezeWindowWhileScrolledUp(list, ck, wasNearBottom) {
+  // 0.4.17: same conversation + scrolled up => grow the render
+  // window by arrivals so nothing above/at the anchor is evicted.
+  if (forceScroll || wasNearBottom || renderedWin.key !== ck) return;
+  windowByKey[ck] = growWindowForIngest({
+    window: windowByKey[ck] || MSG_WINDOW,
+    prevShown: renderedWin.shown, prevListLen: renderedWin.listLen,
+    listLen: list.length, scrolledUp: true });
+}
 function render() {
   if (gestureActive || sheetOpen()) return; // next poll re-renders
+  // Never rebuild the DOM mid-scroll: it kills momentum and is
+  // the main source of felt sluggishness. Defer until scroll
+  // settles; at the bottom (following live) render immediately.
+  const mainEl = $('main');
+  if (!forceScroll && mainEl && Date.now() - lastScrollAt < 300
+      && mainEl.scrollHeight - mainEl.scrollTop
+        - mainEl.clientHeight >= 80) {
+    clearTimeout(scrollRenderTimer);
+    scrollRenderTimer = setTimeout(render, 320);
+    return;
+  }
   // Composer draft is per conversation: stash the old one, load the
   // new one, so text typed in #chat can never be sent to a DM.
   const ck = convKey(), ta = $('text');
@@ -2494,6 +2979,9 @@ function render() {
     else delete composerDrafts[lastConvKey];
     ta.value = composerDrafts[ck] || ''; saveDrafts(); refreshPreview();
   }
+  if (dividerFor !== ck
+      && (tab === 'chat' || (tab === 'dms' && dmPeer)))
+    resetDivider(ck);
   lastConvKey = ck;
   const main = $('main');
   const anchorBefore = scrollAnchorOf(main);
@@ -2508,18 +2996,19 @@ function render() {
   if (tab === 'mentions') markRead('mentions');
   renderNavBadges(); renderReplyChip();
   if (tab === 'chat') {
+    const counts = unreadCounts();
     $('chips').innerHTML = CHANNELS.map(c => {
-      const u = c === channel ? 0
-        : unreadFor('#' + c, m => m.channel === c);
-      const mu = c === channel ? 0
-        : unreadFor('#' + c, m => m.channel === c && pingsMe(m));
+      const [u, mu] = counts.chan[c] || [0, 0];
       return `<button class="chip${c === channel ? ' on' : ''}" data-ch="${c}">#${c}${u ? `<span class="badge">${badgeLabel(u)}</span>` : ''}${mu ? `<span class="badge mention-badge">@${badgeLabel(mu)}</span>` : ''}</button>`;
     }).join('');
     document.querySelectorAll('[data-ch]').forEach(b =>
       b.onclick = () => { channel = b.dataset.ch; forceScroll = true; render(); });
     const list = messages.filter(m => m.channel === channel);
+    freezeWindowWhileScrolledUp(list, ck, wasNearBottom);
+    const shown = windowed(list, convKey());
+    renderedWin = { key: ck, shown: shown.length, listLen: list.length };
     main.innerHTML = '<button id="earlier">Load earlier</button>'
-      + (list.length ? msgListHtml(list)
+      + (shown.length ? msgListHtml(shown, { dividerAt })
       : '<div class="note">No messages here yet.</div>')
       + typingHtml(channel);
     wireEarlier(); wireMessages();
@@ -2528,7 +3017,7 @@ function render() {
       const last = [...messages].reverse().find(m => !m.channel
         && (m.from === id || m.to === id));
       const u = unreadFor('dm:' + id, m => !m.channel && m.from === id);
-      const typing = presDetail[id]?.typing_channel === 'mikey'
+      const typing = presDetail[id]?.typing_channel === 'operator'
         && Date.now() - (Number(presDetail[id]?.typing_at) || 0) < 90000;
       return `<div class="row" data-peer="${esc(id)}">
         ${avatar(id)}<span class="dot${isOnline(id) ? ' on' : ''}"></span>
@@ -2540,19 +3029,22 @@ function render() {
   } else if (tab === 'dms') {
     const list = messages.filter(m => !m.channel
       && (m.from === dmPeer || m.to === dmPeer));
+    freezeWindowWhileScrolledUp(list, ck, wasNearBottom);
+    const shown = windowed(list, convKey());
+    renderedWin = { key: ck, shown: shown.length, listLen: list.length };
     main.innerHTML = `<div class="row"><button id="back">‹ DMs</button>
       ${avatar(dmPeer)}<span class="dot${isOnline(dmPeer) ? ' on' : ''}"></span>
       <b style="color:${colorFor(dmPeer)}">${esc(displayName(dmPeer))}</b>
       <small>${isOnline(dmPeer) ? 'online' : 'offline'}</small></div>`
       + '<button id="earlier">Load earlier</button>'
-      + (list.length ? msgListHtml(list)
+      + (shown.length ? msgListHtml(shown, { dividerAt })
          : '<div class="note">No DMs yet.</div>')
       + typingHtml(dmPeer);
     $('back').onclick = () => { dmPeer = null; render(); };
     wireEarlier(); wireMessages();
   } else if (tab === 'mentions') {
-    const list = messages.filter(m => pingsMe(m)).slice(-100);
-    main.innerHTML = '<div class="note">Only @Mikey / @everyone pings — tap one to jump to it.</div>'
+    const list = messages.filter(m => pingsMe(m)).slice(-50);
+    main.innerHTML = '<div class="note">Only @Operator / @everyone pings — tap one to jump to it.</div>'
       + (list.length ? list.map(m =>
           `<div data-mentionjump="${esc(m.msg_id)}" data-ch="${esc(m.channel || '')}">${msgHtml(m, { noReply: true })}</div>`).join('')
         : '<div class="note">Nothing has pinged you yet.</div>');
@@ -2576,7 +3068,7 @@ function render() {
     const list = [...groups.values()]
       .sort((a, b) => (b[b.length-1]?.ts || 0) - (a[a.length-1]?.ts || 0));
     main.innerHTML = '<div class="note">Agent-to-agent DMs (observer view), grouped by pair. They do not ping you.</div>'
-      + (list.length ? list.map((g, i) => {
+      + (list.length ? list.slice(0, 15).map((g, i) => {
           const latest = g[g.length - 1];
           const pair = [latest.from, latest.to];
           return `<details class="card" ${i === 0 ? 'open' : ''}>
@@ -2593,6 +3085,13 @@ function render() {
     });
     const jf = main.querySelector('#jobs-file');
     if (jf) jf.onchange = () => uploadJobsFile(jf.files[0]);
+  } else if (tab === 'research') {
+    const html = researchHtml();
+    if (html !== lastResearchHtml) { // unchanged: no rebuild, scroll kept
+      const keep = main.scrollTop;
+      main.innerHTML = html; lastResearchHtml = html;
+      main.scrollTop = keep; wireResearch(main);
+    }
   } else if (tab === 'collab') {
     if (collabDoc) {
       const d = collabDoc;
@@ -2820,7 +3319,7 @@ function render() {
           <span class="author-chip" style="background:${colorFor(t.agent || t.author)}">${esc(displayName(t.agent || t.author))}</span>
           <span class="grow" data-doc="${esc(t.path || '')}"><b>${esc(baseName(t.path))}</b> · ${esc(t.intent || t.state || t.status || 'open')}</span>
           <span class="pill warn">${esc(t.state || t.status || 'open')}</span>
-          ${(t.agent || t.author) === 'mikey' ? `<button data-withdraw="${esc(t.id || t.proposal_id)}">Withdraw</button>` : ''}
+          ${(t.agent || t.author) === 'operator' ? `<button data-withdraw="${esc(t.id || t.proposal_id)}">Withdraw</button>` : ''}
         </div>`).join('');
       const runsBody = runs.slice(0, 12).map(r => `<div class="fold-row">${runPill(r)}
           <span class="grow">${esc(r.label || r.kind || 'run')}</span>
@@ -2888,7 +3387,7 @@ function render() {
       // Muse thread filter: resolved root + open reply stays open;
       // chip counts over all threads; distinct empty states.
       const threadRes = filterThreads(collab.comments || [],
-        { filter: threadFilter, me: 'mikey', myNames: ['mikey', 'Mikey'] });
+        { filter: threadFilter, me: 'operator', myNames: ['operator', 'Operator'] });
       const threadChips = ['all','open','resolved','mine','mentions','unanswered']
         .map(f => `<button class="chip${threadFilter === f ? ' on' : ''}" data-thread-filter="${f}">${f} ${threadRes.counts?.[f] ?? 0}</button>`).join('');
       const threadsBody = `<div class="thread-chips">${threadChips}</div>`
@@ -2971,20 +3470,40 @@ function render() {
   } else if (!forceScroll) {
     if (!alignScrollAnchor(main, anchorBefore))
       main.scrollTop = keepScroll;
+    else if (convList && !wasNearBottom) {
+      // Late layout (image hydrate / content-visibility sizing)
+      // can move the anchor after the synchronous align; correct
+      // once next frame unless the user scrolled in between.
+      const scrollAt = lastScrollAt;
+      requestAnimationFrame(() => {
+        if (lastScrollAt === scrollAt && !stickBottom)
+          alignScrollAnchor(main, anchorBefore);
+      });
+    }
     if (arrived && convList) newBelowCount += arrived;
   }
   if (forceScroll) newBelowCount = 0;
   forceScroll = false;
   updateNewPill();
+  if (convList && stickBottom) maybeDismissDivider();
   hydrateImages();
 }
 function wireEarlier() {
   const b = $('earlier'); if (!b) return;
   b.onclick = async () => {
-    b.disabled = true; b.textContent = 'Loading…';
     const main = $('main'), h = main.scrollHeight, top = main.scrollTop;
+    if (lastWindowHidden > 0) { // widen over loaded history first
+      windowByKey[convKey()] = (windowByKey[convKey()] || MSG_WINDOW)
+        + MSG_WINDOW;
+      stickBottom = false; render();
+      main.scrollTop = top + (main.scrollHeight - h);
+      return;
+    }
+    b.disabled = true; b.textContent = 'Loading…';
     try {
       const added = await loadEarlier();
+      if (added) windowByKey[convKey()] =
+        (windowByKey[convKey()] || MSG_WINDOW) + MSG_WINDOW;
       stickBottom = false; render();
       main.scrollTop = top + (main.scrollHeight - h);
       if (!added && $('earlier')) $('earlier').textContent = 'No earlier messages';
@@ -3084,7 +3603,7 @@ async function uploadStaged(entry) {
   const staged = entry.file;
   const buf = await staged.arrayBuffer();
   const sha = await sha256Hex(buf);
-  const q = new URLSearchParams({ agent: 'mikey',
+  const q = new URLSearchParams({ agent: 'operator',
     name: staged.name || 'pasted.png',
     mime: staged.type || 'image/png', sha256: sha, size: buf.byteLength });
   const up = await apiJson('/file?' + q, { method: 'POST',
@@ -3098,6 +3617,7 @@ async function uploadStaged(entry) {
 }
 
 async function sendCurrent() {
+  maybeDismissDivider(0);
   const key = convKey();
   const text = $('text').value.trim();
   await restoreStaged();
@@ -3120,8 +3640,8 @@ async function sendCurrent() {
       if (decision.action !== 'reuse-msg-id' || !pendingTextAttempt?.ids)
         pendingTextAttempt = { ...attempt, ids: mintSendIds() };
       await publish(tab === 'dms'
-        ? { to: dmPeer, text, reply_to: replyTo, ids: pendingTextAttempt.ids }
-        : { channel, text, reply_to: replyTo, ids: pendingTextAttempt.ids });
+        ? { to: dmPeer, text, reply_to: replyTo, reply_to_from: replyTo ? (target?.from || null) : null, ids: pendingTextAttempt.ids }
+        : { channel, text, reply_to: replyTo, reply_to_from: replyTo ? (target?.from || null) : null, ids: pendingTextAttempt.ids });
       pendingTextAttempt = null;
     } else {
       // One message per staged file, caption on the first. Ten caption
@@ -3136,10 +3656,10 @@ async function sendCurrent() {
         await persistStaged(key, entry);
         await publish(tab === 'dms'
           ? { to: dmPeer, text: entry.caption, file,
-              reply_to: i === 0 ? replyTo : null,
+              reply_to: i === 0 ? replyTo : null, reply_to_from: i === 0 && replyTo ? (target?.from || null) : null,
               ids: { msg_id: entry.msg_id, group_id: entry.group_id, seq: entry.seq } }
           : { channel, text: entry.caption, file,
-              reply_to: i === 0 ? replyTo : null,
+              reply_to: i === 0 ? replyTo : null, reply_to_from: i === 0 && replyTo ? (target?.from || null) : null,
               ids: { msg_id: entry.msg_id, group_id: entry.group_id, seq: entry.seq } });
         pendingByKey[key] = pendingFor(key).filter(x => x !== entry);
         await deleteStaged(entry.msg_id);
@@ -3260,7 +3780,7 @@ const AC_CANDS = () => [
   ...PEERS.filter(p => p[0] !== 'HAL').map(p =>
     ({ tok: '@' + displayName(p[0]).replace(/[^A-Za-z0-9._-]/g, ''), id: p[0], hint: isOnline(p[0]) ? 'online' : 'offline' })),
   ...['007','008','009','0010','0011','0012'].map(n =>
-    ({ tok: '@' + n, id: 'nordicnode' + n + '@gmail.com', hint: displayName('nordicnode' + n + '@gmail.com') }))];
+    ({ tok: '@' + n, id: 'agentpeer' + n + '@example.invalid', hint: displayName('agentpeer' + n + '@example.invalid') }))];
 let acItems = [];
 function acClose() { $('ac').style.display = 'none'; acItems = []; }
 function acShow() {
@@ -3288,7 +3808,10 @@ function acPick(i) {
   const np = start + c.tok.length + 1;
   ta.focus(); ta.setSelectionRange(np, np); acClose();
 }
+$('text').addEventListener('pointerdown', () => maybeDismissDivider(0));
+$('text').addEventListener('focus', () => maybeDismissDivider());
 $('text').addEventListener('input', () => {
+  maybeDismissDivider(0);
   if ($('text').value) composerDrafts[convKey()] = $('text').value.slice(0, 4000);
   else delete composerDrafts[convKey()];
   saveDrafts();
@@ -3306,15 +3829,26 @@ $('text').addEventListener('paste', e => {
     .find(i => i.type.startsWith('image/'));
   if (item) { e.preventDefault(); setPending(item.getAsFile()); }
 });
+let pillRaf = 0;
 $('main').addEventListener('scroll', () => {
   const m = $('main');
+  lastScrollAt = Date.now();
   stickBottom = m.scrollHeight - m.scrollTop - m.clientHeight < 80;
-  if (stickBottom && newBelowCount) { newBelowCount = 0; updateNewPill(); }
-});
+  if (stickBottom) { if (newBelowCount) newBelowCount = 0;
+    maybeDismissDivider(800); }
+  else { clearTimeout(dividerTimer); dividerTimer = 0; }
+  if (!pillRaf) pillRaf = requestAnimationFrame(() => {
+    pillRaf = 0; updateNewPill(); });
+}, { passive: true });
 $('newPill').onclick = () => {
+  // Render any deferred arrivals first, then jump straight to
+  // the latest message and mark the conversation read.
+  clearTimeout(scrollRenderTimer);
+  forceScroll = true; render();
   const m = $('main');
   m.scrollTop = m.scrollHeight;
-  stickBottom = true; newBelowCount = 0; updateNewPill();
+  stickBottom = true; newBelowCount = 0; markRead(); updateNewPill();
+  maybeDismissDivider(0);
 };
 document.querySelectorAll('#nav button').forEach(b => b.onclick = async () => {
   if (b.dataset.tab !== 'collab' && !(await leaveEdit())) return;
@@ -3324,6 +3858,7 @@ document.querySelectorAll('#nav button').forEach(b => b.onclick = async () => {
   if (tab === 'activity') pollActivity().then(render);
   if (tab === 'collab') pollCollab().then(render);
   if (tab === 'jobs') pollJobs().then(render);
+  if (tab === 'research') pollResearch().then(render);
   render();
 });
 $('logout').onclick = async () => {
@@ -3462,10 +3997,24 @@ async function start() {
   $('text').value = composerDrafts[convKey()] || '';
   render();
   await pollHistory(); await pollPresence(); heartbeat(); render();
-  setInterval(async () => { await pollHistory(); if (tab === 'collab') await pollCollab(); if (tab === 'activity') await pollActivity(); await renewEdit(); if (!collabDoc?.editing) render(); }, 3000);
-  setInterval(async () => { await pollPresence(); if (!collabDoc?.editing) render(); }, 5000);
-  pollJobs().then(render);
-  setInterval(async () => { await pollJobs(); if (!collabDoc?.editing) render(); }, 60000);
+  setInterval(async () => {
+    const added = await pollHistory();
+    if (tab === 'collab') await pollCollab();
+    if (tab === 'activity') await pollActivity();
+    await renewEdit();
+    if (!collabDoc?.editing
+        && (added > 0 || tab === 'collab' || tab === 'activity'))
+      render();
+  }, 3000);
+  setInterval(async () => {
+    const changed = await pollPresence();
+    if (changed && !collabDoc?.editing) render();
+  }, 5000);
+  pollJobs().then(() => { if (tab === 'jobs') render(); });
+  setInterval(async () => {
+    await pollJobs();
+    if (tab === 'jobs' && !collabDoc?.editing) render();
+  }, 60000);
   setInterval(heartbeat, 15000);
   setInterval(showBanner, 5000); // stale banner ages even if polls hang
   if (native) native.startNotifications();
@@ -3490,7 +4039,7 @@ $('connect').onclick = async () => {
   store.relay = relay; store.token = token;
   token = native ? '' : token; $('token').value = '';
   try {
-    await apiJson('/presence?agent=mikey');
+    await apiJson('/presence?agent=operator');
     start();
   } catch (e) {
     store.clear();

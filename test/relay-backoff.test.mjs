@@ -1,5 +1,5 @@
 // Relay-error backoff for the HAL safety poll. PC relay era
-// (2026-12-24, Mikey: rapid polling, Cloudflare quota gone): healthy
+// (2026-12-24, Operator: rapid polling, Cloudflare quota gone): healthy
 // path long-polls wait=20000 on a 2s tick, heartbeat 10s. Failures
 // back off exponentially with jitter and a 30s cap, 429 at least as
 // much as other errors, success resets.

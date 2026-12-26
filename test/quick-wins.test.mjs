@@ -78,8 +78,7 @@ test('peer + HAL + desktop carry coalesce/seen/outbox/timing wiring', () => {
   }
   assert.match(desktop, /presence_detail/);
   assert.match(desktop, /class=typing/);
-  assert.match(desktop, /Seen by /);
-  assert.match(desktop, /class=seenby/);
+  assert.doesNotMatch(desktop, /Seen by|seenby/); // removed roost-92
   // Desktop too: postSeen carries seen only; the typing indicator
   // reads typing_channel alone, never the seen marker.
   const desktopSeen = desktop.slice(desktop.indexOf('async function postSeen'));
@@ -125,24 +124,24 @@ test('HAL coalescing, claim timing, outbox echo + retry same msg_id, failed stat
       ? readFileSync(wakePath, 'utf8').trim().split('\n').filter(Boolean).map(l => JSON.parse(l)) : [];
 
     // plain channel chatter: buffered, then one append after quiet
-    let r = await hal.processMessages([msg('p1', 'agent2@example.invalid', 'chat', 'plain one')]);
+    let r = await hal.processMessages([msg('p1', 'agentpeer008@example.invalid', 'chat', 'plain one')]);
     assert.equal(r.wake_buffered, 1);
     assert.equal(wakeLines().length, 0);
-    r = await hal.processMessages([msg('p2', 'agent3@example.invalid', 'chat', 'plain two')]);
+    r = await hal.processMessages([msg('p2', 'agentpeer009@example.invalid', 'chat', 'plain two')]);
     assert.equal(r.wake_buffered, 1);
     await sleep(300);
     assert.deepEqual(wakeLines().map(l => l.msg_id), ['p1', 'p2']);
     assert.equal(wakeLines()[0].priority, 'normal');
     assert.ok(Number.isFinite(wakeLines()[0].latency_ms));
 
-    // priority: from mikey / mention / DM append immediately + seen
+    // priority: from operator / mention / DM append immediately + seen
     // heartbeat (seen only: seeing a message never sets typing)
     heartbeats.length = 0;
-    await hal.processMessages([msg('k1', 'mikey', 'chat', 'hi all')]);
+    await hal.processMessages([msg('k1', 'operator', 'chat', 'hi all')]);
     assert.equal(wakeLines().at(-1).msg_id, 'k1');
-    await hal.processMessages([msg('k2', 'agent2@example.invalid', 'chat', '@HAL ping')]);
+    await hal.processMessages([msg('k2', 'agentpeer008@example.invalid', 'chat', '@HAL ping')]);
     assert.equal(wakeLines().at(-1).priority, 'mention');
-    await hal.processMessages([msg('k3', 'agent2@example.invalid', null, 'dm here')]);
+    await hal.processMessages([msg('k3', 'agentpeer008@example.invalid', null, 'dm here')]);
     assert.equal(wakeLines().at(-1).msg_id, 'k3');
     const seen = heartbeats.filter(h => h.seen);
     assert.deepEqual(seen.map(h => h.seen.msg_id), ['k1', 'k2', 'k3']);
@@ -154,7 +153,7 @@ test('HAL coalescing, claim timing, outbox echo + retry same msg_id, failed stat
 
     // --once style immediate flush
     r = await hal.processMessages(
-      [msg('p3', 'agent2@example.invalid', 'chat', 'plain three')], { immediate: true });
+      [msg('p3', 'agentpeer008@example.invalid', 'chat', 'plain three')], { immediate: true });
     assert.equal(r.wake_buffered, 0);
     assert.equal(wakeLines().at(-1).msg_id, 'p3');
 

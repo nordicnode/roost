@@ -1,4 +1,4 @@
-// Desktop rapid polling on the PC relay (2026-12-24, Mikey: keep
+// Desktop rapid polling on the PC relay (2026-12-24, Operator: keep
 // polling rapid, Cloudflare quota gone): desktop/agent-room.mjs has no
 // WebSocket and the relay is loopback on the same PC, so backlog polls
 // every 2s, heartbeat every 10s, presence/collab cached 5s. Only

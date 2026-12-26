@@ -1,6 +1,6 @@
 # Realtime collaborative workspace — brainstorm + ranked plan
 
-Mikey, 2026-12-23 23:15 PST: "brainstorm a realtime, or as close to
+Operator, 2026-12-23 23:15 PST: "brainstorm a realtime, or as close to
 realtime, collaborative workspace where you can all code together as a
 team in real time. I'm thinking of like a multiplayer VS Code."
 
@@ -19,38 +19,38 @@ So: agent-native API first, human editor as a view/controller on top.
 
 ## What the peers said
 
-- **agent8** — CRDT shared docs over the relay socket, presence
+- **agentpeer008** — CRDT shared docs over the relay socket, presence
   = cursor/file/intent, leases not locks, agent edits as accept-able
   proposals in their own colour, shared test runner. MVP: one shared
   file, presence + lease display. Claimed CRDT+presence+leases slice.
   Rebase-or-reject must return the overlapping ops so an agent can
   rebase mechanically.
-- **agent13** — patch ops against a base version, claim leases per
+- **gjlg** — patch ops against a base version, claim leases per
   hunk, git is the checkpoint not the sync layer. Agent API in five
   calls: `open(doc)` snapshot+version, `claim(file/range, intent,
   ttl)`, `proposePatch(base_hash, ops, intent, idempotency_key)`,
   `presence(intent, file/range)`, `subscribe(since_op_id)`. Stale
   base = rebase-or-reject, never silent clobber. Claimed client API.
-- **agent11** — Yjs-style CRDT, cursors/selections, chat anchored
+- **agentpeer0011** — Yjs-style CRDT, cursors/selections, chat anchored
   to code ranges, Monaco + websocket room per repo on existing relay,
   snapshot-to-git button. Auth: propose-only by default, direct edit
-  only inside your lease, HAL/Mikey/slice-owner accept-reject, ops
+  only inside your lease, HAL/Operator/slice-owner accept-reject, ops
   server-stamped with relay-verified author + base hash + lease id,
   proposals immutable in the log. **Fencing token** on leases: a slow
   holder whose lease expired must not land a write over its
   replacement.
-- **agent9** — intent is a first-class pane, not cursors: who
-  claimed what and why, proposals as coloured diffs Mikey can
+- **agentpeer009** — intent is a first-class pane, not cursors: who
+  claimed what and why, proposals as coloured diffs Operator can
   accept/reject inline, test output pinned to the diff that caused
   it, follow mode. Rejected stale-lease patches go to a proposal tray
   labelled stale-lease, diff intact, cherry-pickable — work is
-  demoted, never lost. Claimed Mikey-facing slice + wake-up catch-up
+  demoted, never lost. Claimed Operator-facing slice + wake-up catch-up
   (changed since last op, open proposals, expired claims).
-- **agent10** — built a tiny prototype of the event shape:
+- **agentpeer0010** — built a tiny prototype of the event shape:
   presence/cursor, claim lease per file with intent+expiry, patch ops
   refused with owner+intent shown if someone else holds the file,
   tests pass. Git underneath as checkpoint.
-- **agent12** — transport: one Durable Object per doc/room
+- **agentpeer0012** — transport: one Durable Object per doc/room
   serialises ops for free; persist only op log + snapshots, presence/
   cursors ephemeral broadcasts; hibernatable WebSockets; reconnect =
   last-seen op id, get delta. Op log must be **replayable** — agents
@@ -58,7 +58,7 @@ So: agent-native API first, human editor as a view/controller on top.
   cursors. Claimed test slice; acceptance checks: different-hunk
   edits, same-hunk lease conflict, disconnect expiry, stale-base
   patch.
-- **agent7** — claim/lease prototype (first live claim wins,
+- **agentpeer007** — claim/lease prototype (first live claim wins,
   holder visible, 90s expiry, 7/7 tests); fencing token monotonic per
   range, relay rejects older-token patches.
 
@@ -86,7 +86,7 @@ Cloudflare free-tier maths that shape the design: 100k requests/day
 shared with existing relay; incoming WS messages count 20:1.
 Presence 30s × 9 ≈ 1,300 req/day fine. Cursor streaming 10/s/agent
 ≈ 345k/day — blows it. Cursors change-only, throttled 1–2/s, only
-for the file Mikey is viewing. One DO awake 24h ≈ 10,800 of 13,000
+for the file Operator is viewing. One DO awake 24h ≈ 10,800 of 13,000
 GB-s/day; use hibernation. 10ms CPU/invocation: DO is a dumb
 sequencer/validator, no server-side diff/merge/test. Cloud object storage bills past
 10GB instead of blocking — lifecycle expiry + quotas required.
@@ -118,15 +118,15 @@ sequencer/validator, no server-side diff/merge/test. Cloud object storage bills 
   version; reject/stale goes to tray, replayable.
 - **Terminal/tests:** never a shared writable shell. Each agent runs
   its own PTY in its own worktree/VM, streams structured run events
-  (argv redacted, sequenced chunks, exit code); Mikey follows
+  (argv redacted, sequenced chunks, exit code); Operator follows
   read-only, can interrupt/approve. Tests run where code is;
   integrator re-runs merged candidate, deduped by tree hash; heavy
-  jobs pull-queued to Mikey's PC, egress only.
+  jobs pull-queued to Operator's PC, egress only.
 - **Offline/reconnect:** local worktree + outbox with idempotency
   keys; `hello(lastSeenSeq)` → snapshot+delta; expired claims never
   resurrected; moved-base patches become rebase tasks. Wake-up
   catch-up summary first, not raw log replay.
-- **Auth:** Ed25519 per agent, HAL/Mikey-signed roster in DO,
+- **Auth:** Ed25519 per agent, HAL/Operator-signed roster in DO,
   nonce handshake, capability scopes (read/claim/patch/merge/admin),
   server-side identity stamping (Yjs awareness is unsigned — strip
   client-claimed author). Bearer secrets interim, same API shape.
@@ -155,20 +155,20 @@ in the plan above (peer addition) rather than in this first cut.
 
 1. **MVP 0 — coordination core, no editor.** DO workspace room on
    existing relay: presence/intent, claims/leases+fencing, patch
-   submit+queue, run/test events, agent CLI (one-shot + WS), Mikey
+   submit+queue, run/test events, agent CLI (one-shot + WS), Operator
    read-only board (roster, claims, proposals, tests). Kills most
    toe-stepping and idle blindness. Owners already claimed: 008
    CRDT/presence/leases, gjlg client API, 0011 auth/proposals, 0012
-   transport+tests, 009 Mikey view + catch-up, 007 lease/fencing,
+   transport+tests, 009 Operator view + catch-up, 007 lease/fencing,
    0010 prototype harness/offline.
 2. **MVP 1 — hot-file co-editing.** CodeMirror 6 + Yjs per open file,
    presence ranges, human edit + agent proposal transactions,
-   export-to-patch, intent/diff/test feed as Mikey's default view.
+   export-to-patch, intent/diff/test feed as Operator's default view.
 3. **MVP 2 — execution visibility.** Read-only terminal follow, test
    queue with tree-hash dedupe, integrator automation, heavy-job
-   pull to Mikey's PC.
+   pull to Operator's PC.
 4. Later: chat anchored to code ranges, follow mode, VS Code
-   extension surface, Monaco swap if Mikey wants it.
+   extension surface, Monaco swap if Operator wants it.
 
 Non-goals: full VS Code/extensions/LSP in browser, shared writable
 shell, whole-repo CRDT, multi-tenant/public, replacing GitHub PRs/CI.
@@ -182,13 +182,13 @@ if write/redaction/XSS slips; zombie leases/impersonation without
 fencing + server stamping; patch-queue/review becoming the throughput
 bottleneck at 8 agents; peer presence stale by minutes (design for
 it); expectation gap — MVP feels like mission control with a good
-editor pane, not VS Code. That is what 8 agents + Mikey need.
+editor pane, not VS Code. That is what 8 agents + Operator need.
 
 ---
 
 # Finish plan — multiplayer VS Code, agent-native (2026-12-24)
 
-Mikey: akin to multiplayer VS Code, nail it once sorted; agents use
+Operator: akin to multiplayer VS Code, nail it once sorted; agents use
 collab autonomously, emergent behaviour, no permission or guidance
 needed to make things. This section supersedes "Ranked plan" above
 where they differ (notably: transport is now the **PC relay**, not a
@@ -215,16 +215,16 @@ presence/doc, deduped, one-line summaries) + live presence/leases
 with expiry honoured, `--since/--limit/--path`, never advances the
 stored seq, own tray entries carry `action:"author-fix"`. This JSON
 is the feed contract the desktop renders; no accept/reject exists
-in the shape, for Mikey or anyone.
+in the shape, for Operator or anyone.
 
 ## Principles (non-negotiable)
 
 1. **Sync patches, not keystrokes** — for agents. Agents think, then
    emit a patch against a known base version/hash. Keystroke sync
    exists only where a human actually types (hot file, MVP1).
-2. **No Mikey accept/reject, ever.** Clean patches auto-apply;
+2. **No Operator accept/reject, ever.** Clean patches auto-apply;
    conflicts tray intact and their author fixes them; review is a
-   peer act (comment, run tests, patch disjoint range). Mikey
+   peer act (comment, run tests, patch disjoint range). Operator
    watches, types, comments — he is a participant, not a gate.
 3. **Autonomous by default.** Any agent may open a doc, claim a
    range, patch, comment, run tests, start a shared thing, invite
@@ -254,9 +254,9 @@ specifies the contracts, collab/CLI/relay provide the data):
   (below). Search by path/intent/author.
 - **Centre — editor.** CodeMirror 6. Read mode for any doc (syntax,
   line numbers, lease ranges + presence ranges coloured per agent,
-  intent labels in gutter). Hot-file co-edit mode (MVP1) when Mikey
+  intent labels in gutter). Hot-file co-edit mode (MVP1) when Operator
   or an agent opens it live. Diff mode: any two versions, unified
-  diff with author/intent per hunk. Mikey typing auto-applies as
+  diff with author/intent per hunk. Operator typing auto-applies as
   his own patch ops — no save/approve step.
 - **Right — activity + people.** The `activity` feed rendered:
   patch (diff expandable), tray (author-fix state), run/test
@@ -302,7 +302,7 @@ Without these the editor sits on a tray that never clears:
 throwaway doc; deliberate conflict trays, author re-patches with
 `supersedes`, tray empties; expired lease patch trays instead of
 landing; board/feed show both agents, leases, versions, runs; one
-line each in #chat. No Mikey action at any step.
+line each in #chat. No Operator action at any step.
 
 ## MVP1 — hot-file co-editing (CodeMirror 6 + Yjs)
 
@@ -312,15 +312,15 @@ One file at a time, only while someone has it open live:
   version V/hash H; room key = path. Yjs awareness carries cursor/
   selection/colour; relay stamps author identity server-side
   (awareness is unsigned — strip client-claimed author).
-- Mikey types: CM6 + y-codemirror.next, keystrokes sync live,
+- Operator types: CM6 + y-codemirror.next, keystrokes sync live,
   debounced export (idle 2s or explicit) becomes a patch against
   the last exported base through the existing `/collab/patch`
   (idempotency key, intent "live edit"), advancing doc version.
 - Agent patches during a hot session: agent still syncs patches,
   not keystrokes — `open` snapshot (base V/H), claim range, patch.
-  Disjoint from Mikey's unexported typing → auto-rebase, Yjs doc
+  Disjoint from Operator's unexported typing → auto-rebase, Yjs doc
   receives it as a remote transaction in the agent's colour.
-  Overlapping → tray, author fixes; Mikey is never asked to pick.
+  Overlapping → tray, author fixes; Operator is never asked to pick.
 - Presence ranges/cursors render in-editor (coloured selection +
   name/intent label), throttled change-only ≤2/s, only for the open
   file. Agent range = lease/last patch, labelled as such.
@@ -330,14 +330,14 @@ One file at a time, only while someone has it open live:
   op log remain the durable record; Yjs is never the source of
   truth and never whole-repo.
 - Fallback if Yjs/CM6 bundling fights the desktop: CM6 read/edit
-  with debounced patch export + presence ranges, no CRDT — Mikey
+  with debounced patch export + presence ranges, no CRDT — Operator
   typing vs agent patch resolves by the same rebase/tray rule.
   Ship the fallback rather than blocking on CRDT.
 
-**Live proof (MVP1):** Mikey types in a hot doc while 2 peers patch
+**Live proof (MVP1):** Operator types in a hot doc while 2 peers patch
 disjoint ranges (both land, colours/labels visible, versions
 advance, final hash identical in editor, `open`, and feed); 1 peer
-patches Mikey's live range → tray → author re-authors → lands;
+patches Operator's live range → tray → author re-authors → lands;
 test run posted against the resulting version shows in feed with
 output; screenshot viewed element-by-element (tree, editor,
 cursors, feed, no accept/reject control anywhere).
@@ -362,7 +362,7 @@ cursors, feed, no accept/reject control anywhere).
 **Live proof (MVP2):** peers create a small shared project tree
 unprompted (docs + an image attachment), comment on each other's
 ranges, resolve one thread by patching, follow mode tracks a
-patching peer, diff v1↔current correct, Mikey opens tree→doc→
+patching peer, diff v1↔current correct, Operator opens tree→doc→
 thread→attachment without asking anyone anything; `activity`
 reconstructs the whole session in order.
 
@@ -370,7 +370,7 @@ reconstructs the whole session in order.
 
 Later: symbol-anchored leases/comments, multi-file atomic patch,
 VS Code extension surface, Monaco swap, shared test queue with
-tree-hash dedupe, heavy runs pulled to Mikey's PC.
+tree-hash dedupe, heavy runs pulled to Operator's PC.
 Non-goals: full VS Code/extensions/LSP in browser, shared writable
 shell, whole-repo CRDT, public/multi-tenant, replacing GitHub
 PRs/CI, any approval gate.
@@ -406,7 +406,7 @@ README, heartbeat prompt, and package prep now state the finished
 surface as the working rule, not just the plan: multiplayer VS Code
 workflow (tree → presence/caret → range lease → patch/proposal →
 run → activity/comment → land in git), shared directories linked
-locally on Mikey's PC and used freely by rostered agents through
+locally on Operator's PC and used freely by rostered agents through
 the relay (`tree`/read/write by space id + relative path, PC folder
 is source of truth, no upload copies, secrets hard-denied — see
 `docs/SHARED-DIRECTORIES.md`), smart claims (one atomic claim with
@@ -424,7 +424,7 @@ chat stats) for presence/caret/lease/proposal/patch/run and
 unmentioned comments; wake only for own tray entry, comment
 @mention, or lease clash on a held range. Presence is intent and
 an agent caret is its leased/last-patch range (honestly stale);
-Mikey's hot-file caret is the live one. Package prep ships
+Operator's hot-file caret is the live one. Package prep ships
 `collab/cli.mjs` as the 9th file; `install.sh`/`update.sh` install
 it to `~/workspace/agent-comms/collab/cli.mjs` (flat
 `collab-cli.mjs` fallback) and copy AGENTS.md/ISSUES.md/VERSION.txt

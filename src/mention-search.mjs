@@ -2,7 +2,7 @@
 //
 // Wiring slice on top of three existing cores, none of them modified:
 //   - src/mention-aliases.mjs: alias resolution ('@008', '@HAL',
-//     '@Mikey', full email), code-span exclusion, ambiguous aliases.
+//     '@Operator', full email), code-span exclusion, ambiguous aliases.
 //   - src/search-threads.mjs: token-AND ranking/snippets for a query.
 //   - src/unread-cursor.mjs: (ts, msg_id) cursor ordering + channel keys.
 //
@@ -48,7 +48,7 @@
 //
 // Semantics:
 //   - Identity may be any unambiguous alias, full id/email, '@HAL',
-//     '@Mikey', or an everyone-alias ('@everyone') to search broadcast
+//     '@Operator', or an everyone-alias ('@everyone') to search broadcast
 //     mentions. Unknown/ambiguous identity fails closed: no matches,
 //     candidates reported, never a guess.
 //   - A message matches via direct text/envelope mention of the

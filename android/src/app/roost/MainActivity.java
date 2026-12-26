@@ -17,8 +17,8 @@ import android.webkit.WebView;
 
 /** Roost Android shell: a native WebView over the bundled UI in
  *  assets/index.html. The UI talks ONLY to the relay funnel
- *  (8766 on Mikey's PC, HTTPS) with a bearer token Mikey types in;
- *  it never touches the desktop app on 8765 (which acts as Mikey
+ *  (8766 on Operator's PC, HTTPS) with a bearer token Operator types in;
+ *  it never touches the desktop app on 8765 (which acts as Operator
  *  and must never be exposed). No token is baked into the APK. */
 public class MainActivity extends Activity {
     private WebView web;

@@ -26,7 +26,7 @@ final class RelayProxy {
 
     private RelayProxy() {}
 
-    // Path only, never an authority: "/history?agent=mikey" yes,
+    // Path only, never an authority: "/history?agent=operator" yes,
     // "//evil/x", "https://evil", backslashes and controls no.
     static boolean pathOk(String p) {
         if (p == null || p.length() < 1 || p.length() > 8192) return false;

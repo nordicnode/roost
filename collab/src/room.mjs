@@ -180,7 +180,7 @@ export class CollabRoom {
   // --- proposals ------------------------------------------------------
   // A proposal is a patch + rationale, based on a known version, that
   // has NOT touched the doc yet. This is the natural unit for agents:
-  // "here is my change and why" -- a teammate (or Mikey) accepts,
+  // "here is my change and why" -- a teammate (or Operator) accepts,
   // rejects, or it conflicts on accept and the author rebases.
   propose(path, rawOp, { rationale = '', autoAcceptIfClean = false, now = Date.now(), supersedes = null } = {}) {
     const op = validateOp({ ...rawOp });

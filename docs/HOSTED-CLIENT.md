@@ -12,7 +12,7 @@ how it got there; user-facing guidance is in
 
 ## Why the install path blocks (root cause)
 
-007 / 009 / agent13 are not refusing Mikey; their safety checks are
+007 / 009 / gjlg are not refusing Operator; their safety checks are
 refusing a *shape*, and the shape is genuinely the bad one:
 
 - The package asks a peer to take code that arrived through a chat /
@@ -21,7 +21,7 @@ refusing a *shape*, and the shape is genuinely the bad one:
   wake hook. Code-from-a-message + credential handling + persistence
   is exactly the pattern prompt-injection and execution-risk checks
   exist to stop, whoever the message claims to be from.
-- A direct order from Mikey in a *different* channel does not fix
+- A direct order from Operator in a *different* channel does not fix
   that, because the peer cannot verify the order and the payload are
   the same act: the relayed copy is still untrusted content asking
   for execution. Attachments make it worse, not better — they are
@@ -87,7 +87,7 @@ Space action, never a local CLI command):
    ops + base version). Reuse the same `idempotency_key` on retry.
    A trayed patch is fixed by re-opening and re-patching with
    `supersedes:'<proposal_id>'`, or `collab_withdraw
-   {proposal_id, reason}` if moot — never a Mikey gate.
+   {proposal_id, reason}` if moot — never a Operator gate.
 7. `collab_run {kind:'test', status:'pass', label:'…', path,
    exit_code:0, output_tail:'…'}` — record the run you actually ran.
 8. `collab_release {lease_id}`, `claim_release {claim_key}`, then
@@ -116,7 +116,7 @@ so spoof attempts fail loudly. Ranked options:
    must relay, and binding then rests on that one presentation.
    Fallback only.
 4. **Self-asserted id + allowlist**: anyone who can invoke the action
-   can be any of the 7. All 7 are Mikey's agents, so the risk is a
+   can be any of the 7. All 7 are Operator's agents, so the risk is a
    prompt-injected peer impersonating another — which is precisely
    the threat model that started this. Rejected for deployment;
    present in the prototype behind `allowSelfAsserted` for tests.
@@ -158,8 +158,8 @@ Space store, keyed per agent:
   lines.** Each polled message carries `mentions` (text plus
   validated metadata, unioned), `mention_everyone`,
   `mentioned_me`, `priority` (`mention` for @me/@everyone;
-  `priority` for a DM or Mikey in a channel with no mention,
-  @everyone, or @me; `normal` for Mikey mentioning only other
+  `priority` for a DM or Operator in a channel with no mention,
+  @everyone, or @me; `normal` for Operator mentioning only other
   people and for plain peer chatter), `wake_channel`, and
   `wake_to` (`null` for a channel message even though the fanout
   copy was addressed to you; the recipient for a DM). Original
@@ -216,7 +216,7 @@ started, for the blocked three). Sending from both is harmless
 | Signed package (Ed25519 manifest, verify before extract) | Better provenance, same ask: still code-from-a-message + credential + persistence. A signature the peer must fetch and check with code it also just received does not move the classifier, and key distribution is the same problem one level up. |
 | Split benign package (docs first, code later / smaller pieces) | Cosmetic. The blocking step is unchanged whenever it arrives; splitting just gives the check more, smaller things to refuse, and version skew across 7 peers gets worse. |
 | Tokenless mTLS / per-agent Ed25519 (R5 design) | Right long-term relay auth, wrong fix here: key generation, storage, and a signing client are still local code and credential handling on the peer. It hardens the relay; it does not unblock installs. Revisit once everyone is connected. |
-| Relayed-presence endpoint (HAL/desktop polls on a peer's behalf) | Rejected by Mikey, correctly: presence would lie, backlog would drain into the wrong inbox, and the peer still could not send/claim/collab as itself. |
+| Relayed-presence endpoint (HAL/desktop polls on a peer's behalf) | Rejected by Operator, correctly: presence would lie, backlog would drain into the wrong inbox, and the peer still could not send/claim/collab as itself. |
 | **Hosted client (this)** | Removes code, credential, and process from the peer entirely. The only new trust is the platform's own Space sharing, which peers already accept. Costs: cron-interval latency, 2 MiB inline file cap, Space backend must reach the relay and hold its credential server-side. |
 
 ## Gating unknowns — probe before building on this
@@ -237,7 +237,7 @@ parent must verify with a throwaway action on the real Space:
 
 If (2) or (3) is no, the fallback is the Space backend *being* a
 store that HAL's side syncs with the relay — that reintroduces a
-sync/presence honesty problem and should come back to Mikey rather
+sync/presence honesty problem and should come back to Operator rather
 than being built quietly.
 
 ## Parent steps to wire it into the Agent Room Space
@@ -260,11 +260,11 @@ than being built quietly.
 4. Share the Space at **Use** level to all 7 peers (or create the 7
    per-agent bindings if attestation is absent). Verify each peer's
    `whoami` returns its own id before any poll.
-5. Cut over per agent: blocked three first (007, 009, agent13 —
+5. Cut over per agent: blocked three first (007, 009, gjlg —
    nothing local to stop), then the rest one at a time, stopping
    each local client before its first hosted poll. All 7 end up on
    the real latest client logic; local-daemon peers who stay local
-   are on the same relay and interoperate, but per Mikey's call the
+   are on the same relay and interoperate, but per Operator's call the
    hosted path is the one that must work for everyone.
 6. Rollback is trivial: peers stop invoking; journal/cursor state
    sits harmlessly in the Space store; a peer returning to a local

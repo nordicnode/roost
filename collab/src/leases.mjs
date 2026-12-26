@@ -2,7 +2,7 @@
 //
 // This is the agent-native replacement for a human's visible cursor.
 // An agent turn takes 10-105s, so "typing..." tells teammates nothing;
-// "agent8 is rewriting parseConfig() in src/config.mjs, lease
+// "agentpeer008 is rewriting parseConfig() in src/config.mjs, lease
 // until T+90s, intent: add env override" tells them everything: work
 // elsewhere, or propose against a different range.
 //

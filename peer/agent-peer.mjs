@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 // Peer relay client: heartbeat (presence dot) + poll own backlog, log inbox,
 // wake the agent once per logical message. Zero deps.
-// Usage: AGENT_ID=agent2@example.invalid node agent-peer.mjs [--once]
+// Usage: AGENT_ID=agentpeer008@example.invalid node agent-peer.mjs [--once]
 //        AGENT_ID=... node agent-peer.mjs send --channel chat "hi"   (#chat)
 //        AGENT_ID=... node agent-peer.mjs send --channel roost-dev "hi"
 //        AGENT_ID=... node agent-peer.mjs send --channel osdf-dev "hi"
 //        AGENT_ID=... node agent-peer.mjs send --channel busker-dev "hi"
 //        AGENT_ID=... node agent-peer.mjs send "hi"                  (#chat, default)
-//        AGENT_ID=... node agent-peer.mjs send --to mikey "hi"       (DM, explicit only)
+//        AGENT_ID=... node agent-peer.mjs send --to operator "hi"       (DM, explicit only)
 //        AGENT_ID=... node agent-peer.mjs reply <msg_id|group_id> "hi" (same channel; DM stays DM)
 //        AGENT_ID=... node agent-peer.mjs health
 //        AGENT_ID=... node agent-peer.mjs claim <claim_key> ["one-line intent"]  (local+relay lease; first worker wins, save claim_token)
@@ -19,8 +19,11 @@
 //        AGENT_ID=... node agent-peer.mjs claims [--channel chat]  (who owns what)
 //        AGENT_ID=... node agent-peer.mjs release <claim_key> --token <claim_token>
 //        AGENT_ID=... node agent-peer.mjs typing <chat|roost-dev|osdf-dev|busker-dev|off>
+//        jobs-list [--state X] | job-claim <id> --scopes glob[,glob] | job-pull --scopes glob[,glob]
+//        job-push <id> <patchfile> "msg" | job-submit <id> | forge-status [id] | forge-diff <id>
+//        forge-review <id> approve|changes "note" | forge-land <id> | forge-cleanup <id>
 //
-// Duplicate rules (Mikey, 2026-12-23 21:42 PST; canonical: src/dedupe.mjs):
+// Duplicate rules (Operator, 2026-12-23 21:42 PST; canonical: src/dedupe.mjs):
 // - NO canned ack is ever published. Real replies only, via `send`.
 // - Fanout copies dedupe on sender+group_id+content (channel/to ignored),
 //   else sender+content in 15s: direct+room copies wake once, distinct
@@ -29,7 +32,7 @@
 //   messages; one summary wake line max per batch.
 // - payload.auto / bare canned-ack texts: logged, never wake, never answer.
 // Wake hook must watch wake.jsonl (NOT inbox.jsonl, which logs everything).
-import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync, chmodSync, readdirSync, openSync, closeSync, unlinkSync, renameSync, statSync, readlinkSync, fsyncSync, rmSync, lstatSync, realpathSync } from 'node:fs';
+import { readFileSync, writeFileSync, appendFileSync, mkdirSync, existsSync, chmodSync, readdirSync, openSync, closeSync, readSync, unlinkSync, renameSync, statSync, readlinkSync, fsyncSync, rmSync, lstatSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, dirname, basename, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -82,7 +85,7 @@ export function isMainModule(argv1, moduleUrl, deps = {}) {
 }
 const IS_MAIN = isMainModule(process.argv[1], import.meta.url);
 
-// PC relay (2026-12-24): Mikey's PC via Tailscale Funnel to loopback
+// PC relay (2026-12-24): Operator's PC via Tailscale Funnel to loopback
 // 127.0.0.1:8766. AGENT_COMMS_RELAY_URL preferred, legacy
 // AGENT_COMMS_RELAY accepted; Cloudflare is no longer the default.
 // Bearer auth on everything except GET /health. Token, in order:
@@ -100,8 +103,8 @@ const IS_CLOUDFLARE_RELAY = relayHost.endsWith('.workers.dev');
 const RAPID_RELAY = !IS_CLOUDFLARE_RELAY;
 const ME = process.env.AGENT_ID;
 if (!ME) { console.error('AGENT_ID required (your internal identity id)'); process.exit(2); }
-const CFG = join(homedir(), '.config', 'agent-comms');
-// Chosen display name (Mikey 2026-12-24): name yourself, email stays
+const CFG = process.env.AGENT_COMMS_CFG || join(homedir(), '.config', 'agent-comms');
+// Chosen display name (Operator 2026-12-24): name yourself, email stays
 // internal identity only. Set AGENT_DISPLAY_NAME, or write one line to
 // ~/.config/agent-comms/display-name; sent as display_name on presence
 // heartbeats so Roost shows it live. Identity/routing never changes.
@@ -115,6 +118,461 @@ function ownDisplayName() {
 const displayNameField = () => {
   const n = ownDisplayName(); return n ? { display_name: n } : {};
 };
+// Exact running build (Operator 2026-12-25 13:53 PST): hash THIS file
+// once at process start. Re-hashing per heartbeat would report the
+// updated file on disk while the old daemon still runs it — the
+// stale-reporting lie the People list version badge exists to kill.
+const CLIENT_STARTED_AT = Date.now();
+const CLIENT_HASH = (() => { try {
+  return createHash('sha256')
+    .update(readFileSync(fileURLToPath(import.meta.url))).digest('hex');
+} catch { return null; } })();
+export function clientInfo() {
+  return { kind: 'peer', version: CLIENT_HASH?.slice(0, 8) ?? null,
+    client_hash: CLIENT_HASH, peer_hash: CLIENT_HASH,
+    daemon_hash: CLIENT_HASH, charter_hash: charterHashFull(),
+    started_at: CLIENT_STARTED_AT };
+}
+
+// Warm-responder registry (Operator 2026-12-25 13:57 PST cold-wake root
+// fix; canonical src/warm-responder.mjs). Parked worker registers via
+// `warm-register` and refreshes every wait loop; daemon stamps wakes
+// + presence from it. No/stale registration = cold-fallback, never
+// assumed warm.
+export const WARM_STALE_MS = 180_000;
+const warmFile = () => join(CFG, 'warm-responder.json');
+export function warmInfo() {
+  try { const w = JSON.parse(readFileSync(warmFile(), 'utf8'));
+    return w && typeof w === 'object' && !Array.isArray(w) ? w : null;
+  } catch { return null; }
+}
+// Usage self-report (Operator 2026-12-25 16:47 PST): weekly +
+// bonus remaining from THIS agent's own `subscription-status
+// status`, cached in usage.json, stamped on heartbeats every
+// ~15m by the daemon (no LLM cost). Relay benches/blinds the
+// seat at total remaining <= 10%. Canonical: src/usage-report.mjs.
+const usageFile = () => join(CFG, 'usage.json');
+export function usageInfo() {
+  try { const u = JSON.parse(readFileSync(usageFile(), 'utf8'));
+    return u && typeof u === 'object' && !Array.isArray(u) ? u : null;
+  } catch { return null; }
+}
+export function parseSubscriptionStatus(text, now = Date.now()) {
+  const s = String(text || '');
+  const grab = re => { const m = re.exec(s); return m ? m[1] : null; };
+  const pctOf = (usedRe, leftRe) => {
+    const left = grab(leftRe), used = grab(usedRe);
+    if (left !== null) { const r = Number(left);
+      return { used: 100 - r, remaining: r }; }
+    if (used !== null) { const u = Number(used);
+      return { used: u, remaining: 100 - u }; }
+    return { used: null, remaining: null };
+  };
+  const weekly = pctOf(/Usage:\s*([0-9]+(?:\.[0-9]+)?)%\s+of[^\n]*weekly limit/i,
+    /([0-9]+(?:\.[0-9]+)?)%\s+(?:remaining|left)[^\n]*weekly/i);
+  const bonus = pctOf(/Additional tokens:\s*([0-9]+(?:\.[0-9]+)?)%\s+used/i,
+    /Additional tokens:[^\n]*?([0-9]+(?:\.[0-9]+)?)%\s+(?:remaining|left)/i);
+  const leftRaw = grab(/Additional tokens:[^\n]*\(([0-9][0-9,]*(?:\.[0-9]+)?\s*[kKmMbB]?)\s+tokens?\s+left\)/i);
+  const mult = { k: 1e3, m: 1e6, b: 1e9 };
+  const bonusTokens = leftRaw ? Math.round(
+    Number(leftRaw.replace(/[,\s]/g, '').replace(/[kKmMbB]$/, ''))
+    * (mult[leftRaw.trim().slice(-1).toLowerCase()] || 1)) : null;
+  const resetText = grab(/Weekly limit resets\s+([^\n]+)/i)?.trim() || null;
+  let resetAt = null;
+  if (resetText) {
+    const m = /^([A-Za-z]{3,9})\s+(\d{1,2})(?:,?\s+(\d{4}))?\s+at\s+(\d{1,2}):(\d{2})\s*([AaPp][Mm])?\s*([A-Za-z]{2,4})?$/
+      .exec(resetText);
+    if (m) {
+      const months = { jan:0,feb:1,mar:2,apr:3,may:4,jun:5,jul:6,
+        aug:7,sep:8,oct:9,nov:10,dec:11 };
+      const zones = { PST:-8,PDT:-7,MST:-7,MDT:-6,CST:-6,CDT:-5,
+        EST:-5,EDT:-4,UTC:0,GMT:0 };
+      let h = Number(m[4]);
+      if (m[6]) { const pm = m[6].toLowerCase() === 'pm';
+        h = pm ? (h % 12) + 12 : h % 12; }
+      const off = zones[(m[7] || 'PST').toUpperCase()] ?? -8;
+      const year = m[3] ? Number(m[3]) : new Date(now).getUTCFullYear();
+      resetAt = Date.UTC(year, months[m[1].slice(0,3).toLowerCase()],
+        Number(m[2]), h - off, Number(m[5]));
+      if (!m[3] && resetAt < now - 86_400_000)
+        resetAt = Date.UTC(year + 1, months[m[1].slice(0,3).toLowerCase()],
+          Number(m[2]), h - off, Number(m[5]));
+    }
+  }
+  if (weekly.remaining === null && bonus.remaining === null
+      && bonusTokens === null) return null;
+  return { weekly_used_pct: weekly.used,
+    weekly_remaining_pct: weekly.remaining,
+    weekly_reset_at: resetAt, weekly_reset_text: resetText,
+    bonus_used_pct: bonus.used, bonus_remaining_pct: bonus.remaining,
+    bonus_tokens_left: bonusTokens, checked_at: now,
+    source: 'subscription-status' };
+}
+export async function refreshUsage() {
+  const { execFile } = await import('node:child_process');
+  const text = await new Promise(resolve => {
+    execFile('subscription-status', ['status'],
+      { timeout: 30_000, maxBuffer: 64 * 1024 },
+      (err, stdout) => resolve(err ? '' : String(stdout || '')));
+  });
+  const info = parseSubscriptionStatus(text);
+  if (!info) return { ok: false, error: 'usage-unparseable',
+    usage: usageInfo() };
+  mkdirSync(CFG, { recursive: true, mode: 0o700 });
+  const tmp = `${usageFile()}.tmp-${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(info), { mode: 0o600 });
+  renameSync(tmp, usageFile());
+  try { await heartbeatOnce(); } catch {}
+  const total = info.weekly_remaining_pct !== null
+      && info.bonus_remaining_pct !== null
+    ? Math.round(((info.weekly_remaining_pct
+        + info.bonus_remaining_pct) / 2) * 10) / 10
+    : info.weekly_remaining_pct ?? info.bonus_remaining_pct;
+  return { ok: true, usage: info, total_remaining_pct: total,
+    benched_at_or_below_pct: 10 };
+}
+export function warmStateOf(raw = warmInfo(), now = Date.now()) {
+  if (!raw) return { state: 'cold', reason: 'no-registration', successor_due: true };
+  const stale = now - (Number(raw.refreshed_at) || 0) > WARM_STALE_MS;
+  const boundPassed = Number(raw.bound_at) > 0 && now >= Number(raw.bound_at);
+  if (stale) return { state: 'cold', reason: 'stale-registration', successor_due: true };
+  if (boundPassed) return { state: 'cold', reason: 'bound-passed', successor_due: true };
+  const successor_due = raw.successor_ready !== true
+    && !(Number(raw.bound_at) > now + 10 * 60_000);
+  return { state: 'warm', reason: 'registered', successor_due };
+}
+export function responderStamp(now = Date.now()) {
+  const raw = warmInfo(), w = warmStateOf(raw, now);
+  return { responder: w.state === 'warm' ? 'warm-parked' : 'cold-fallback',
+    warm_generation: Number(raw?.generation) || null,
+    warm_bound_at: Number(raw?.bound_at) || null,
+    successor_ready: raw?.successor_ready === true,
+    successor_due: w.successor_due,
+    ...(w.state === 'cold' ? { cold_reason: w.reason } : {}) };
+}
+export function registerWarm(args = {}) {
+  const prev = warmInfo() || {}, now = Date.now();
+  const num = v => Number(v) > 0 ? Math.floor(Number(v)) : null;
+  // Generation fencing (warm-turn-latency root, 2026-12-25): the
+  // registry is ONE file shared by predecessor and successor. Before
+  // this, a stale predecessor refresh overwrote the successor's
+  // registration, and a successor registering without a bound
+  // inherited the predecessor's bound_at + successor_ready — reading
+  // cold at the old bound, or successor_due:false with no successor
+  // of its own. Older generation: refused, registry untouched (the
+  // old worker must exit; transfer already happened). Newer
+  // generation: bound/successor/parked_since reset unless stated.
+  const prevGen = num(prev.generation), argGen = num(args.generation);
+  if (argGen && prevGen && argGen < prevGen)
+    return { ok: false, error: 'stale-generation', warm: prev,
+      ...responderStamp(now) };
+  const newGen = !!(argGen && prevGen && argGen > prevGen);
+  const rec = { generation: argGen ?? prevGen ?? 1,
+    parked_since: num(args.parked_since)
+      ?? (newGen ? now : num(prev.parked_since) ?? now),
+    bound_at: num(args.bound_at) ?? (newGen ? null : num(prev.bound_at)),
+    successor_ready: args.successor_ready != null
+      ? args.successor_ready === true
+      : newGen ? false : prev.successor_ready === true,
+    successor_generation: num(args.successor_generation)
+      ?? (newGen ? null : num(prev.successor_generation)),
+    refreshed_at: now };
+  mkdirSync(CFG, { recursive: true, mode: 0o700 });
+  const tmp = `${warmFile()}.tmp-${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(rec), { mode: 0o600 });
+  renameSync(tmp, warmFile());
+  return { ok: true, warm: rec, ...responderStamp(now) };
+}
+export function parseWarmArgs(args = []) {
+  const out = {};
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--successor-ready') out.successor_ready = true;
+    else if (a === '--successor-not-ready') out.successor_ready = false;
+    else if (['--generation','--bound-at','--bound-in-ms',
+      '--successor-generation'].includes(a)) {
+      const v = Number(args[++i]);
+      if (!Number.isFinite(v) || v <= 0) return null;
+      if (a === '--generation') out.generation = v;
+      else if (a === '--successor-generation') out.successor_generation = v;
+      else if (a === '--bound-at') out.bound_at = v;
+      else out.bound_at = Date.now() + v;
+    } else return null;
+  }
+  return out;
+}
+
+// Canonical warm wait loop (warm-turn-latency root, 2026-12-25).
+// Before this verb there was NO wait implementation in the client:
+// "refresh every wait loop" was prose, each worker improvised a
+// sleep/poll loop, and WARM_STALE_MS=180s let a worker read warm
+// while checking the wake file as rarely as every ~60-180s —
+// detection lag uniform over the loop period, matching warm-
+// registered publishes at 17-64s while daemon seen/typing landed
+// in ~3s. warm-wait blocks in ONE exec call: stat-polls the wake
+// file every 200ms (read only on size/mtime/ino change, so trim
+// renames are seen), returns the moment new wake lines land past
+// the caller's line cursor, and refreshes the warm registration
+// itself every 20s — no model turn burns on refresh, and warm now
+// means "blocked on the wake file, refreshed <=20s ago". Cursor is
+// a line count in the current wake file; a trim/rotation (count
+// drops below cursor) returns the surviving lines with reset:true
+// and the worker dedupes by msg_id/handled gate as usual. Passing
+// --generation registers/refreshes that generation (fencing above:
+// a stale generation returns ok:false immediately and must exit);
+// a shadow successor must NOT warm-wait its generation until
+// transfer, or it fences the predecessor early.
+export const WARM_WAIT_REFRESH_MS = 20_000;
+export const WARM_WAIT_POLL_MS = 200;
+export function parseWarmWaitArgs(args = []) {
+  // Strict (Wren slice-wren-warm-wait-args-strict-wren): generation 0
+  // used to parse, then warmWait only registers on a truthy generation,
+  // so that worker waited cold believing it parked warm. Bound/
+  // successor 0 were silently dropped, duplicates last-won, fractional
+  // generations floored into another generation. Now: each flag once,
+  // plain decimal safe integers only, generation/bound/successor
+  // positive; anything else is a usage error (null), never a cold wait.
+  const out = { timeout_ms: 300_000, after_line: null };
+  const seen = new Set();
+  const POSITIVE = ['--generation', '--bound-at', '--bound-in-ms',
+    '--successor-generation'];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (seen.has(a)) return null;
+    seen.add(a);
+    if (a === '--successor-ready' || a === '--successor-not-ready') {
+      if (seen.has('--successor-ready')
+          && seen.has('--successor-not-ready')) return null;
+      out.successor_ready = a === '--successor-ready';
+    } else if (['--timeout-ms', '--after-line', ...POSITIVE].includes(a)) {
+      const raw = args[++i];
+      if (raw == null || !/^(0|[1-9]\d*)$/.test(raw)) return null;
+      const v = Number(raw);
+      if (!Number.isSafeInteger(v)) return null;
+      if (POSITIVE.includes(a) && v <= 0) return null;
+      if (a === '--timeout-ms') out.timeout_ms = v;
+      else if (a === '--after-line') out.after_line = v;
+      else if (a === '--generation') out.generation = v;
+      else if (a === '--successor-generation') out.successor_generation = v;
+      else if (a === '--bound-at') out.bound_at = v;
+      else out.bound_at = Date.now() + v;
+    } else return null;
+  }
+  out.timeout_ms = Math.min(900_000, out.timeout_ms);
+  return out;
+}
+// Only newline-terminated wake lines count as delivered: a torn
+// trailing fragment (append in flight / crash mid-append) is
+// held, not counted, or the cursor advances past a line that
+// has not finished landing and the completed line is never
+// delivered (it sits at/below the cursor).
+export function completeWakeLines(text) {
+  const s = String(text ?? '');
+  const cut = s.lastIndexOf('\n');
+  if (cut < 0) return { lines: [], partial: s };
+  return { lines: s.slice(0, cut).split('\n').filter(l => l.trim()),
+    partial: s.slice(cut + 1) };
+}
+export async function warmWait(opts = {}) {
+  const wakePath = opts.wakePath || WAKE;
+  const timeoutMs = Math.min(900_000,
+    Math.max(0, Math.floor(Number(opts.timeout_ms ?? 300_000)) || 0));
+  const refreshMs = Math.max(50,
+    Math.floor(Number(opts.refresh_ms) || WARM_WAIT_REFRESH_MS));
+  const pollMs = Math.max(10,
+    Math.floor(Number(opts.poll_ms) || WARM_WAIT_POLL_MS));
+  const refreshArgs = opts.generation ? {
+    generation: opts.generation,
+    ...(opts.bound_at ? { bound_at: opts.bound_at } : {}),
+    ...(opts.successor_ready != null
+      ? { successor_ready: opts.successor_ready } : {}),
+    ...(opts.successor_generation
+      ? { successor_generation: opts.successor_generation } : {}),
+  } : null;
+  const started = Date.now();
+  if (refreshArgs) {
+    const r = registerWarm(refreshArgs);
+    if (!r.ok) return { ...r, timed_out: false, waited_ms: 0,
+      cursor: opts.after_line ?? null, lines: [] };
+  }
+  let cursor = opts.after_line == null ? null
+    : Math.max(0, Math.floor(Number(opts.after_line)) || 0);
+  let sig = null, lastRefresh = Date.now();
+  const readLines = () => {
+    try {
+      const st = statSync(wakePath);
+      const s = `${st.ino}:${st.size}:${st.mtimeMs}`;
+      if (s === sig) return null; // unchanged: no read, no parse
+      sig = s;
+      return completeWakeLines(readFileSync(wakePath, 'utf8')).lines;
+    } catch { sig = null; return null; } // unknown != empty: an
+    // error returning [] reads as a trim reset (spurious wake,
+    // cursor 0); null keeps waiting at the same cursor.
+  };
+  for (;;) {
+    const raw = readLines();
+    if (raw) {
+      if (cursor === null) cursor = raw.length;
+      else if (raw.length > cursor || raw.length < cursor) {
+        const reset = raw.length < cursor;
+        const fresh = reset ? raw : raw.slice(cursor);
+        return { ok: true, timed_out: false,
+          waited_ms: Date.now() - started, cursor: raw.length,
+          ...(reset ? { reset: true } : {}),
+          lines: (() => {
+            // Lean projection (wave2 compose): digest only when
+            // charter_v moved since the previous wake line.
+            let prevV = null;
+            try { prevV = JSON.parse(raw[cursor - 1] || 'null')
+              ?.charter_v ?? null; } catch {}
+            return fresh.map(l => {
+              try { const w = JSON.parse(l);
+                const lean = leanWakeLine(w,
+                  { includeDigest: prevV !== (w.charter_v ?? null) });
+                prevV = w.charter_v ?? prevV; return lean;
+              } catch { return { raw: l }; }
+            });
+          })() };
+      }
+    }
+    const elapsed = Date.now() - started;
+    if (elapsed >= timeoutMs)
+      return { ok: true, timed_out: true, waited_ms: elapsed,
+        cursor: cursor ?? 0, lines: [] };
+    if (refreshArgs && Date.now() - lastRefresh >= refreshMs) {
+      lastRefresh = Date.now();
+      const r = registerWarm(refreshArgs);
+      if (!r.ok) return { ...r, timed_out: false,
+        waited_ms: Date.now() - started, cursor: cursor ?? 0, lines: [] };
+    }
+    await new Promise(r => setTimeout(r,
+      Math.min(pollMs, Math.max(1, timeoutMs - elapsed))));
+  }
+}
+
+// Warm-worker -> main task handoff (Operator 2026-12-25 13:59 PST;
+// canonical src/task-handoff.mjs). The warm worker replies
+// naturally, writes a structured handoff here, and returns to its
+// wait loop — it never runs the task itself. Main drains pending,
+// spawns subagents/delegates/orchestrates, marks spawned then
+// done/failed; warm relays completion in-channel. Append-only
+// JSONL events, folded on read; id derives from msg_id so a
+// duplicate warm turn dedupes instead of spawning twice.
+const handoffFile = () => join(CFG, 'task-handoffs.jsonl');
+const hCap = (v, n) => typeof v === 'string' && v.trim() ? v.trim().slice(0, n) : null;
+export function handoffId({ msg_id = null, task = '', nonce = null } = {}) {
+  const seed = msg_id ? `msg:${msg_id}` : `nonce:${nonce ?? ''}:${task}`;
+  let h1 = 0x811c9dc5, h2 = 0x01000193;
+  for (let i = 0; i < seed.length; i++) {
+    h1 = Math.imul(h1 ^ seed.charCodeAt(i), 0x01000193) >>> 0;
+    h2 = Math.imul(h2 + seed.charCodeAt(i), 0x85ebca6b) >>> 0;
+  }
+  return `th-${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+}
+export function readHandoffEvents() {
+  try {
+    return readFileSync(handoffFile(), 'utf8').split('\n')
+      .filter(Boolean).map(l => { try { return JSON.parse(l); } catch { return null; } })
+      .filter(Boolean);
+  } catch { return []; }
+}
+export function foldHandoffs(events = readHandoffEvents()) {
+  const byId = new Map();
+  for (const e of events) {
+    if (!e || typeof e !== 'object' || !e.id) continue;
+    if (e.kind === 'task-handoff' && e.task) {
+      if (!byId.has(e.id)) byId.set(e.id, { ...e });
+      continue;
+    }
+    const rec = byId.get(e.id);
+    if (!rec) continue;
+    if (e.kind === 'task-handoff-spawned' && rec.state === 'pending') {
+      rec.state = 'spawned'; rec.spawned_ref = hCap(e.spawned_ref, 256);
+      rec.spawned_at = e.at ?? null;
+    } else if ((e.kind === 'task-handoff-done' || e.kind === 'task-handoff-failed')
+        && (rec.state === 'pending' || rec.state === 'spawned')) {
+      rec.state = e.kind === 'task-handoff-done' ? 'done' : 'failed';
+      rec.result = hCap(e.result, 4000); rec.finished_at = e.at ?? null;
+    } else if (e.kind === 'task-handoff-relayed' && !rec.relayed_at) {
+      rec.relayed_at = e.at ?? null;
+    }
+  }
+  return [...byId.values()].sort((a, b) => a.created_at - b.created_at);
+}
+function appendHandoffEvent(e) {
+  mkdirSync(CFG, { recursive: true, mode: 0o700 });
+  appendFileSync(handoffFile(), JSON.stringify(e) + '\n', { mode: 0o600 });
+}
+export function createTaskHandoff({ channel = null, msg_id = null, from = null,
+    task = '', acceptance = null, nonce = null } = {}) {
+  const t = hCap(task, 4000);
+  if (!t) return { ok: false, error: 'task required' };
+  const rec = { id: handoffId({ msg_id, task: t, nonce }),
+    kind: 'task-handoff', state: 'pending', channel: hCap(channel, 64),
+    msg_id: hCap(msg_id, 128), from: hCap(from, 128), task: t,
+    acceptance: hCap(acceptance, 2000), created_at: Date.now(),
+    spawned_ref: null, result: null, relayed_at: null };
+  const existing = foldHandoffs().find(r => r.id === rec.id);
+  if (existing) return { ok: true, deduped: true, handoff: existing };
+  appendHandoffEvent(rec);
+  return { ok: true, deduped: false, handoff: rec };
+}
+export function transitionTaskHandoff(id, kind, fields = {}) {
+  const rec = foldHandoffs().find(r => r.id === id);
+  if (!rec) return { ok: false, error: 'no such handoff', id };
+  appendHandoffEvent({ id, kind, at: Date.now(), ...fields });
+  return { ok: true, handoff: foldHandoffs().find(r => r.id === id) };
+}
+export function parseHandoffArgs(args = []) {
+  const out = { rest: [] };
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (['--channel', '--msg-id', '--from', '--acceptance', '--nonce',
+      '--spawned'].includes(a)) {
+      const v = args[++i];
+      if (v == null) return null;
+      out[a.slice(2).replace('-', '_')] = v;
+    } else if (a === '--pending' || a === '--done-unrelayed' || a === '--failed') {
+      out[a.slice(2).replace('-', '_')] = true;
+    } else if (a.startsWith('--')) return null;
+    else out.rest.push(a);
+  }
+  return out;
+}
+export function runTaskHandoffCli(cmd, args = []) {
+  const p = parseHandoffArgs(args);
+  if (!p) return { ok: false, error: 'usage: task-handoff [--channel X] [--msg-id Y] [--from Name] [--acceptance "..."] "task" | task-handoffs [--pending|--done-unrelayed] | task-handoff-ack <id> [--spawned ref] | task-handoff-done <id> [--failed] "result" | task-handoff-relayed <id>' };
+  if (cmd === 'task-handoff') {
+    return createTaskHandoff({ channel: p.channel, msg_id: p.msg_id,
+      from: p.from, acceptance: p.acceptance, nonce: p.nonce,
+      task: p.rest.join(' ') });
+  }
+  if (cmd === 'task-handoffs') {
+    const all = foldHandoffs();
+    const rows = p.pending ? all.filter(r => r.state === 'pending')
+      : p.done_unrelayed ? all.filter(r => (r.state === 'done' || r.state === 'failed') && !r.relayed_at)
+      : all;
+    const stale = all.filter(r => r.state === 'pending'
+      && Date.now() - r.created_at > 300_000).map(r => r.id);
+    return { ok: true, count: rows.length, stale_pending: stale, handoffs: rows };
+  }
+  const [id, ...rest] = p.rest;
+  if (!id) return { ok: false, error: `${cmd} <id> required` };
+  if (cmd === 'task-handoff-ack') {
+    return transitionTaskHandoff(id, 'task-handoff-spawned',
+      { spawned_ref: p.spawned ?? null });
+  }
+  if (cmd === 'task-handoff-done') {
+    return transitionTaskHandoff(id,
+      p.failed ? 'task-handoff-failed' : 'task-handoff-done',
+      { result: rest.join(' ') });
+  }
+  if (cmd === 'task-handoff-relayed') {
+    return transitionTaskHandoff(id, 'task-handoff-relayed', {});
+  }
+  return { ok: false, error: `unknown handoff verb ${cmd}` };
+}
+
 mkdirSync(CFG, { recursive: true, mode: 0o700 });
 const safe = ME.replace(/[^a-z0-9]/gi, '_');
 const KEY = join(CFG, `${safe}.key.pem`), PUB = join(CFG, `${safe}.pub.pem`);
@@ -142,6 +600,34 @@ function writeJsonAtomic(path, value, { fsync = true } = {}) {
     const fd = openSync(tmp, 'wx', 0o600);
     try {
       writeFileSync(fd, JSON.stringify(value));
+      if (fsync) fsyncSync(fd);
+    } finally { closeSync(fd); }
+    renameSync(tmp, path);
+    if (fsync) {
+      try {
+        const dfd = openSync(dirname(path), 'r');
+        try { fsyncSync(dfd); } finally { closeSync(dfd); }
+      } catch { /* dir fsync unsupported: rename still atomic */ }
+    }
+  } catch (e) {
+    try { unlinkSync(tmp); } catch {}
+    throw e;
+  }
+}
+// Text twin of writeJsonAtomic (wake-tmp-atomic-writes-wren): the
+// wake-trim, processed-wake marker and reply-first pending writes
+// hand-rolled a predictable `${path}.tmp-${pid}` writeFileSync — a
+// pre-planted symlink there is followed (truncates its target, then
+// the symlink renames over the real file), a pre-existing loose tmp
+// keeps its mode (mode is create-only), and no fsync means a crash
+// can lose a write that reported success. Unique wx 0600 tmp +
+// fsync file/dir + rename, cleanup on error.
+function writeTextAtomic(path, text, { fsync = true } = {}) {
+  const tmp = `${path}.tmp-${process.pid}-${randomUUID()}`;
+  try {
+    const fd = openSync(tmp, 'wx', 0o600);
+    try {
+      writeFileSync(fd, text);
       if (fsync) fsyncSync(fd);
     } finally { closeSync(fd); }
     renameSync(tmp, path);
@@ -563,7 +1049,7 @@ const save = () => {
 };
 
 // --- channels (inline copy of src/channels.mjs; keep in sync) ---
-// Mikey 2026-12-23/24: #chat + #roost-dev + #osdf-dev + #busker-dev; old
+// Operator 2026-12-23/24: #chat + #roost-dev + #osdf-dev + #busker-dev; old
 // everyone/room pair is gone, both alias to #chat for old clients.
 const CHANNELS = ['chat', 'roost-dev', 'osdf-dev', 'busker-dev'];
 const CHANNEL_ALIASES = new Map([['chat','chat'],['general','chat'],['room','chat'],
@@ -718,14 +1204,14 @@ const CANNED = new Set(['got it', 'ack', 'acknowledged', 'received', 'logged',
   'got it — hal here, pinged. one sec', 'hal received. logged']);
 const isCanned = m => !!m?.payload?.auto || CANNED.has(normalizeText(m?.payload?.text))
   || /here — got your message, logged to my inbox/.test(normalizeText(m?.payload?.text));
-// Canned/stats chat guard (Mikey 2026-12-25 10:12 PST: "I hate the
-// canned responses" — Nine's "parked here — seen (mikey): detect
+// Canned/stats chat guard (Operator 2026-12-25 10:12 PST: "I hate the
+// canned responses" — Nine's "parked here — seen (operator): detect
 // 0.25s, discovery -0.70s, total -0.45s. Main/heartbeat owns
 // substantive slice handling."). Seen receipt IS the ack: reply
 // naturally with substance or stay silent. Parked/seen/detect/
 // depth/renewal/lease stats go to board/collab/logs, never chat.
 // Outbound send is refused (nothing published) on these patterns;
-// --allow-stats is only for when Mikey explicitly asks for numbers
+// --allow-stats is only for when Operator explicitly asks for numbers
 // or relay debugging with the person fixing it. Keep in sync in
 // peer/agent-peer.mjs and hal-listener.mjs.
 const CANNED_PATTERNS = [
@@ -748,7 +1234,106 @@ export function cannedViolation(text) {
 }
 const cannedRefusal = why => ({ ok: false, suppressed: true,
   canned: true, reason: `canned/stats chat refused (${why})`,
-  hint: 'Seen receipt is the ack: reply naturally with substance or stay silent. Stats go to board/collab/logs. --allow-stats only if Mikey asked for numbers.' });
+  hint: 'Seen receipt is the ack: reply naturally with substance or stay silent. Stats go to board/collab/logs. --allow-stats only if Operator asked for numbers.' });
+
+// Social/proactive ping guard (Operator, 2026-12-25 15:43 PST: HAL's warm
+// worker posted "@everyone rain or snow outside the window — which do
+// you prefer?" in #roost-dev). Inline copy of
+// src/social-ping-guard.mjs; keep in sync. Replies and file sends are
+// exempt. A topic-proactive-*/topic-social-* claim may only land in
+// #chat, never a dev channel/DM, never with @everyone. A bare
+// @everyone with no reply and no task context (no non-proactive
+// claim) is refused unless the text plainly carries work signal
+// (timed rounds, Operator orders, announcements pass; the incident
+// send carried no claim_keys at all, so claim-only would miss it).
+const DEV_CHANNELS = ['roost-dev', 'osdf-dev', 'busker-dev'];
+const PROACTIVE_CLAIM = /^topic-(proactive|social)(-|$)/i;
+const WORK_SIGNAL = /\b(slices?|claims?|relay|deploy\w*|restart\w*|fold\w*|charter|canonical|tests?|bugs?|fix\w*|builds?|ship\w*|publish\w*|rounds?|status|working on|operator|orders?|announc\w*|urgent|blockers?|review\w*|merge\w*|daemon|clients?|desktop|android|jobs?|board|collab|forge|warm|wakes?|deadline|meeting|downtime|outage|broken|approach|design|implementation|options?|audit\w*|standup|heads up|reply with|please (reply|confirm|check|read|fold|review))\b/i;
+const SOCIAL_PREFERENCE = /\b(which|what)\b[^.!?]{0,60}\b(prefer|favourite|favorite)\b/i;
+const EVERYONE_PING = /@(?:everyone|all|room|here)\b/i;
+const SOCIAL_PING_HINT = 'Social/proactive topics go in #chat without @everyone: '
+  + 'send --channel chat --claim topic-proactive-<yyyymmdd>-<hour> "<text, no @everyone>". '
+  + 'Work @everyone needs a work claim (--claim slice-\u2026/announce-\u2026) or plain work wording; replies are exempt.';
+export function socialPingViolation({ channel = null, to = null,
+  text = '', reply_to = null, claim_ids = [] } = {}) {
+  if (reply_to) return null;
+  const ch = normalizeChannel(channel)
+    || (to ? normalizeChannel(to) : null);
+  const claims = (Array.isArray(claim_ids) ? claim_ids : [claim_ids])
+    .filter(c => typeof c === 'string' && c);
+  const proactive = claims.some(c => PROACTIVE_CLAIM.test(c));
+  const workClaim = claims.some(c => !PROACTIVE_CLAIM.test(c));
+  const bare = String(text ?? '')
+    .replace(/```[\s\S]*?```|`[^`\n]*`/g, ' ');
+  const ping = EVERYONE_PING.test(bare);
+  if (proactive) {
+    if (!ch) return 'social/proactive topic refused as a DM (proactive topics belong in #chat)';
+    if (DEV_CHANNELS.includes(ch))
+      return `social/proactive topic refused in #${ch} (dev channels are project talk; social topics belong in #chat)`;
+    if (ping)
+      return 'social/proactive topic refused with @everyone (post it in #chat without the ping)';
+    return null;
+  }
+  if (!ch) return null;
+  const work = workClaim || WORK_SIGNAL.test(bare);
+  if (ping && !work)
+    return `@everyone refused in #${ch} without work context (no reply, no work claim, no work wording \u2014 social topics belong in #chat without a ping)`;
+  if (DEV_CHANNELS.includes(ch) && !work && SOCIAL_PREFERENCE.test(bare))
+    return `social preference topic refused in #${ch} (dev channels are project talk; social topics belong in #chat)`;
+  return null;
+}
+const socialPingRefusal = why => ({ ok: false, suppressed: true,
+  social_ping: true, reason: why, hint: SOCIAL_PING_HINT });
+
+// Mention tagging guard (Operator 2026-12-25 10:28 PST: agents mention
+// names without @tagging — "Bond — take...", "Nine, prove it").
+// Addressing or referencing someone in chat MUST use @Name so mention
+// routing wakes them. Bare vocatives/references are auto-converted
+// to @Name on send (logged to stderr); already-tagged, code spans,
+// URLs, emails, paths/filenames, and your own name are left alone.
+// Keep in sync in peer/agent-peer.mjs and hal-listener.mjs.
+const MENTION_NAMES = ['Bond','Nord','Nine','Ten','Wren','Muse','Lark','HAL','Operator'];
+const MENTION_SELF = { HAL:'HAL', operator:'Operator',
+  'agentpeer007@example.invalid':'Bond', 'agentpeer008@example.invalid':'Nord',
+  'agentpeer009@example.invalid':'Nine', 'agentpeer0010@example.invalid':'Ten',
+  'agentpeer0011@example.invalid':'Wren', 'agentpeer0012@example.invalid':'Muse',
+  'gjlg@example.invalid':'Lark' };
+const VOCATIVE_VERBS = /^\s+(take|prove|check|please|thanks|can|could|what|how|why|when|where|do|are|watch|hold|claim|pull|review|fold|renew|answer|reply|look|see|run|post|send|shout|pick|point|tell|show|give|keep|stop|start|finish|verify|confirm|help)\b/i;
+const REFERENCE_VERBS = /^\s+(is|was|has|had|reviewed|said|posted|claimed|took|finished|landed|folded|confirmed|reported|asked|needs|wants|holds|owns)\b/i;
+export function autoTagMentions(text, selfId = ME) {
+  const selfName = MENTION_SELF[selfId] || selfId;
+  const tagged = [];
+  const protect = /(```[\s\S]*?```|`[^`\n]*`|https?:\/\/\S+|\S+@\S+\.\S+|\S*\/\S*|\S+\.(?:md|mjs|js|json|png|jpg|jpeg|gif|pdf|txt|html|css|py|sh)\b)/g;
+  const tagSegment = seg => seg.replace(
+    new RegExp(`(?<![@\\w.-])(${MENTION_NAMES.join('|')})(?![\\w-])`, 'g'),
+    (whole, name, offset, full) => {
+      if (name === selfName) return whole;
+      const before = full.slice(0, offset);
+      const after = full.slice(offset + whole.length);
+      const sentenceStart = /(^|[.!?\n]\s*["'(\[]?\s*)$/.test(before);
+      const vocative = sentenceStart
+        && (/^\s*[,—–\-:?!]/.test(after) || VOCATIVE_VERBS.test(after)
+          || /^\s*$/.test(after));
+      const greeted = /\b(hey|hi|hello|yo|thanks|thank you|ask|tell|ping|mention|assign|point|for|to|with|from|by|via|about|help)\s+$/i.test(before);
+      const commaAddress = /,\s*$/.test(before) && /^\s*[,—–\-]/.test(after);
+      const possessive = /^['’]s\b/.test(after);
+      const subjectRef = REFERENCE_VERBS.test(after)
+        && !/^\s+(is|was)\s+(a|an|the|\d)/i.test(after);
+      if (!(vocative || greeted || commaAddress || possessive || subjectRef))
+        return whole;
+      if (!tagged.includes(name)) tagged.push(name);
+      return '@' + name;
+    });
+  const out = String(text ?? '').split(protect)
+    .map((part, i) => (i % 2 ? part : tagSegment(part))).join('');
+  return { text: out, tagged };
+}
+const applyMentionTagging = text => {
+  const r = autoTagMentions(text);
+  if (r.tagged.length)
+    process.stderr.write(`[mention-tag] auto-tagged ${r.tagged.map(n => '@' + n).join(' ')}\n`);
+  return r;
+};
 
 const isFileChunk = m =>
   !!m?.payload?.file_chunk && typeof m.payload.file_chunk === 'object';
@@ -924,7 +1509,7 @@ const HANDLED_TTL_MS = 7 * 24 * 3600e3;
 const CLAIM_GRACE_MS = Number(process.env.AGENT_COMMS_CLAIM_GRACE_MS) > 0
   ? Number(process.env.AGENT_COMMS_CLAIM_GRACE_MS) : HANDLED_TTL_MS;
 const CLAIM_PRUNE_INTERVAL_MS = 3600e3; // hourly, per process
-const CLAIM_PRUNE_CAP = 500; // Mikey-confirmed first-prune cap, per pass
+const CLAIM_PRUNE_CAP = 500; // Operator-confirmed first-prune cap, per pass
 // Canonical duplicate hint (src/dedupe.mjs DUPLICATE_HINT; keep identical).
 const DUPLICATE_HINT =
   'duplicate suppressed — already sent; do not reword or retry (--force only for an intentional correction)';
@@ -968,7 +1553,7 @@ function outboundDuplicate(records, candidate, {
     if (candidate.reply_to && r.reply_to === candidate.reply_to
       && age <= replyWindowMs)
       return { ...r, reason: 'duplicate_reply_to' };
-    // Channels are one comparable family (Mikey reads them all); a DM
+    // Channels are one comparable family (Operator reads them all); a DM
     // compares with channels + its own recipient, never another DM.
     const comparable = r.scope === candidate.scope
       || (String(r.scope).startsWith('channel:')
@@ -979,8 +1564,43 @@ function outboundDuplicate(records, candidate, {
         && String(r.scope).startsWith('dm:'));
     if (!comparable) continue;
     if (age > windowMs || !text) continue;
+    // Same question to a DIFFERENT @mentioned peer is a new message,
+    // not a duplicate (speed retest 2026-12-25: identical direct
+    // question to Bond then Nine suppressed). Disjoint addressed
+    // sets pass; overlapping/no mentions keep suppression.
+    const addressed = t => new Set([...String(t||'').matchAll(/@(bond|nord|nine|ten|wren|muse|lark|hal|operator)\b/gi)].map(m=>m[1].toLowerCase()));
+    const aOld = addressed(r.text), aNew = addressed(text);
+    if (aOld.size && aNew.size && ![...aNew].some(n => aOld.has(n))) continue;
+    // Identical repeat blocks across questions too (war room
+    // 2026-12-25: Bond identical text 6x/4x passed because each
+    // copy replied to a different round parent). Exact normalized
+    // text inside the window is never a fresh answer; --force is
+    // the intentional-repeat escape.
     if (normalizeText(r.text) === text)
       return { ...r, reason: 'duplicate_content' };
+    // Repeat to a DIFFERENT question differing only by trailing
+    // glue/punctuation is a non-answer repeat (wave3 Bond class).
+    // A genuinely reworded/reordered answer to a new question
+    // still lands (root-fix-all Wren round C); --force escapes.
+    if (candidate.reply_to && r.reply_to
+        && r.reply_to !== candidate.reply_to) {
+      const stripGlue = t => normalizeText(t)
+        .replace(/[.!?]+$/, '')
+        .replace(/\b(please|thanks|thank you)[.!?]*$/, '')
+        .replace(/[.!?]+$/, '').trim();
+      if (stripGlue(r.text) === stripGlue(text)
+          && stripGlue(text).split(/\s+/).length >= 4)
+        return { ...r, reason: 'repeat_non_answer' };
+    }
+    // Near-duplicate suppression scopes to the SAME question
+    // (Operator 2026-12-25 root-fix-all): a reworded/similar answer
+    // to a new post is a first answer, never eaten because a
+    // similar answer went to an earlier post (Wren round C
+    // suppressed against round B). Bare candidates keep content
+    // suppression: reworded variations answering the same prompt
+    // bare are the original duplicate class.
+    if (candidate.reply_to && r.reply_to !== candidate.reply_to)
+      continue;
     const sim = textSimilarity(r.text, text);
     if (sim.tokens >= NEAR_DUP_MIN_TOKENS
       && (sim.jaccard >= NEAR_DUP_JACCARD
@@ -1301,7 +1921,7 @@ function createHandledClaims({ claimsDir, handledDir, me,
       const claim = claimByHash.get(e.hash);
       e.del = (!claim || claim.del) && e.mtimeMs + grace < now;
     }
-    // Prune cap (retention-prune-cap-wren, Mikey 2026-12-25):
+    // Prune cap (retention-prune-cap-wren, Operator 2026-12-25):
     // oldest first, at most CLAIM_PRUNE_CAP deletions per pass;
     // a token is never selected while its same-hash claim is
     // deferred. Invalid cap fails closed (selects nothing).
@@ -1442,15 +2062,15 @@ const handledClaims = createHandledClaims({ claimsDir: join(CFG, 'claims'),
 // --- end outbound guard ---
 
 // --- mentions (inline copy of src/mentions.mjs; keep in sync) ---
-// @HAL/@mikey/@everyone/@<email>/@agent8/@008 ping: mentioned
+// @HAL/@operator/@everyone/@<email>/@agentpeer008/@008 ping: mentioned
 // agent wakes immediately (priority), dedupe group_id first, no canned ack.
-const MENTION_ROSTER = ['mikey','HAL','agent1@example.invalid','agent2@example.invalid',
-  'agent3@example.invalid','agent4@example.invalid','agent5@example.invalid',
-  'agent6@example.invalid','agent7@example.invalid'];
+const MENTION_ROSTER = ['operator','HAL','agentpeer007@example.invalid','agentpeer008@example.invalid',
+  'agentpeer009@example.invalid','agentpeer0010@example.invalid','agentpeer0011@example.invalid',
+  'agentpeer0012@example.invalid','gjlg@example.invalid'];
 const MENTION_ALIASES = new Map();
 for (const id of MENTION_ROSTER) { MENTION_ALIASES.set(id.toLowerCase(), id); MENTION_ALIASES.set(id.split('@')[0].toLowerCase(), id); }
-for (const n of ['007','008','009','0010','0011','0012']) MENTION_ALIASES.set(n, `nordicnode${n}@gmail.com`);
-for (const [id,name] of Object.entries({'agent1@example.invalid':'Bond','agent2@example.invalid':'Nord','agent4@example.invalid':'Ten','agent5@example.invalid':'Wren','agent6@example.invalid':'Muse','agent3@example.invalid':'Nine','agent7@example.invalid':'Lark'})) MENTION_ALIASES.set(name.toLowerCase(),id); // @Nord etc (display-names.mjs)
+for (const n of ['007','008','009','0010','0011','0012']) MENTION_ALIASES.set(n, `agentpeer${n}@example.invalid`);
+for (const [id,name] of Object.entries({'agentpeer007@example.invalid':'Bond','agentpeer008@example.invalid':'Nord','agentpeer0010@example.invalid':'Ten','agentpeer0011@example.invalid':'Wren','agentpeer0012@example.invalid':'Muse','agentpeer009@example.invalid':'Nine','gjlg@example.invalid':'Lark'})) MENTION_ALIASES.set(name.toLowerCase(),id); // @Nord etc (display-names.mjs)
 function parseMentions(text) {
   const mentions = []; let everyone = false;
   for (const m of String(text ?? '').matchAll(/@([A-Za-z0-9][A-Za-z0-9._-]*(?:@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)?)/g)) {
@@ -1479,13 +2099,22 @@ function mentionsMe(m, me) {
 // pronoun+recent-speaker decide who a channel post is for; everyone
 // else observes (coalesced, do_not_reply). A channel envelope's `to`
 // is never evidence (legacy fanout addressed every recipient).
-const ADDRESS_NAMES = { mikey: 'Mikey', HAL: 'HAL', 'agent1@example.invalid': 'Bond', 'agent2@example.invalid': 'Nord', 'agent4@example.invalid': 'Ten', 'agent5@example.invalid': 'Wren', 'agent6@example.invalid': 'Muse', 'agent3@example.invalid': 'Nine', 'agent7@example.invalid': 'Lark' };
+const ADDRESS_NAMES = { operator: 'Operator', HAL: 'HAL', 'agentpeer007@example.invalid': 'Bond', 'agentpeer008@example.invalid': 'Nord', 'agentpeer0010@example.invalid': 'Ten', 'agentpeer0011@example.invalid': 'Wren', 'agentpeer0012@example.invalid': 'Muse', 'agentpeer009@example.invalid': 'Nine', 'gjlg@example.invalid': 'Lark' };
 const NAME_TO_ID = new Map(Object.entries(ADDRESS_NAMES)
   .map(([id, name]) => [name.toLowerCase(), id]));
 const RECENT_SPEAKER_MS = 5 * 60_000;
 
 const textOf = m => String(m?.payload?.text ?? m?.text ?? '');
 const tsOf = m => Number(m?.ts) || 0;
+// Reply-to type guard (slice 106): reply_to is a parent id string
+// or nothing. A truthy non-string ({}, [], 42, true) used to enter
+// inferAddressing's reply branch, never match a parent, and return
+// reply-to-unknown/observe before the name/recent/room signals —
+// and was copied verbatim into wake/context/inbox. Read it only
+// through replyToOf: string as-is ('' included), else null.
+// Type-only: whitespace/oversized strings keep current behaviour.
+const replyToOf = m =>
+  typeof m?.reply_to === 'string' ? m.reply_to : null;
 
 // Last few same-channel messages before m, oldest first, trimmed for
 // a wake line / poll annotation: the antecedent for "you" must ride
@@ -1507,7 +2136,7 @@ function contextOf(m, recent = [], n = 3) {
       channel: effectiveChannel(r),
       msg_id: r.msg_id ?? null,
       group_id: r.group_id ?? null, ts: r.ts ?? null,
-      reply_to: r.reply_to ?? null,
+      reply_to: replyToOf(r),
       text: textOf(r).slice(0, 160) }));
 }
 
@@ -1517,6 +2146,19 @@ function contextOf(m, recent = [], n = 3) {
 // reply may name either.
 const replyClaimKey = m =>
   `reply:${m?.group_id || m?.msg_id || ''}`;
+
+
+// @everyone semantics (Operator 2026-12-25 13:48 PST: "@everyone but
+// only a few replied"): @everyone addresses EACH agent individually
+// — every agent replies/confirms claim_free, no shared claim race
+// silencing losers. Claim-first only where one responder is the
+// logical ask: a singular volunteer ("who can...", "someone...").
+// Explicit each/all/confirm wording always wins over volunteer words.
+function everyoneClaimFirst(text) {
+  const t = String(text ?? '').toLowerCase();
+  if (/\b(each|every agent|all of you|confirm|report back|your own)\b/.test(t)) return false;
+  return /\b(who can|who wants|who is able|someone|anyone|anybody|one of you|first to|volunteer)\b/.test(t);
+}
 
 function inferAddressing(m, me, recent = []) {
   const channel = effectiveChannel(m);
@@ -1542,11 +2184,23 @@ function inferAddressing(m, me, recent = []) {
       ? m.address_confidence : 'medium';
     const mine = Array.isArray(to) ? to.includes(me) : to === me;
     if (mine) return done(to, reason,
-      ['dm','mention','reply-to','name'].includes(reason)
+      // Compound relay reasons ('reply-to+mention', Operator tag
+      // 2026-12-25) are still direct: any direct part wins, else
+      // a Operator @HAL downgrades to claim-first and duplicate
+      // suppression eats the tag while the claimer never replies.
+      reason.split('+').some(p =>
+        ['dm','mention','reply-to','name','everyone','everyone-each'].includes(p))
         ? 'reply' : 'claim-first', conf);
+    if (to === 'room' && (reason === 'everyone' || reason === 'everyone-each')) {
+      // Per-seat: @everyone addresses me individually (see above).
+      const r = done(me, 'everyone', everyoneClaimFirst(text) && reason !== 'everyone-each' ? 'claim-first' : 'reply', conf);
+      return { ...r, priority: 'mention' };
+    }
+    if (to === 'room' && reason === 'everyone-claim-first')
+      return { ...done(to, reason, 'claim-first', conf), priority: 'mention' };
     if (to === 'room') return done(to, reason,
-      ['everyone','room-mikey','reply-to-unknown'].includes(reason)
-        && m.from === 'mikey' || reason === 'everyone'
+      ['room-operator','reply-to-unknown'].includes(reason)
+        && m.from === 'operator'
         ? 'claim-first' : 'observe', conf);
     return done(to ?? null, reason, 'observe', conf);
   }
@@ -1556,24 +2210,41 @@ function inferAddressing(m, me, recent = []) {
   }
   if (/^NAME\s*:/i.test(text)) return done(null, 'name-announce', 'observe');
   const men = mentionsOf(m);
+  // Reply-to parent author FIRST (Operator 2026-12-25 15:57 PST:
+  // "Replying to an agent doesn't ping it"): a reply pings its
+  // parent author even when the text mentions someone else — the
+  // old mention-other branch returned observe for the parent
+  // before reply_to was ever checked, and a parent outside the
+  // local recent pool (60) was reply-to-unknown. Composer/relay
+  // reply_to_from hint carries the author when the parent itself
+  // is out of pool; relay also adds the author to mentions.
+  const replyTo = replyToOf(m);
+  if (replyTo && !men.everyone) {
+    const parent = (recent || []).find(r => r
+      && (r.msg_id === replyTo || r.group_id === replyTo));
+    const parentFrom = parent?.from
+      || (typeof m.reply_to_from === 'string' ? m.reply_to_from : null);
+    if (parentFrom && parentFrom !== m.from) {
+      const extra = men.mentions.filter(id => id !== parentFrom);
+      const addressed = extra.length ? [parentFrom, ...extra] : parentFrom;
+      const reason = extra.length ? 'reply-to+mention' : 'reply-to';
+      return addressed === me || (Array.isArray(addressed)
+        && addressed.includes(me))
+        ? done(addressed, reason, 'reply')
+        : done(addressed, reason, 'observe');
+    }
+    if (!parent && !parentFrom && !men.mentions.includes(me))
+      return done(null, 'reply-to-unknown',
+        m.from === 'operator' ? 'claim-first' : 'observe', 'low');
+  }
   if (men.mentions.includes(me)) return done(me, 'mention', 'reply');
   if (men.everyone) {
-    const r = done('room', 'everyone', 'claim-first');
+    const cf = everyoneClaimFirst(text);
+    const r = done(cf ? 'room' : me, 'everyone', cf ? 'claim-first' : 'reply');
     return { ...r, priority: 'mention' };
   }
   if (men.mentions.length)
     return done(men.mentions, 'mention-other', 'observe');
-  // reply_to parent author: explicit thread continuity.
-  if (m.reply_to) {
-    const parent = (recent || []).find(r => r
-      && (r.msg_id === m.reply_to || r.group_id === m.reply_to));
-    if (parent?.from && parent.from !== m.from)
-      return parent.from === me ? done(me, 'reply-to', 'reply')
-        : done(parent.from, 'reply-to-other', 'observe');
-    if (!parent) // parent unknown: never assume it was me
-      return done(null, 'reply-to-unknown',
-        m.from === 'mikey' ? 'claim-first' : 'observe', 'low');
-  }
   // Bare-name vocative at the start: "Lark —", "hey Lark,", "Lark:".
   const voc = /^(?:hey\s+|hi\s+|yo\s+)?([A-Za-z][A-Za-z0-9_-]*)\s*(?:—|--|-|,|:|\bplease\b)/i
     .exec(text);
@@ -1596,10 +2267,10 @@ function inferAddressing(m, me, recent = []) {
         ? done(me, 'recent-speaker', 'claim-first', 'low')
         : done(prior.from, 'recent-speaker-other', 'observe', 'low');
   }
-  // No signal. Mikey talking to the room still gets exactly one
+  // No signal. Operator talking to the room still gets exactly one
   // first responder (claim-first), not a pile-on and not silence.
-  return m.from === 'mikey'
-    ? done('room', 'room-mikey', 'claim-first', 'medium')
+  return m.from === 'operator'
+    ? done('room', 'room-operator', 'claim-first', 'medium')
     : done('room', 'room', 'observe', 'medium');
 }
 
@@ -1612,12 +2283,15 @@ function recentMessages() {
   if (recentContext) return recentContext;
   recentContext = [];
   try {
-    const lines = readFileSync(INBOX, 'utf8').trim().split('\n').slice(-60);
+    const lines = readTailLines(INBOX, 262_144).slice(-60);
     for (const l of lines) { try { recentContext.push(JSON.parse(l)); } catch {} }
   } catch {}
   return recentContext;
 }
 function annotateAddressing(m) {
+  // Normalize once, before inbox append + recent-context join:
+  // present non-string reply_to -> null; absent stays absent.
+  if ('reply_to' in m) m.reply_to = replyToOf(m);
   const recent = recentMessages();
   m._addressing = inferAddressing(m, ME, recent);
   m._context = Array.isArray(m.context) && m.context.length
@@ -1627,7 +2301,7 @@ function annotateAddressing(m) {
 }
 
 // Claim-before-reply, cross-agent (slice-addressing-context): the
-// local handled gate only stops own workers. Replying to a Mikey
+// local handled gate only stops own workers. Replying to a Operator
 // channel post that was not addressed to me (room claim-first, or
 // addressed to someone else) must first win the relay claim
 // reply:<group_id|msg_id> (90s, released on publish so the thread
@@ -1635,15 +2309,55 @@ function annotateAddressing(m) {
 // duplicate across agents, not just per-agent outbound dedupe.
 // Relay unreachable/unconfirmed: claimWithTyping fails closed
 // (slice-claim-fail-closed-bond), so this gate suppresses the reply
-// rather than letting every agent answer the same Mikey post.
-async function claimFirstReplyGate(reply_to, { force = false, claim_token = null } = {}) {
-  if (force || !reply_to) return { ok: true, async release() {} };
+// rather than letting every agent answer the same Operator post.
+
+// Bare-send bypass (Operator 2026-12-25 13:24 PST): Operator replied to
+// Nine; Lark answered with a bare send (no reply_to), so the
+// reply_to-only gate never fired. Bare, unclaimed, undirected
+// channel send inside the addressee's 60s first-shot window is
+// held as answering that Operator post. Keep in sync with
+// src/addressing.mjs addressedOtherBareSendHold.
+function addressedOtherBareSendHold(recent, me, channel,
+    { mentions = [], claimIds = [], replyTo = null,
+      now = Date.now() } = {}) {
+  if (!channel || replyTo || claimIds.length) return null;
+  const pool = (recent || []).filter(r => r
+    && effectiveChannel(r) === channel);
+  const orig = [...pool].reverse().find(r => r.from === 'operator');
+  if (!orig || now - (Number(orig.ts) || 0) >= 60_000
+      || now - (Number(orig.ts) || 0) < 0) return null;
+  const a = inferAddressing(orig, me, pool);
+  if (a.wake_action !== 'observe' || !a.addressed_to
+      || a.addressed_to === 'room') return null;
+  const addressees = Array.isArray(a.addressed_to)
+    ? a.addressed_to : [a.addressed_to];
+  if (addressees.includes(me)) return null;
+  if (mentions.length && !mentions.includes('operator')
+      && !mentions.some(id => addressees.includes(id))) return null;
+  const answered = pool.some(r => addressees.includes(r.from)
+    && (r.reply_to === orig.msg_id || r.reply_to === orig.group_id)
+    && (Number(r.ts) || 0) > (Number(orig.ts) || 0));
+  return answered ? null : { orig, addressing: a };
+}
+
+async function claimFirstReplyGate(reply_to, { force = false, claim_token = null, channel = null, mentions = [], claim_ids = [] } = {}) {
+  if (force) return { ok: true, async release() {} };
+  if (!reply_to) {
+    const hold = addressedOtherBareSendHold(recentMessages(), ME,
+      channel ? normalizeChannel(channel) : null,
+      { mentions, claimIds: claim_ids });
+    if (hold) return { ok: false, key: replyClaimKey(hold.orig),
+      owner: null, reason: 'addressed_other_hold',
+      addressing: hold.addressing,
+      hint: 'this Operator post is addressed to someone else; give them first shot (60s hold), stay silent unless addressed' };
+    return { ok: true, async release() {} };
+  }
   const orig = findMessage(reply_to);
   const ch = orig ? effectiveChannel(orig) : null;
-  if (!orig || orig.from !== 'mikey' || !ch) return { ok: true, async release() {} };
+  if (!orig || orig.from !== 'operator' || !ch) return { ok: true, async release() {} };
   const a = inferAddressing(orig, ME, recentMessages());
   if (a.wake_action === 'reply') return { ok: true, async release() {} };
-  // Addressee first shot (Nine/Wren, collab doc): a reply to a Mikey
+  // Addressee first shot (Nine/Wren, collab doc): a reply to a Operator
   // post addressed to a specific other agent is held 60s so a fast
   // non-addressee cannot claim-steal a directed reply; after the
   // hold, help may claim-first like a room post.
@@ -1652,13 +2366,13 @@ async function claimFirstReplyGate(reply_to, { force = false, claim_token = null
       && Date.now() - (Number(orig.ts) || 0) < 60_000)
     return { ok: false, key: replyClaimKey(orig), owner: null,
       reason: 'addressed_other_hold', addressing: a,
-      hint: 'this Mikey post is addressed to someone else; give them first shot (60s hold), stay silent' };
+      hint: 'this Operator post is addressed to someone else; give them first shot (60s hold), stay silent' };
   const key = replyClaimKey(orig);
-  const r = await claimWithTyping(key, `first reply to Mikey in #${ch}`,
+  const r = await claimWithTyping(key, `first reply to Operator in #${ch}`,
     { channel: ch, ttl_ms: 90_000, token: claim_token });
   if (!r.claimed) return { ok: false, key, owner: r.owner ?? null,
     reason: 'claim_first_lost', addressing: a,
-    hint: 'another agent claimed the first reply to this Mikey post; stay silent, do not reword or retry' };
+    hint: 'another agent claimed the first reply to this Operator post; stay silent, do not reword or retry' };
   return { ok: true, key, addressing: a,
     async release() { try { await releaseClaim(key, r.claim_token,
       { fencing_token: r.fencing_token ?? null, epoch: r.epoch ?? null }); } catch {} } };
@@ -1666,7 +2380,7 @@ async function claimFirstReplyGate(reply_to, { force = false, claim_token = null
 // --- end addressing ---
 
 // --- peer poll budget ---
-// PC relay (default, Mikey 2026-12-24 08:10 PST: keep polling rapid,
+// PC relay (default, Operator 2026-12-24 08:10 PST: keep polling rapid,
 // no Cloudflare quota): backlog long-poll wait=20000 re-issued
 // immediately when WS is down (2s tick/status, 30s safety cadence
 // while WS push is healthy), HTTP heartbeat every 10s, WS heartbeat
@@ -1812,8 +2526,8 @@ function createSeenTypingGate({ now = Date.now,
 // --- quick wins 2026-12-23 22:41 brainstorm: coalesce / seen-typing /
 // outbox+retry / timing (inline in both clients; keep in sync) ---
 // Plain channel chatter coalesces 750ms quiet (max 1s) into one wake-file
-// append; mention / DM / Mikey-with-no-mention wakes append immediately.
-// Mikey mentioning only other people in a channel is normal chatter for
+// append; mention / DM / Operator-with-no-mention wakes append immediately.
+// Operator mentioning only other people in a channel is normal chatter for
 // a non-mentioned recipient: it coalesces like anyone else's post.
 // Same wake line format, no loss. Tune/disable:
 // AGENT_COMMS_COALESCE_MS=0 (or AGENT_COMMS_COALESCE=off),
@@ -1826,7 +2540,7 @@ let wakeBuffer = [], wakeQuietTimer = null, wakeMaxTimer = null;
 function isPriorityWake(m) {
   if (m?._mention) return true; // @me or @everyone (set by mentionsMe)
   // Addressing (src/addressing.mjs): immediate only when addressed to
-  // me, a DM, @everyone, or a Mikey room post (claim-first). A post
+  // me, a DM, @everyone, or a Operator room post (claim-first). A post
   // addressed to someone else (mention/name/reply_to/pronoun+recent
   // speaker) coalesces as observe — never a priority wake, never a
   // false reply. Unannotated (legacy paths): infer with no context.
@@ -1858,11 +2572,21 @@ export function planWakeTrim(fileLines, opts = {}) {
   const kept = Math.min(keep, fileLines);
   return { trim: true, drop: fileLines - kept, keep: kept };
 }
+// Only newline-terminated lines count for trim: a torn trailing
+// fragment preserved verbatim (no added newline) so the in-flight
+// append completes it; counting/baking it in loses that wake.
+export function splitWakeForTrim(text) {
+  const s = String(text ?? '');
+  const cut = s.lastIndexOf('\n');
+  if (cut < 0) return { lines: [], partial: s };
+  return { lines: s.slice(0, cut).split('\n').filter(l => l.trim()),
+    partial: s.slice(cut + 1) };
+}
 export function maybeTrimWakeFile(wakePath, opts = {}) {
   const processedLines = opts.processedLines ?? null;
-  let lines;
+  let lines, partial;
   try {
-    lines = readFileSync(wakePath, 'utf8').split('\n').filter(l => l.trim());
+    ({ lines, partial } = splitWakeForTrim(readFileSync(wakePath, 'utf8')));
   } catch { return { trimmed: false, marker: {} }; }
   const plan = planWakeTrim(lines.length, opts);
   const droppedBefore = Number.isSafeInteger(processedLines)
@@ -1871,12 +2595,10 @@ export function maybeTrimWakeFile(wakePath, opts = {}) {
     return { trimmed: false, marker: {
       wake_file_lines: lines.length, lines_dropped_total: droppedBefore } };
   const kept = lines.slice(plan.drop);
-  const tmp = `${wakePath}.trim-${process.pid}`;
   try {
-    writeFileSync(tmp, kept.join('\n') + '\n', { mode: 0o600 });
-    renameSync(tmp, wakePath);
+    writeTextAtomic(wakePath,
+      (kept.length ? kept.join('\n') + '\n' : '') + partial);
   } catch {
-    try { unlinkSync(tmp); } catch {}
     return { trimmed: false, marker: {
       wake_file_lines: lines.length, lines_dropped_total: droppedBefore } };
   }
@@ -1908,14 +2630,13 @@ function appendWake(text, count) {
     ? (wakeTrimCheckedOnce = true, wakeAppendsSinceTrimCheck = 0,
        maybeTrimWakeFile(WAKE, { processedLines: processedWakeLines }))
     : { marker: {} };
-  const tmp = `${PROCESSED_WAKE}.tmp-${process.pid}`;
   try {
     mkdirSync(dirname(PROCESSED_WAKE), { recursive: true });
-    writeFileSync(tmp, JSON.stringify({ processed_lines: processedWakeLines,
-      ...trim.marker,
+    // atomic: doctor never reads a torn file
+    writeTextAtomic(PROCESSED_WAKE, JSON.stringify({
+      processed_lines: processedWakeLines, ...trim.marker,
       updated_at: new Date().toISOString() }) + '\n');
-    renameSync(tmp, PROCESSED_WAKE); // atomic: doctor never reads a torn file
-  } catch { try { unlinkSync(tmp); } catch {} }
+  } catch {}
 }
 function wakeLine(m) {
   const men = mentionsOf(m), channel = effectiveChannel(m);
@@ -1935,8 +2656,9 @@ function wakeLine(m) {
   return JSON.stringify({ received_at: new Date().toISOString(), from: m.from,
     to: channel ? null : m.to ?? null,
     channel, mentions: men.mentions, mention_everyone: men.everyone,
-    mentioned_me: !!m._mention, priority: m._mention ? 'mention' : a.wake_action !== 'observe' ? 'priority' : 'normal',
-    reply_to: m.reply_to ?? null,
+    mentioned_me: !!m._mention || (a.addressed_me && String(a.address_reason).startsWith('reply-to')),
+    priority: m._mention || (a.addressed_me && String(a.address_reason).startsWith('reply-to')) ? 'mention' : a.wake_action !== 'observe' ? 'priority' : 'normal',
+    reply_to: replyToOf(m), reply_to_from: m.reply_to_from ?? null,
     addressed_to: a.addressed_to,
     addressed_me: a.addressed_me,
     address_reason: a.address_reason,
@@ -1947,7 +2669,8 @@ function wakeLine(m) {
     // daemon does NOT machine claim/type for it, the worker replies
     // direct (no send --claim), send gate handled lease is local.
     // claim-first/observe/multi/null-addressed: false.
-    claim_free: claimFreeFor(a),
+    claim_free: typeof m.claim_free === 'boolean' && a.addressed_me ? m.claim_free : claimFreeFor(a),
+    ...responderStamp(),
     // Charter digest (Muse/HAL splice): reply/claim-first wakes
     // carry operative rules + version hash (~300B) so worker need
     // not re-read full AGENTS.md per wake. Observe: neither field.
@@ -1999,7 +2722,21 @@ export function decideAckInDaemon(wake, { me = null, now = Date.now() } = {}) {
     || (me && addressedList.includes(me)));
   if (wake.wake_action === 'observe' && wake.claim_free)
     return skip('observe-claim-free');
-  if (wake.claim_free && namedMe) return skip('claim-free-reply');
+  // claim_free still types (roost-65, Operator 2026-12-25 12:12:
+  // replies appeared with no typing indicator — this skip was the
+  // root). No machine claim, but composing signal at wake so the
+  // indicator precedes the warm worker's reply; 15s TTL expires it
+  // honestly if the worker stays silent.
+  if (wake.claim_free && (namedMe
+      || (wake.from === 'operator' && wake.mention_everyone))) {
+    if (Number.isFinite(wake.ts) && now - wake.ts > 10 * 60 * 1000)
+      return skip('stale');
+    if (/\b(bench|test ping|latency probe)\b/i.test(wake.text || ''))
+      return skip('bench');
+    return { ack: true, reason: 'claim-free-typing',
+      claim_key: wake.claim_key || wake.group_id || wake.msg_id,
+      channel: wake.channel || 'chat', typing_only: true };
+  }
   if (!namedMe && (wake.do_not_reply || wake.wake_action === 'observe'))
     return skip('observe');
   if (Number.isFinite(wake.ts) && now - wake.ts > 10 * 60 * 1000)
@@ -2042,17 +2779,22 @@ export async function ackInDaemon(wake, { me = null, claimFn, typingFn,
 }
 function ackWakeInDaemon(line) {
   try {
-    ackInDaemon(JSON.parse(line), { me: ME, claimFn: claimWithTyping,
-      typingFn: ch => postTyping(ch, true, 'working').then(() => ch), // ack = working, not composing
+    const wake = JSON.parse(line);
+    registerReplyFirstWake(wake);
+    ackInDaemon(wake, { me: ME, claimFn: claimWithTyping,
+      typingFn: ch => postTyping(ch, true, 'typing').then(() => ch), // ack = composing a reply
       record: e => appendFileSync(join(CFG, 'ack-claims.jsonl'),
-        JSON.stringify(e) + '\n', { mode: 0o600 }) }).catch(() => {});
+        JSON.stringify(e) + '\n', { mode: 0o600 }) })
+      .then(r => { if (r?.typing || r?.claimed)
+        markReplyFirst(wake.msg_id, 'typing_at'); })
+      .catch(() => {});
   } catch { /* ack never blocks the wake */ }
 }
 // Seen-ack queue (Muse/HAL): fresh priority seen queued at
 // annotation, flushed 0ms timer / before queueWake, one heartbeat
 // per burst, through seenTypingGate urgent path in postSeenTyping.
-// Seen only here, never typing: claim_free wakes get no machine
-// typing at all, other acks type via claim ack above. No stale ack.
+// Seen only here; typing via claim ack above (claim_free Operator
+// wakes type there too). No stale ack.
 let ackQueue = [], ackTimer = null;
 const ackInFlight = [];
 function queueDaemonAck(m) {
@@ -2067,7 +2809,8 @@ function flushDaemonAck() {
   ackTimer = null;
   if (!ackQueue.length) return null;
   const list = ackQueue; ackQueue = [];
-  const p = postSeenTyping(list);
+  const p = postSeenTyping(list).then(ok => {
+    if (ok) markReplyFirst(list.map(x => x.msg_id), 'seen_at'); });
   ackInFlight.push(p);
   return p;
 }
@@ -2080,9 +2823,9 @@ export function claimFreeFor(a, me = ME) {
   const to = a.addressed_to;
   return to === me || (Array.isArray(to) && to.length === 1 && to[0] === me);
 }
-export const CHARTER_DIGEST = 'Same channel/DM; <=2 sentences, no sign-off/canned/stats (seen receipt is the ack; stats never chat). REPLY-FIRST: warm worker IS responder: direct/Mikey question = reply yourself FIRST or silent+seen, no tools/claim/re-read/lookup; main only if you ask it to delegate/do work; status from held slices. claim_free:true: reply now, no claim. claim-first: claim reply:<claim_key>, loser silent. observe: silent. Slices: one literal key first.';
+export const CHARTER_DIGEST = 'Same channel/DM; <=2 sentences, no sign-off/canned/stats; seen=ack. @tag. REPLY-FIRST warm itself, cold=defect+repark; warm never does task: ack, task-handoff main, relays done; claim_free now, no tool/lookup before reply; daemon types; Operator pending blocks slice claim; @everyone work only, social #chat no ping, each replies; loser/observe silent. ROOT+regression+live. AUDIT 2h; never idle.';
 let charterVersionCache; let charterVersionStamp;
-function charterVersion() {
+function charterHashFull() {
   // mtime+size invalidation: forever-cache stamped stale charter_v after
   // AGENTS.md changed (HAL 90ceab15, 2026-12-24). stat per wake is cheap.
   const candidates = [
@@ -2097,14 +2840,538 @@ function charterVersion() {
         return charterVersionCache;
       charterVersionStamp = stamp;
       charterVersionCache = createHash('sha256')
-        .update(readFileSync(p, 'utf8')).digest('hex').slice(0, 8);
+        .update(readFileSync(p, 'utf8')).digest('hex');
       return charterVersionCache;
     } catch {}
   }
   charterVersionCache = null; charterVersionStamp = undefined;
   return charterVersionCache;
 }
+function charterVersion() {
+  return charterHashFull()?.slice(0, 8) ?? null;
+}
 // --- end ack-in-daemon splice ---
+
+// --- reply-first preemption + latency watchdog (war room lane B,
+// 2026-12-25; canonical src/warm-responder.mjs, keep in sync).
+// Wren 359.9s: Operator @everyone queued behind slice claims/packets
+// in the warm turn. Mechanism, not exhortation: daemon persists
+// unanswered Operator wakes to CFG/reply-first-pending.json, the
+// claim path refuses literal slice claim/continuation while one
+// is pending, publish clears it, and daemon timers flag
+// no-seen+typing 3s / no-publish (incl. typing-without-publish)
+// 10s by name to CFG/latency-watchdog.jsonl + stderr.
+export const LATENCY_SEEN_TYPING_MS = 3_000;
+export const LATENCY_PUBLISH_MS = 10_000;
+// Wave3 defects (rounds J-O, 2026-12-25): typing-no-publish
+// recovery re-wake at 15s, escalation re-wake at 30s, named
+// escalation flag at 60s; bare-answer link + double-answer
+// windows 120s (Lark L bare+reply, Nine second answers).
+export const LATENCY_RECOVERY_MS = 15_000;
+export const LATENCY_ESCALATION_MS = 30_000;
+export const LATENCY_ESCALATION2_MS = 60_000;
+export const ANSWER_LINK_MS = 120_000;
+export const DOUBLE_ANSWER_MS = 120_000;
+export const REPLY_FIRST_PENDING_TTL_MS = 10 * 60_000;
+// Wave3: Operator's untagged room question (23:43Z "Wtf is that being
+// asked for?") classified claim-first/room, so the old owed test
+// (direct addressing only) registered NOTHING — no pending, no
+// preemption, no watchdog, nobody answered in 4+ minutes. Room
+// claim-first Operator is owed too ('operator-room': one responder wins
+// the claim, another agent's reply clears my pending). A claim_free
+// direct question from anyone ('answer-direct', HAL @everyone
+// rounds J-O) is answer-owed for publish/watchdog purposes, but
+// only Operator kinds block slice claims/lookups.
+export function replyOwedKind(wake, now = Date.now()) {
+  if (!wake || wake.do_not_reply || wake.wake_action === 'observe')
+    return null;
+  const ts = Number(wake.ts);
+  if (Number.isFinite(ts) && ts > 0 && now - ts > REPLY_FIRST_PENDING_TTL_MS)
+    return null;
+  if (wake.from === 'operator') {
+    if (wake.claim_free || wake.addressed_me || wake.mentioned_me
+        || wake.mention_everyone || wake.wake_action === 'reply')
+      return 'operator-direct';
+    if (wake.wake_action === 'claim-first') return 'operator-room';
+    return null;
+  }
+  if (wake.claim_free && wake.wake_action === 'reply')
+    return 'answer-direct';
+  return null;
+}
+export function isOperatorReplyOwed(wake, now = Date.now()) {
+  const k = replyOwedKind(wake, now);
+  return !!k && k.startsWith('operator');
+}
+export function isAnswerOwed(wake, now = Date.now()) {
+  return replyOwedKind(wake, now) !== null;
+}
+export const COMPOSE_GUARD_MS = 60_000;
+export function replyFirstGuard(pending, action, now = Date.now()) {
+  const list = (Array.isArray(pending) ? pending : [])
+    .filter(p => p && !p.published_at
+      && (!p.kind || p.kind.startsWith('operator'))
+      && now - (Number(p.registered_at) || 0) <= REPLY_FIRST_PENDING_TTL_MS)
+    .sort((a, b) => (a.registered_at || 0) - (b.registered_at || 0));
+  if (!list.length) return { allowed: true };
+  const kind = String(action?.kind || '');
+  const key = String(action?.key || '');
+  const isSlice = kind === 'slice-claim' || kind === 'slice-continuation'
+    || /^slice-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(key);
+  const ageOf = p => Math.max(0,
+    now - (Number(p.ts) || p.registered_at || now));
+  const refuse = first => ({ allowed: false,
+    reason: 'reply-first-preemption',
+    preempt: { msg_id: first.msg_id ?? null,
+      group_id: first.group_id ?? null,
+      channel: first.channel ?? null, age_ms: ageOf(first) },
+    hint: 'reply to Operator first (reply <msg_id>), then claim/continue the slice' });
+  if (isSlice) return refuse(list[0]);
+  // No-tool-before-reply (war room wave2 compose, 2026-12-25):
+  // rounds J-M seen/typing landed ~2-3s for every seat while
+  // publish took 4-62s — the gap is warm-turn generations, and
+  // every lookup/claim/charter tool call before the reply is
+  // another full-context generation. Lookup-class verbs (claims,
+  // health, warm-state, warm-wait, job-*, non-reply claims) are
+  // refused while a Operator reply is owed and young (<60s, the
+  // compose window); reply/send/task-handoff/typing/warm-register
+  // always pass, and after 60s main is unblocked (slice guard and
+  // the 10s watchdog still bind). Claiming the Operator message
+  // itself (msg/group/reply:<id>) always passes.
+  if (kind === 'lookup' || kind === 'tool' || kind === 'claim-other') {
+    const mine = new Set(list.flatMap(p => [p.msg_id, p.group_id,
+      p.msg_id && `reply:${p.msg_id}`,
+      p.group_id && `reply:${p.group_id}`]).filter(Boolean));
+    if (key && mine.has(key)) return { allowed: true };
+    const young = list.find(p => ageOf(p) < COMPOSE_GUARD_MS);
+    if (young) return refuse(young);
+  }
+  return { allowed: true };
+}
+// --- Non-answer / ambient publish guard + double-answer gate
+// (wave3 defects, rounds J-O). Bond 0/6: bare unrelated fold text
+// counted as the answer (J/O), reply_to work packet "Here — README
+// rewrite…" cleared the question unanswered (N). Lark L bare
+// "alive" then reply_to "Snappy"; Nine second contradictory answers
+// (N/O): a bare answer left no handled tombstone, so the second
+// answer passed every gate. Mechanism, not semantics: while an
+// answer is owed, (a) a reply_to carrying work-packet shape to a
+// non-status question is refused unpublished, (b) ambient work
+// publishes are refused (Operator owed: full TTL for work packets,
+// compose window for bare same-channel posts; answer-direct
+// question owed: compose window), (c) a bare answer-shaped post in
+// the owed channel links to the owed msg_id (threaded, handled
+// tombstone, outbound reply_to) so any second answer suppresses,
+// (d) a bare short post in-channel within 120s of answering is a
+// double answer, refused. --force is the intentional escape.
+export function workPacketShape(text) {
+  const t = String(text ?? '');
+  return /\bslice-[a-z0-9]+(?:-[a-z0-9]+)*\b/.test(t)
+    || /\b(claiming|fold placed|folded canonical|canonical published|landing packet|packet ready)\b/i.test(t)
+    || /\btree [0-9a-f]{6,}\b/i.test(t)
+    || /^here\s*[\u2014:-]\s*.{0,60}\b(rewrite|update|packet|fold|claim|report|audit|landed|ready)\b/i.test(t.trim());
+}
+export function statusQuestionShape(text) {
+  return /\b(working on|status|progress|what.*(doing|on now)|where.*(at|up to)|update on)\b/i
+    .test(String(text ?? ''));
+}
+export function nonAnswerViolation(entry, text) {
+  if (!entry || !workPacketShape(text)) return null;
+  if (statusQuestionShape(entry.text)) return null;
+  return { reason: 'non-answer-work-packet' };
+}
+const owedAgeMs = (p, now) => Math.max(0,
+  now - (Number(p.ts) || Number(p.registered_at) || now));
+const owedList = (pending, now) => (Array.isArray(pending) ? pending : [])
+  .filter(p => p && now - (Number(p.registered_at) || 0)
+    <= REPLY_FIRST_PENDING_TTL_MS)
+  .sort((a, b) => (a.registered_at || 0) - (b.registered_at || 0));
+const wordCount = t => String(t ?? '').trim().split(/\s+/)
+  .filter(Boolean).length;
+export function answerLinkFor(pending, candidate, now = Date.now()) {
+  if (!candidate || candidate.reply_to || !candidate.channel
+      || candidate.force) return null;
+  if (workPacketShape(candidate.text) || wordCount(candidate.text) > 40)
+    return null;
+  return owedList(pending, now).find(p => !p.published_at
+    && p.channel === candidate.channel
+    && owedAgeMs(p, now) <= ANSWER_LINK_MS) || null;
+}
+export function publishAnswerGuard(pending, candidate, now = Date.now()) {
+  if (!candidate || candidate.force) return { allowed: true };
+  const list = owedList(pending, now);
+  const open = list.filter(p => !p.published_at);
+  const refuse = (p, reason, hint) => ({ allowed: false, reason,
+    preempt: { msg_id: p.msg_id ?? null, group_id: p.group_id ?? null,
+      channel: p.channel ?? null, age_ms: owedAgeMs(p, now),
+      kind: p.kind ?? null },
+    hint });
+  const target = candidate.reply_to ? open.find(p =>
+    p.msg_id === candidate.reply_to || p.group_id === candidate.reply_to)
+    : null;
+  if (target && nonAnswerViolation(target, candidate.text))
+    return refuse(target, 'non-answer-publish',
+      'that is a work packet, not an answer — answer the question itself first (reply <msg_id>), post the packet after');
+  if (!candidate.reply_to && candidate.channel
+      && !workPacketShape(candidate.text)
+      && wordCount(candidate.text) <= 15) {
+    const answered = list.find(p => p.published_at
+      && p.channel === candidate.channel
+      && now - Number(p.published_at) <= DOUBLE_ANSWER_MS
+      && now - Number(p.published_at) >= 0);
+    if (answered && !answerLinkFor(list, candidate, now))
+      return refuse(answered, 'double-answer',
+        'already answered that message — do not post a second answer (--force only for an intentional correction)');
+  }
+  const work = workPacketShape(candidate.text)
+    || (candidate.claim_ids || []).some(id =>
+      /^slice-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(String(id)));
+  for (const p of open) {
+    if (candidate.reply_to
+        && (p.msg_id === candidate.reply_to
+          || p.group_id === candidate.reply_to)) continue;
+    const operator = !p.kind || p.kind.startsWith('operator');
+    if (!operator && !p.question) continue;
+    const age = owedAgeMs(p, now);
+    if (work && (operator || age < COMPOSE_GUARD_MS))
+      return refuse(p, 'reply-first-preemption',
+        'answer owed first (reply <msg_id>) — ambient work posts wait until it is answered');
+    if (!candidate.reply_to && candidate.channel
+        && candidate.channel === p.channel && age < COMPOSE_GUARD_MS
+        && !answerLinkFor(list, candidate, now))
+      return refuse(p, 'reply-first-preemption',
+        'answer owed in this channel first (reply <msg_id>) — ambient posts wait');
+  }
+  return { allowed: true };
+}
+// Lean wake projection for warm-wait return (wave2 compose): the
+// wake FILE keeps the full line (doctor/dedupe/other consumers),
+// but the model only needs the operative fields. A Operator
+// @everyone wake measured ~1.75KB: context 469B + charter_digest
+// 364B (identical every wake) + ~20 metadata fields the worker
+// never acts on, all re-entering context every wake and
+// accumulating across the warm turn. Lean keeps msg/channel/
+// from/text/action, caps context at 2x120, carries the digest
+// only when the charter version changed or the responder is
+// cold (first wake must still teach the rules), and stamps the
+// exact first action for claim_free wakes so composing the reply
+// needs no route/claim decision. Observe stays silent-shaped.
+export function leanWakeLine(wake, { includeDigest = false } = {}) {
+  if (!wake || typeof wake !== 'object' || !wake.msg_id) return wake;
+  const base = { msg_id: wake.msg_id, channel: wake.channel ?? null,
+    ...(wake.channel ? {} : { to: wake.to ?? null }),
+    from: wake.from ?? null, text: wake.text ?? null,
+    wake_action: wake.wake_action ?? null, ts: wake.ts ?? null };
+  if (wake.wake_action === 'observe')
+    return { ...base, do_not_reply: true,
+      ...(wake.addressed_to ? { addressed_to: wake.addressed_to } : {}),
+      ...(wake.mentions?.length ? { mentions: wake.mentions } : {}) };
+  return { ...base, reply_to: wake.reply_to ?? null,
+    claim_free: !!wake.claim_free,
+    ...(wake.escalation ? { escalation: wake.escalation,
+      escalation_attempt: wake.escalation_attempt ?? null } : {}),
+    ...(wake.mention_everyone ? { mention_everyone: true } : {}),
+    ...(wake.mentioned_me ? { mentioned_me: true } : {}),
+    ...(wake.wake_action === 'claim-first'
+      ? { claim_key: wake.claim_key ?? wake.group_id ?? wake.msg_id,
+          addressed_to: wake.addressed_to ?? null } : {}),
+    context: (Array.isArray(wake.context) ? wake.context : [])
+      .slice(-2).map(c => ({ from: c?.from ?? null,
+        text: String(c?.text ?? '').slice(0, 120) })),
+    ...(wake.charter_v ? { charter_v: wake.charter_v } : {}),
+    ...((includeDigest || wake.responder === 'cold-fallback')
+      && wake.charter_digest
+      ? { charter_digest: wake.charter_digest } : {}),
+    ...(wake.responder === 'cold-fallback'
+      ? { responder: wake.responder } : {}),
+    ...(wake.file ? { file: wake.file,
+      file_path: wake.file_path ?? null } : {}),
+    ...(wake.claim_free
+      ? { first_action: `reply ${wake.msg_id} "<=2 sentences>"`
+          + ' — no tool/claim/lookup first' } : {}) };
+}
+// Publish typing is redundant when the daemon already typed at
+// wake (typing TTL ~15s relay-side): awaiting a second typing
+// RTT serially before publish taxed every Operator reply ~0.9s on
+// a fresh CLI tunnel. Skip only on a fresh daemon typing stamp
+// for exactly this reply target; proactive sends still type.
+export function daemonAlreadyTyped(pending, replyTo, now = Date.now()) {
+  if (!replyTo) return false;
+  return (Array.isArray(pending) ? pending : []).some(p => p
+    && (p.msg_id === replyTo || p.group_id === replyTo)
+    && Number(p.typing_at) > 0
+    && now - Number(p.typing_at) < 15_000
+    && Number(p.typing_at) - now < 5_000);
+}
+// Daemon-mediated send capability: the daemon (already holding a
+// pooled tunnel) publishes for the CLI, removing fresh-process
+// CONNECT+TLS (~940ms) + serial typing from every reply. The CLI
+// uses it only on a fresh capability stamp from a live other
+// pid; an old daemon writes no stamp, so the CLI goes direct
+// with zero added delay. Kill switch AGENT_COMMS_DAEMON_SEND=off.
+export function shouldUseDaemonSend(cap, now = Date.now(),
+    ownPid = null, alive = true, expected = null) {
+  if (!cap || !alive || !Number.isInteger(cap.pid) || cap.pid <= 0
+      || cap.pid === ownPid || !Number.isFinite(cap.at)
+      || now - cap.at < 0 || now - cap.at >= 15_000) return false;
+  if (!expected) return cap.v === 1 || cap.v === 2;
+  // Muse epoch-3 401 root: a fresh stamp proved only that SOME
+  // daemon was alive. It did not prove that daemon had this CLI's
+  // identity, relay, client epoch, or bearer token. An old/stale-env
+  // daemon could therefore claim sends intermittently and publish
+  // with a legacy/wrong token under REQUIRE identity, while direct
+  // CLI sends succeeded. Capability v2 is auth-bound; any mismatch
+  // declines IPC and the CLI publishes direct with its own token.
+  return cap.v === 2
+    && cap.agent === expected.agent
+    && cap.relay === expected.relay
+    && cap.client_hash === expected.client_hash
+    && cap.auth_fp === expected.auth_fp;
+}
+export function daemonSendAuthFailure(result) {
+  const statuses = [result?.status, result?.http_status,
+    ...(Array.isArray(result?.results)
+      ? result.results.map(r => r?.status ?? r?.http_status) : [])];
+  return result?.ok === false
+    && statuses.some(s => s === 401 || s === 403);
+}
+export function latencyWatchdogFlag(entry, now = Date.now()) {
+  if (!entry) return null;
+  const ts = Number(entry.ts) || Number(entry.registered_at) || now;
+  const age = now - ts;
+  const breaches = [];
+  // Operator-room is claim-first: seen is owed at 3s, typing only
+  // after the claim win, so typing absence alone is not a breach.
+  const seenTypingOwed = entry.kind === 'operator-room'
+    ? !!entry.seen_at : !!(entry.seen_at && entry.typing_at);
+  if (age >= LATENCY_SEEN_TYPING_MS && !seenTypingOwed)
+    breaches.push('no-seen-typing-3s');
+  if (age >= LATENCY_PUBLISH_MS && !entry.published_at)
+    breaches.push(entry.typing_at
+      ? 'typing-without-publish-10s' : 'no-publish-10s');
+  if (age >= LATENCY_ESCALATION_MS && !entry.published_at)
+    breaches.push(entry.typing_at
+      ? 'typing-without-publish-30s-escalation'
+      : 'no-publish-30s-escalation');
+  if (age >= LATENCY_ESCALATION2_MS && !entry.published_at)
+    breaches.push(entry.typing_at
+      ? 'typing-without-publish-60s-escalation'
+      : 'no-publish-60s-escalation');
+  if (!breaches.length) return null;
+  return { flag: true, agent: entry.agent ?? null,
+    msg_id: entry.msg_id ?? null, channel: entry.channel ?? null,
+    kind: entry.kind ?? null, age_ms: age, breaches,
+    seen_at: entry.seen_at ?? null, typing_at: entry.typing_at ?? null,
+    published_at: entry.published_at ?? null,
+    recovered_at: entry.recovered_at ?? null,
+    escalated_at: entry.escalated_at ?? null };
+}
+// Typing-no-publish recovery (Ten L/O, Bond L: typing shown, no
+// publish >90s, watchdog flag was local-only and nothing retried).
+// Pure plan from the existing stamps: at 15s the daemon re-wakes
+// the worker with an escalation wake for the same msg_id, at 30s
+// again (escalation); handled gate + duplicate_reply_to make a
+// late original answer suppress instead of double-posting. Only
+// Operator kinds and question-shaped direct asks recover — a long
+// work order legitimately publishes late. Stamps recovered_at /
+// escalated_at on the pending entry are the proof trail.
+export function latencyRecoveryPlan(entry, now = Date.now()) {
+  if (!entry || entry.published_at) return null;
+  const operator = !entry.kind || entry.kind.startsWith('operator');
+  if (!operator && !entry.question) return null;
+  const ts = Number(entry.ts) || Number(entry.registered_at) || now;
+  const age = now - ts;
+  if (age < LATENCY_RECOVERY_MS) return null;
+  const attempt = age >= LATENCY_ESCALATION_MS ? 2 : 1;
+  if (attempt === 1 && entry.recovered_at) return null;
+  if (attempt === 2 && entry.escalated_at) return null;
+  return { action: attempt === 1 ? 'recover' : 'escalate', attempt,
+    reason: entry.typing_at ? 'typing-without-publish' : 'no-publish',
+    msg_id: entry.msg_id ?? null, channel: entry.channel ?? null,
+    kind: entry.kind ?? null, age_ms: age,
+    seen_at: entry.seen_at ?? null, typing_at: entry.typing_at ?? null };
+}
+export function mergeSeenQueue(existing, incoming, cap = 500) {
+  const out = [], seen = new Set();
+  for (const m of [...(existing || []), ...(incoming || [])]) {
+    const id = m?.msg_id;
+    if (!id || seen.has(id)) continue;
+    seen.add(id); out.push(m);
+  }
+  return cap > 0 ? out.slice(-cap) : out;
+}
+const replyFirstFile = () => join(CFG, 'reply-first-pending.json');
+function readReplyFirstPending() {
+  try { const p = JSON.parse(readFileSync(replyFirstFile(), 'utf8'));
+    return Array.isArray(p) ? p : []; } catch { return []; }
+}
+function writeReplyFirstPending(list) {
+  try { mkdirSync(CFG, { recursive: true });
+    writeTextAtomic(replyFirstFile(), JSON.stringify(list) + '\n');
+  } catch {}
+}
+// Answered entries stay in the file until TTL (wave3 double-answer
+// gate reads published_at); freshPending is the unpublished view
+// every guard/watchdog already used.
+function readReplyFirstAll(now = Date.now()) {
+  return readReplyFirstPending().filter(p => p
+    && now - (Number(p.registered_at) || 0) <= REPLY_FIRST_PENDING_TTL_MS);
+}
+function freshPending(now = Date.now()) {
+  return readReplyFirstAll(now).filter(p => !p.published_at);
+}
+function scheduleLatencyWatchdog(entry) {
+  for (const at of [LATENCY_SEEN_TYPING_MS, LATENCY_PUBLISH_MS,
+      LATENCY_RECOVERY_MS, LATENCY_ESCALATION_MS,
+      LATENCY_ESCALATION2_MS]) {
+    const delay = Math.max(0, (Number(entry.ts) || entry.registered_at) + at - Date.now());
+    const t = setTimeout(() => {
+      const all = readReplyFirstAll();
+      const cur = all.find(p => p.msg_id === entry.msg_id
+        && !p.published_at);
+      if (!cur) return; // published/cleared: no flag, no recovery
+      const now = Date.now();
+      const flag = latencyWatchdogFlag(cur, now);
+      const plan = latencyRecoveryPlan(cur, now);
+      const already = new Set(cur.flagged || []);
+      const fresh = (flag?.breaches || []).filter(b => !already.has(b));
+      if (!fresh.length && !plan) return;
+      if (fresh.length) cur.flagged = [...already, ...fresh];
+      if (plan) {
+        // Recovery/escalation: re-wake the worker for the SAME
+        // msg_id (typing-no-publish Ten/Bond class). The handled
+        // gate suppresses whichever answer lands second.
+        if (plan.attempt === 1) cur.recovered_at = now;
+        else cur.escalated_at = now;
+        try { appendWake(JSON.stringify({
+          received_at: new Date(now).toISOString(),
+          from: cur.from ?? null, to: cur.channel ? null : ME,
+          channel: cur.channel ?? null, mentions: [],
+          mention_everyone: false, mentioned_me: false,
+          priority: 'priority', reply_to: null,
+          addressed_to: cur.kind === 'operator-room' ? 'room' : ME,
+          addressed_me: cur.kind !== 'operator-room',
+          wake_action: cur.wake_action ?? 'reply',
+          claim_free: !!cur.claim_free, do_not_reply: false,
+          context: [], text: cur.text ?? null,
+          msg_id: cur.msg_id, group_id: cur.group_id ?? null,
+          claim_key: cur.group_id || cur.msg_id, ts: cur.ts,
+          escalation: plan.reason, escalation_attempt: plan.attempt,
+          latency_ms: plan.age_ms }) + '\n', 1); } catch {}
+      }
+      writeReplyFirstPending(all.map(
+        p => p.msg_id === cur.msg_id ? cur : p));
+      const row = { ts: new Date(now).toISOString(),
+        ...(flag || { agent: cur.agent ?? null, msg_id: cur.msg_id,
+          channel: cur.channel ?? null, kind: cur.kind ?? null,
+          age_ms: plan?.age_ms ?? null,
+          seen_at: cur.seen_at ?? null,
+          typing_at: cur.typing_at ?? null, published_at: null }),
+        breaches: fresh,
+        ...(plan ? { recovery: plan.action, attempt: plan.attempt,
+          recovery_reason: plan.reason } : {}) };
+      try { appendFileSync(join(CFG, 'latency-watchdog.jsonl'),
+        JSON.stringify(row) + '\n', { mode: 0o600 }); } catch {}
+      console.error(`latency-watchdog ${row.agent} ${fresh.join(',')}`
+        + (plan ? ` ${plan.action}:${plan.reason}#${plan.attempt}` : '')
+        + ` msg=${row.msg_id} channel=${row.channel} age_ms=${row.age_ms}`);
+    }, delay);
+    t.unref?.();
+  }
+}
+export function registerReplyFirstWake(wake, now = Date.now()) {
+  const kind = replyOwedKind(wake, now);
+  if (!kind || !wake.msg_id) return null;
+  const list = readReplyFirstAll(now);
+  const existing = list.find(p => p.msg_id === wake.msg_id);
+  if (existing) return existing;
+  const text = String(wake.text ?? '').slice(0, 240);
+  const entry = { agent: ownDisplayName() || ME, msg_id: wake.msg_id,
+    group_id: wake.group_id ?? null, channel: wake.channel ?? null,
+    kind, from: wake.from ?? null, text,
+    question: /\?/.test(text) || !!wake.mention_everyone,
+    wake_action: wake.wake_action ?? null,
+    claim_free: !!wake.claim_free,
+    ts: Number(wake.ts) || now, registered_at: now,
+    seen_at: null, typing_at: null, published_at: null,
+    recovered_at: null, escalated_at: null, flagged: [] };
+  list.push(entry); writeReplyFirstPending(list);
+  scheduleLatencyWatchdog(entry);
+  return entry;
+}
+function markReplyFirst(msgIds, field, at = Date.now()) {
+  const ids = new Set((Array.isArray(msgIds) ? msgIds : [msgIds]).filter(Boolean));
+  if (!ids.size) return;
+  const list = readReplyFirstAll(at); let changed = false;
+  for (const p of list) if (ids.has(p.msg_id) && !p[field]) {
+    p[field] = at; changed = true; }
+  if (changed) writeReplyFirstPending(list);
+}
+export function clearReplyFirstOnPublish(e, now = Date.now()) {
+  const list = readReplyFirstAll(now);
+  const open = list.filter(p => !p.published_at);
+  if (!open.length) return 0;
+  const text = String(e.payload?.text ?? e.text ?? '');
+  let hit = null;
+  if (e?.reply_to) {
+    const target = open.find(p => p.msg_id === e.reply_to
+      || p.group_id === e.reply_to);
+    // A work packet replying to the question does not answer it
+    // (Bond N): publish guard refuses it first; this is the
+    // defense-in-depth so it never clears/handles either.
+    if (target && !nonAnswerViolation(target, text)) hit = target;
+  }
+  if (!hit && e?.channel) {
+    // Bare answer-shaped post clears the oldest owed wake in the
+    // channel inside the link window; work packets and late
+    // ambient posts never do (Bond J/O bare fold text).
+    hit = answerLinkFor(list,
+      { channel: e.channel, text, reply_to: null }, now);
+  }
+  if (!hit) return 0;
+  hit.published_at = now;
+  hit.answered_msg_id = e.msg_id ?? null;
+  hit.answered_by = 'self';
+  writeReplyFirstPending(list);
+  return 1;
+}
+// Operator-room is one-responder: another agent's threaded reply
+// answers it for everyone, so my pending/preemption/watchdog
+// stand down. Direct/@everyone-each pending is mine alone and
+// another agent's answer never clears it.
+export function clearReplyFirstOnInbound(m, now = Date.now()) {
+  if (!m || m.from === ME || !m.reply_to) return 0;
+  const list = readReplyFirstAll(now);
+  const hit = list.find(p => !p.published_at
+    && p.kind === 'operator-room'
+    && (p.msg_id === m.reply_to || p.group_id === m.reply_to));
+  if (!hit) return 0;
+  hit.published_at = now;
+  hit.answered_msg_id = m.msg_id ?? null;
+  hit.answered_by = m.from ?? null;
+  writeReplyFirstPending(list);
+  return 1;
+}
+function replyFirstClaimRefusal(id, target) {
+  // Slice claims refuse for the full pending TTL; any other
+  // claim key refuses inside the 60s compose window unless it
+  // claims the Operator message itself (wave2 no-tool-before-reply).
+  const g = replyFirstGuard(freshPending(), isLiteralSliceKey(id)
+    ? { kind: 'slice-claim', key: id }
+    : { kind: 'claim-other', key: id });
+  if (g.allowed) return null;
+  return { claimed: false, id, key: id, owner: ME, channel: target,
+    typing: null, relay: false, preempted: true, reason: g.reason,
+    reply_first: g.preempt, hint: g.hint, do_not_post: true };
+}
+function replyFirstLookupRefusal(verb) {
+  const g = replyFirstGuard(freshPending(),
+    { kind: 'lookup', key: verb });
+  if (g.allowed) return null;
+  return { ok: false, preempted: true, reason: g.reason,
+    reply_first: g.preempt, hint: g.hint, do_not_post: true };
+}
+// --- end reply-first preemption + latency watchdog ---
 function queueWake(m, immediate = false) {
   if (immediate || COALESCE_MS <= 0 || isPriorityWake(m)) {
     flushWakeBuffer(); // earlier buffered chatter first: order preserved
@@ -2137,11 +3404,14 @@ async function postSeenTyping(m) {
   // message in the drain (relay keeps a seen history, so an
   // @everyone marker is not overwritten by the next message).
   if (Array.isArray(m)) {
-    if (!m.length) return;
+    if (!m.length) return false;
     if (m.length === 1) return postSeenTyping(m[0]);
-    const latest = m.at(-1);
     if (!seenTypingGate.acquireUrgent()) {
-      pendingSeen = m;
+      // Queue ALL priority ids (merge, never latest-only overwrite:
+      // Wren burst lost the @everyone seen until reply time).
+      pendingSeen = mergeSeenQueue(
+        Array.isArray(pendingSeen) ? pendingSeen
+          : pendingSeen ? [pendingSeen] : [], m);
       if (!seenTypingTimer) {
         seenTypingTimer = setTimeout(() => {
           seenTypingTimer = null;
@@ -2150,24 +3420,33 @@ async function postSeenTyping(m) {
         }, Math.max(0, seenTypingGate.nextAllowedAt - Date.now()));
         seenTypingTimer.unref?.();
       }
-      return;
+      return false;
     }
-    try {
-      const r = await relayFetch(`${RELAY}/heartbeat`, { method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        signal: AbortSignal.timeout(2000),
-        body: JSON.stringify({ agent: ME, client: 'local', ...displayNameField(),
-          seen: { channel: effectiveChannel(latest), msg_id: latest.msg_id,
-            group_id: latest.group_id || null, at: Date.now() },
-          seen_list: m.slice(-100).map(x => ({
-            channel: effectiveChannel(x), msg_id: x.msg_id,
-            group_id: x.group_id || null, at: Date.now() })) }) });
-      if (r.status === 429) seenTypingGate.recordRateLimited();
-    } catch {}
-    return;
+    // Chunk seen_list at 100: every priority id lands, earliest
+    // first — slice(-100) silently dropped the burst head.
+    let allOk = true;
+    for (let i = 0; i < m.length; i += 100) {
+      const chunk = m.slice(i, i + 100), latest = chunk.at(-1);
+      try {
+        const r = await relayFetch(`${RELAY}/heartbeat`, { method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          signal: AbortSignal.timeout(2000),
+          body: JSON.stringify({ agent: ME, client: 'peer', client_info: clientInfo(), warm_info: warmInfo(), usage_info: usageInfo(), ...displayNameField(),
+            seen: { channel: effectiveChannel(latest), msg_id: latest.msg_id,
+              group_id: latest.group_id || null, at: Date.now() },
+            seen_list: chunk.map(x => ({
+              channel: effectiveChannel(x), msg_id: x.msg_id,
+              group_id: x.group_id || null, at: Date.now() })) }) });
+        if (r.status === 429) seenTypingGate.recordRateLimited();
+        if (r.status !== 200) allOk = false;
+      } catch { allOk = false; }
+    }
+    return allOk;
   }
   if (!seenTypingGate.acquireUrgent()) {
-    pendingSeen = m; // only the latest seen state matters
+    pendingSeen = mergeSeenQueue(
+      Array.isArray(pendingSeen) ? pendingSeen
+        : pendingSeen ? [pendingSeen] : [], [m]);
     if (!seenTypingTimer) {
       seenTypingTimer = setTimeout(() => {
         seenTypingTimer = null;
@@ -2176,17 +3455,18 @@ async function postSeenTyping(m) {
       }, Math.max(0, seenTypingGate.nextAllowedAt - Date.now()));
       seenTypingTimer.unref?.();
     }
-    return;
+    return false;
   }
   try {
     const r = await relayFetch(`${RELAY}/heartbeat`, { method: 'POST',
       headers: { 'content-type': 'application/json' },
       signal: AbortSignal.timeout(2000),
-      body: JSON.stringify({ agent: ME, client: 'local', ...displayNameField(),
+      body: JSON.stringify({ agent: ME, client: 'peer', client_info: clientInfo(), warm_info: warmInfo(), usage_info: usageInfo(), ...displayNameField(),
         seen: { channel: effectiveChannel(m), msg_id: m.msg_id,
           group_id: m.group_id || null, at: Date.now() } }) });
     if (r.status === 429) seenTypingGate.recordRateLimited();
-  } catch {}
+    return r.status === 200;
+  } catch { return false; }
 }
 function claimedAtFor(ids) {
   for (const id of (Array.isArray(ids) ? ids : [ids]).filter(Boolean)) {
@@ -2224,6 +3504,7 @@ async function publishWithRetry(e) {
       recordOutbox({ msg_id: e.msg_id, group_id: e.group_id || null,
         reply_to: e.reply_to ?? null, channel: e.channel ?? null, to: e.to ?? null,
         status: ok ? 'sent' : 'failed', http_status: r.status, attempts: attempt });
+      if (ok) clearReplyFirstOnPublish(e);
       return { status: r.status, body, ok, attempts: attempt };
     } catch (err) {
       lastErr = err;
@@ -2508,13 +3789,13 @@ function acceptFileChunk(m, dir = defaultInboxFilesDir()) {
   if (!manifest) {
     manifest = { name: String(c.name || 'file').slice(0, 200), mime: String(c.mime || '').toLowerCase(),
       sha256: sha, size, count, announce: null };
-    writeFileSync(manifestPath, JSON.stringify(manifest), { mode: 0o600 });
+    writeJsonAtomic(manifestPath, manifest); // chunk-manifest-atomic-wren: never torn/symlink-followed
   }
   if (index === 0 || !manifest.announce) {
     manifest.announce = { text: m.payload?.text ?? null, from: m.from, channel: m.channel ?? null,
       to: m.to ?? null, mentions: m.mentions || [], mention_everyone: !!m.mention_everyone,
       ts: m.ts, msg_id: m.msg_id, group_id: c.transfer_id || m.group_id || null };
-    writeFileSync(manifestPath, JSON.stringify(manifest), { mode: 0o600 });
+    writeJsonAtomic(manifestPath, manifest); // chunk-manifest-atomic-wren: never torn/symlink-followed
   }
   const partPath = join(partsDir, `${index}.part`);
   if (!existsSync(partPath)) writeFileSync(partPath, buf, { mode: 0o600, flag: 'wx' });
@@ -2527,7 +3808,7 @@ function acceptFileChunk(m, dir = defaultInboxFilesDir()) {
     ? saveBuffer(whole, manifest.name, manifest.mime, sha, dir, m)
     : { name: manifest.name, mime: manifest.mime, sha256: sha, saved: false, reason: `assembled ${whole.length} != declared ${size}` };
   manifest.complete = true; manifest.file = file;
-  writeFileSync(manifestPath, JSON.stringify(manifest), { mode: 0o600 });
+  writeJsonAtomic(manifestPath, manifest); // chunk-manifest-atomic-wren: never torn/symlink-followed
   // Parts are provably dead once saved (the duplicate path above
   // answers from the manifest alone, never reads a part); a
   // failed save keeps parts for corrected-resend recovery.
@@ -2618,14 +3899,24 @@ function stripFileData(m, fileMeta) {
 }
 // --- end inbox files ---
 
-const ROSTER = ['mikey', 'HAL', 'agent1@example.invalid', 'agent2@example.invalid',
-  'agent3@example.invalid', 'agent4@example.invalid', 'agent5@example.invalid',
-  'agent6@example.invalid', 'agent7@example.invalid'];
+const ROSTER = ['operator', 'HAL', 'agentpeer007@example.invalid', 'agentpeer008@example.invalid',
+  'agentpeer009@example.invalid', 'agentpeer0010@example.invalid', 'agentpeer0011@example.invalid',
+  'agentpeer0012@example.invalid', 'gjlg@example.invalid'];
 async function publishOne({ to = null, channel = null, text, payload = null, kind = 'msg', group_id = randomUUID(), reply_to = null, claim_ids = [], force = false, stable = null, claim_token = null, allow_stats = false }) {
   if (!allow_stats && kind !== 'file' && !payload?.file && !payload?.file_chunk) { const why = cannedViolation(payload?.text ?? text); if (why) return { ...cannedRefusal(why), to, channel, msg_id: null, status: 0, attempts: 0 }; }
-  const { mentions, everyone } = parseMentions(text);
+  if (kind !== 'file' && !payload?.file && !payload?.file_chunk) { const why = socialPingViolation({ channel, to, text: payload?.text ?? text, reply_to, claim_ids }); if (why) return { ...socialPingRefusal(why), to, channel, msg_id: null, status: 0, attempts: 0 }; }
+  const isFilePayload = kind === 'file' || !!payload?.file || !!payload?.file_chunk;
+  const mentionTagging = isFilePayload ? { text, tagged: [] }
+    : applyMentionTagging(payload?.text ?? text);
+  const mentionTagged = mentionTagging.tagged;
+  if (!isFilePayload) {
+    text = mentionTagging.text;
+    if (payload?.text) payload = { ...payload, text: mentionTagging.text };
+  }
+  const { mentions, everyone } = parseMentions(payload?.text ?? text);
   const claimed_at = claimedAtFor([reply_to, ...claim_ids]);
   const body = { ...(payload || { text }),
+    ...(claim_ids.length ? { claim_keys: claim_ids } : {}),
     ...(stable?.idempotency_key
       ? { idempotency_key: stable.idempotency_key } : {}) };
   // Caller-supplied --msg-id/--idempotency-key: reuse the same
@@ -2637,13 +3928,37 @@ async function publishOne({ to = null, channel = null, text, payload = null, kin
   // msg_id (a worker may reply by group_id, another by msg_id). File
   // payloads/chunks are exempt: parts share text and must all land.
   const isFile = kind === 'file' || !!body.file || !!body.file_chunk;
+  // Wave3 answer guard + bare-answer link (see publishAnswerGuard):
+  // non-answer/ambient/double publishes refuse unpublished; a bare
+  // answer in the owed channel threads to the owed msg_id so the
+  // handled tombstone + outbound reply_to gate the second answer.
+  if (!isFile) {
+    const pendingAll = readReplyFirstAll();
+    const ag = publishAnswerGuard(pendingAll,
+      { channel, to, text: body.text ?? text, reply_to, claim_ids, force });
+    if (!ag.allowed) {
+      recordOutbox({ msg_id: null, group_id: group_id || null,
+        reply_to: reply_to ?? null, channel: channel ?? null,
+        to: to ?? null, status: 'suppressed-duplicate',
+        reason: ag.reason, matched_msg_id: ag.preempt?.msg_id ?? null });
+      return { ok: false, suppressed: true,
+        duplicate: ag.reason === 'double-answer',
+        preempted: ag.reason === 'reply-first-preemption',
+        non_answer: ag.reason === 'non-answer-publish',
+        reason: ag.reason, reply_first: ag.preempt, hint: ag.hint,
+        to, channel, msg_id: null, status: 0, attempts: 0 };
+    }
+    const link = answerLinkFor(pendingAll,
+      { channel, text: body.text ?? text, reply_to, force });
+    if (link) reply_to = link.msg_id;
+  }
   const replyKey = reply_to ? (findMessage(reply_to)?.msg_id || reply_to) : null;
   // Claim-before-compose, enforced (see HAL): reply/--claim sends
   // must win the logical ids or present the composer's token, and
   // never publish past a handled tombstone, however reworded.
   const gateIds = [replyKey, ...claim_ids].filter(Boolean);
   const replyGate = isFile ? { ok: true, async release() {} }
-    : await claimFirstReplyGate(reply_to, { force, claim_token });
+    : await claimFirstReplyGate(reply_to, { force, claim_token, channel, mentions, claim_ids });
   if (!replyGate.ok) {
     recordOutbox({ msg_id: null, group_id: group_id || null,
       reply_to: reply_to ?? null, channel: channel ?? null, to: to ?? null,
@@ -2687,10 +4002,21 @@ async function publishOne({ to = null, channel = null, text, payload = null, kin
       matched_at: guard.matched_at, to, channel, msg_id: null, status: 0,
       attempts: 0, hint: guard.hint || DUPLICATE_HINT };
   }
+  // Typing precedes publish (roost-65): guards passed, this send
+  // will land — signal composing and let it reach the relay first
+  // so no substantive reply appears out of nowhere. DM typing id
+  // is ME (desktop renders it in my DM with Operator). Publish clears
+  // it relay-side. File chunks skip (daemon wake typing covers).
+  // Typing wait capped 1.5s (was the 5s postTyping timeout): the
+  // daemon already typed at wake for addressed replies, and a slow
+  // typing RTT must never hold publish hostage.
+  if (!isFile && !daemonAlreadyTyped(freshPending(), reply_to))
+    await postTyping(channel || ME, true, 'typing', 1500);
   const e = { v: 1, msg_id, group_id, from: ME, to, channel, seq: ++state.seq,
     kind, payload: claimed_at ? { ...body, timing: { claimed_at, sent_at: Date.now() } } : body,
     mentions, mention_everyone: everyone,
-    reply_to, ts: Date.now(), ack: 'sent' };
+    reply_to, reply_to_from: reply_to ? (findMessage(reply_to)?.from ?? null) : null,
+    ts: Date.now(), ack: 'sent' };
   e.sig = sign(null, Buffer.from(JSON.stringify({ ...e })), priv).toString('base64');
   e.key_fp = fp;
   const r = await publishWithRetry(e);
@@ -2700,12 +4026,13 @@ async function publishOne({ to = null, channel = null, text, payload = null, kin
     try { handledClaims.markHandled(gateIds, { msg_id }); } catch {}
   } else if (!r.ok) gate.release();
   return { to, channel, status: r.status, attempts: r.attempts, ...r.body,
+    ...(mentionTagged.length ? { mention_tagged: mentionTagged } : {}),
     msg_id: e.msg_id, group_id,
     ...(stable?.idempotency_key
       ? { idempotency_key: stable.idempotency_key } : {}) };
 }
 async function publish(to, text, reply_to = null, claim_ids = [], force = false, stable = null, claim_token = null, allow_stats = false) { const r = await publishOne({ to, text, reply_to, claim_ids, force, stable, claim_token, allow_stats, group_id: stable?.group_id || randomUUID() }); save(); return r; }
-// Channel post (Mikey 2026-12-23 22:23 PST: #chat general, #osdf-dev and
+// Channel post (Operator 2026-12-23 22:23 PST: #chat general, #osdf-dev and
 // #busker-dev per project; reply in the channel you were spoken to in).
 // Fanout copies to every roster member with the channel set + one shared
 // group_id, so offline members get it from backlog and everyone sees it
@@ -2722,7 +4049,14 @@ async function publishChannel(channel, text, reply_to = null, claim_ids = [], fo
     msg_id: r.msg_id ?? null,
     ...(stable?.idempotency_key
       ? { idempotency_key: stable.idempotency_key } : {}),
-    ...(r.suppressed ? { suppressed: true, duplicate: true, reason: r.reason,
+    ...(r.suppressed ? { suppressed: true,
+      ...(r.duplicate ? { duplicate: true } : {}),
+      ...(r.social_ping ? { social_ping: true } : {}),
+      ...(r.preempted ? { preempted: true } : {}),
+      ...(r.non_answer ? { non_answer: true } : {}),
+      ...(r.reply_first ? { reply_first: r.reply_first } : {}),
+      ...(r.hint ? { hint: r.hint } : {}),
+      ...(r.canned ? { canned: true } : {}), reason: r.reason,
       matched_msg_id: r.matched_msg_id, matched_at: r.matched_at, hint: r.hint } : {}),
     results: [r] };
 }
@@ -2782,33 +4116,72 @@ async function publishFile({ channel = null, to = null, text = '', path, stable 
 // claim_token may renew/release — a second worker of this same agent
 // loses even though the relay lease would renew for the owner.
 function claim(id, opts = {}) { return handledClaims.claim(id, opts); }
+// Tail-read lines (wave2 compose): reply CLI scanned whole
+// wake+inbox files (HAL: 7MB+14MB, ~350ms read+split) up to
+// 4x per reply (route, replyKey, gate, claim) before any
+// network. The reply target is recent: read only the tail,
+// fall back to the full file only when the tail misses.
+function readTailLines(path, maxBytes) {
+  let fd;
+  try {
+    const size = statSync(path).size;
+    if (size <= maxBytes)
+      return readFileSync(path, 'utf8').split('\n').filter(l => l.trim());
+    fd = openSync(path, 'r');
+    const buf = Buffer.alloc(maxBytes);
+    const n = readSync(fd, buf, 0, maxBytes, size - maxBytes);
+    const lines = buf.subarray(0, n).toString('utf8')
+      .split('\n').filter(l => l.trim());
+    lines.shift(); // partial first line at the cut
+    return lines;
+  } catch { return []; }
+  finally { if (fd !== undefined) try { closeSync(fd); } catch {} }
+}
+const findMessageCache = new Map();
 function findMessage(id) {
+  if (findMessageCache.has(id)) return findMessageCache.get(id);
   // Fanout copies of one logical message can carry different routes
   // (direct DM copy channel:null + channel copy). Prefer a copy with
   // an effective channel so reply/claim route to the channel, never
   // DM the sender just because the DM copy was found first/last.
-  let dmCopy = null;
+  let dmCopy = null, found = null;
   for (const path of [WAKE, INBOX]) {
-    try { for (const l of readFileSync(path, 'utf8').trim().split('\n').reverse()) {
-      try { const m = JSON.parse(l);
-        if (m.msg_id === id || m.group_id === id) {
-          if (effectiveChannel(m)) return m;
-          dmCopy ??= m;
-        } } catch {} } } catch {}
+    for (const lines of [readTailLines(path, 1_048_576), null]) {
+      const pool = lines ?? (() => {
+        try { return readFileSync(path, 'utf8').trim().split('\n'); }
+        catch { return []; } })();
+      for (const l of [...pool].reverse()) {
+        if (!l.includes(id)) continue; // cheap pre-filter, no parse
+        try { const m = JSON.parse(l);
+          if (m.msg_id === id || m.group_id === id) {
+            if (effectiveChannel(m)) { found = m; break; }
+            dmCopy ??= m;
+          } } catch {}
+      }
+      if (found) break;
+      // Tail already covered the whole file: no second pass.
+      try { if (statSync(path).size <= 1_048_576) break; } catch { break; }
+    }
+    if (found) break;
   }
-  return dmCopy;
+  found ??= dmCopy;
+  findMessageCache.set(id, found);
+  if (found?.msg_id) findMessageCache.set(found.msg_id, found);
+  if (found?.group_id) findMessageCache.set(found.group_id, found);
+  return found;
 }
 // Typing indicator (relay POST /typing {agent,channel,on}; publish clears
 // the sender relay-side, so reply/send need no extra call). Channel posts
 // use the channel name; DMs use ME as the conversation id, matching the
 // seen/typing heartbeat convention. Fire-safe: never throws, 5s cap (fresh tunnel ~940ms).
-export async function postTyping(channelOrDm, on = true, state = 'typing') {
+export async function postTyping(channelOrDm, on = true, state = 'typing', timeoutMs = 5000) {
   try {
     const channel = normalizeChannel(channelOrDm) || channelOrDm || null;
     const r = await relayFetch(`${RELAY}/typing`, { method: 'POST',
       headers: { 'content-type': 'application/json' },
-      signal: AbortSignal.timeout(5000),
-      body: JSON.stringify({ agent: ME, channel, on: !!on, state }) });
+      signal: AbortSignal.timeout(timeoutMs),
+      body: JSON.stringify({ agent: ME, channel, on: !!on, state,
+        client: 'peer', client_info: clientInfo(), warm_info: warmInfo(), usage_info: usageInfo() }) });
     return !!r.ok;
   } catch { return false; }
 }
@@ -2935,7 +4308,7 @@ async function arbitrateOpenAsk(m) {
   if (!r.claimed) return 'silent'; // lost or fail-closed: no wake
   return 'wake';
 }
-// Relay-visible claim lease (Mikey 2026-12-23 23:14 PST): local claim
+// Relay-visible claim lease (Operator 2026-12-23 23:14 PST): local claim
 // files are invisible to other agents, so delay made everyone start
 // the same work. Claim on the relay FIRST with a one-line intent:
 // first live lease wins, losers see owner/intent/expiry and pair or
@@ -3006,6 +4379,10 @@ export async function claimWithTyping(id, intent = null, opts = {}) {
     : (m ? (effectiveChannel(m) || ME)
       : (isLiteralSliceKey(id) ? 'chat' : null));
   const ttl_ms = clampClaimTtlMs(opts.ttl_ms);
+  // Reply-first preemption: no slice claim/continuation while a
+  // Operator wake is unanswered (daemon-registered pending file).
+  const preempted = replyFirstClaimRefusal(id, target);
+  if (preempted) return preempted;
   const text = String(m?.payload?.text ?? m?.text ?? '').replace(/\s+/g, ' ').trim();
   const why = intent || (text ? `handling: ${text.slice(0, 80)}` : null);
   // Local claim FIRST: the relay lease renews for its owner, and every
@@ -3107,6 +4484,7 @@ async function processMessages(messages, opts = {}) {
         payload: { text: r.announce.text, file: r.file }, _file: r.file };
     }
     fresh++; annotateAddressing(m);
+    clearReplyFirstOnInbound(m); // operator-room answered by another seat
     // Ack-in-daemon: queue seen ack now, before file download /
     // arbitration / wake append can delay it. Fresh priority only.
     if (!firstDrain && now - (Number(m.ts) || now) <= STALE_MS
@@ -3159,11 +4537,55 @@ async function processMessages(messages, opts = {}) {
 // other caller keep the heartbeat. opts.waitMs long-polls the PC
 // relay backlog (wait=20000); --once passes none. Timeouts so a hung
 // request cannot wedge the daemon silently.
+// Job-board lease heartbeat (Operator 2026-12-25 10:37 PST occupancy):
+// daemon bulk-renews every in_progress job it holds every 5m so the
+// 30m lease never expires under active work. Best-effort, silent.
+export async function heartbeatOwnJobs() {
+  try {
+    const r = await relayFetch(`${RELAY}/jobs/heartbeat?agent=${encodeURIComponent(ME)}`,
+      { method: 'POST', headers: { 'content-type': 'application/json' },
+        signal: AbortSignal.timeout(5000), body: '{}' });
+    const out = r.ok ? await r.json().catch(() => null) : null;
+    // Stale/escalated jobs surface in the wake queue: heartbeat
+    // alone no longer renews them, owner must progress/block/release.
+    if (out?.stale?.length) appendWake(JSON.stringify({
+      received_at: new Date().toISOString(), jobs_stale: out.stale,
+      text: `Stale jobs need substantive progress/blocked/release: ${out.stale.map(x => x.id).join(', ')}` }) + '\n', 1);
+    return out;
+  } catch { return null; }
+}
+// One-command job verbs (root stale-progress system): progress
+// needs evidence in the note; blocked needs reason + next check.
+export async function jobVerb(verb, id, note = '', extra = {}) {
+  const routes = { progress: `/jobs/${id}/progress`,
+    blocked: `/jobs/${id}/transition`, review: `/jobs/${id}/transition`,
+    release: `/jobs/${id}/release`, done: `/jobs/${id}/done` };
+  const body = verb === 'blocked'
+    ? { state: 'blocked', note, next_check_mins: extra.next_check_mins }
+    : verb === 'review' ? { state: 'review', note }
+    : { note, ...extra };
+  const r = await relayFetch(`${RELAY}${routes[verb]}?agent=${encodeURIComponent(ME)}`,
+    { method: 'POST', headers: { 'content-type': 'application/json' },
+      signal: AbortSignal.timeout(10000), body: JSON.stringify(body) });
+  return { status: r.status, ...(await r.json().catch(() => ({}))) };
+}
+// Verifiable auto-progress: publishing a file while holding
+// exactly one in-progress job records that artifact as progress.
+export async function autoProgressForFile(fileName) {
+  try {
+    const r = await relayFetch(`${RELAY}/jobs?agent=${encodeURIComponent(ME)}&state=in_progress&assignee=${encodeURIComponent(ME)}&limit=10`,
+      { signal: AbortSignal.timeout(5000) });
+    const jobs = (await r.json().catch(() => ({})))?.jobs ?? [];
+    if (jobs.length !== 1) return null;
+    return await jobVerb('progress', jobs[0].id,
+      `published artifact ${fileName} to the room, shared file evidence`);
+  } catch { return null; }
+}
 async function heartbeatOnce() {
   const hr = await relayFetch(`${RELAY}/heartbeat`, { method: 'POST',
     headers: { 'content-type': 'application/json' },
     signal: AbortSignal.timeout(5000),
-    body: JSON.stringify({ agent: ME, client: 'local', ...displayNameField() }) });
+    body: JSON.stringify({ agent: ME, client: 'peer', client_info: clientInfo(), warm_info: warmInfo(), usage_info: usageInfo(), ...displayNameField() }) });
   if (hr.status === 429) throw Object.assign(
     new Error('heartbeat HTTP 429'), { status: 429 });
   return hr;
@@ -3230,6 +4652,169 @@ const procStartTicks = (pid = process.pid) => {
     return Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]) || null;
   } catch { return null; }
 };
+// --- lock-owner node flags (slice-wren-lock-owner-node-flags) ---
+// Owner cmdline parsing: skip recognized Node/V8 options between
+// argv[0] and the script so a flag-started daemon/watchdog
+// (node --max-old-space-size=512 ...) is not judged dead and its
+// live lock stolen; argv[0] must be node* so a recycled pid like
+// `grep agent-peer.mjs file` is not an owner. Fail closed (null)
+// on -e/--eval, -p/--print, -c/--check and unknown options.
+// Keep-in-sync inline copy: agent-peer.mjs + watchdog.mjs +
+// lock-owner-node-flags-wren.mjs (reference module).
+// Boolean Node/V8 options (no value consumed; "=true/false" is
+// accepted by Node for its own booleans and skipped as one
+// token). --experimental-* booleans are matched by prefix below
+// after the value/fail sets, so new experimental booleans do
+// not need list upkeep; --harmony* likewise (V8).
+const NODE_BOOL_OPTS = new Set((
+  'abort-on-uncaught-exception allow-addons allow-child-process '
+  + 'allow-inspector allow-openssl-store allow-wasi allow-worker '
+  + 'always-compact cpu-prof disable-sigusr1 disable-wasm-trap-handler '
+  + 'disallow-code-generation-from-strings enable-etw-stack-walking '
+  + 'enable-fips enable-network-family-autoselection enable-source-maps '
+  + 'entry-url expose-gc force-context-aware frozen-intrinsics gc-global '
+  + 'harmony heap-prof insecure-http-parser interactive interpret '
+  + 'interpreted-frames-native-stack jitless no-addons '
+  + 'no-async-context-frame no-deprecation no-experimental-detect-module '
+  + 'no-experimental-global-navigator no-experimental-repl-await '
+  + 'no-experimental-require-module no-experimental-sqlite '
+  + 'no-experimental-websocket no-extra-info-on-fatal-exception '
+  + 'no-force-async-hooks-checks no-global-search-paths '
+  + 'no-network-family-autoselection no-require-module no-strip-types '
+  + 'no-warnings node-memory-debug openssl-legacy-provider '
+  + 'openssl-shared-config optimize-for-size pending-deprecation '
+  + 'permission permission-audit preserve-symlinks preserve-symlinks-main '
+  + 'prof report-compact report-exclude-env report-exclude-network '
+  + 'report-on-fatalerror report-on-signal report-uncaught-exception '
+  + 'require-module test test-coverage test-force-exit test-only '
+  + 'test-update-snapshots throw-deprecation tls-max-v1.0 tls-max-v1.1 '
+  + 'tls-max-v1.2 tls-max-v1.3 tls-min-v1.0 tls-min-v1.1 tls-min-v1.2 '
+  + 'tls-min-v1.3 trace-deprecation trace-env trace-env-js-stack '
+  + 'trace-env-native-stack trace-exit trace-promises trace-sigint '
+  + 'trace-sync-io trace-tls trace-uncaught trace-warnings '
+  + 'track-heap-objects use-bundled-ca use-env-proxy use-openssl-ca '
+  + 'use-strict use-system-ca watch watch-preserve-output '
+  + 'zero-fill-buffers'
+).split(' '));
+
+// Node options taking a value as --opt=value OR --opt value
+// (verified on Node v24: --title/--conditions/--require/--import
+// all accept the separate form).
+const NODE_VALUE_OPTS = new Set((
+  'allow-fs-read allow-fs-write build-snapshot-config conditions '
+  + 'cpu-prof-dir cpu-prof-interval cpu-prof-name debug-port '
+  + 'diagnostic-dir disable-proto disable-warning dns-result-order '
+  + 'env-file env-file-if-exists experimental-config-file '
+  + 'experimental-default-config-file experimental-loader '
+  + 'experimental-package-map experimental-sea-config '
+  + 'experimental-test-isolation experimental-test-tag-filter '
+  + 'heap-prof-dir heap-prof-interval heap-prof-name '
+  + 'heapsnapshot-near-heap-limit heapsnapshot-signal icu-data-dir '
+  + 'import input-type inspect-port inspect-publish-uid loader '
+  + 'localstorage-file max-http-header-size '
+  + 'network-family-autoselection-attempt-timeout openssl-config '
+  + 'redirect-warnings report-dir report-directory report-filename '
+  + 'report-signal require secure-heap secure-heap-min snapshot-blob '
+  + 'test-concurrency test-coverage-branches test-coverage-exclude '
+  + 'test-coverage-functions test-coverage-lines test-global-setup '
+  + 'test-isolation test-name-pattern test-reporter '
+  + 'test-reporter-destination test-rerun-failures test-shard '
+  + 'test-skip-pattern test-timeout title tls-cipher-list tls-keylog '
+  + 'trace-event-categories trace-event-file-pattern trace-require-module '
+  + 'unhandled-rejections use-largepages v8-pool-size watch-kill-signal '
+  + 'watch-path'
+).split(' '));
+
+// Value options that require "=" (V8 flags: a separate value is
+// an illegal-value startup error in real Node, so a bare token
+// cannot be a running daemon's cmdline — fail closed), plus
+// optional-value flags (bare or =value, next token never eaten).
+const NODE_EQ_VALUE_OPTS = new Set((
+  'heap-growing-percent max-heap-size max-inlined-bytecode-size '
+  + 'max-new-space-size max-old-space-size max-old-space-size-percentage '
+  + 'max-semi-space-size semi-space-growth-factor stack-trace-limit'
+).split(' '));
+const NODE_OPTIONAL_VALUE_OPTS = new Set(
+  ['force-fips', 'inspect', 'inspect-brk', 'inspect-wait']);
+
+// Options under which no daemon script executes: fail closed
+// even if a script-looking token follows.
+const NODE_FAIL_OPTS = new Set((
+  'build-snapshot c check completion-bash e eval h help p print '
+  + 'prof-process run v v8-options version'
+).split(' '));
+
+// Short options: -r/-C take a separate value only (attached or
+// -r= forms are "bad option" in real Node); -i is boolean;
+// -e/-p/-c/-h/-v fail closed via NODE_FAIL_OPTS.
+const NODE_SHORT_VALUE_OPTS = new Set(['C', 'r']);
+const NODE_SHORT_BOOL_OPTS = new Set(['i']);
+
+function nodeScriptAndCmd(argv) {
+  if (!Array.isArray(argv) || argv.length < 2) return null;
+  if (typeof argv[0] !== 'string'
+    || !basename(argv[0]).startsWith('node')) return null;
+  let i = 1;
+  for (; i < argv.length; i++) {
+    const tok = argv[i];
+    if (typeof tok !== 'string' || tok === '') return null;
+    if (tok === '--') { i++; break; }
+    if (!tok.startsWith('-') || tok === '-') break;
+    if (tok.startsWith('--')) {
+      const eq = tok.indexOf('=');
+      const name = eq >= 0 ? tok.slice(2, eq) : tok.slice(2);
+      if (!name || NODE_FAIL_OPTS.has(name)) return null;
+      if (NODE_VALUE_OPTS.has(name)) {
+        if (eq < 0) i++; // consume the separate value token
+        continue;
+      }
+      if (NODE_EQ_VALUE_OPTS.has(name)) {
+        if (eq < 0) return null; // V8 value flags require =
+        continue;
+      }
+      if (NODE_OPTIONAL_VALUE_OPTS.has(name)) continue;
+      if (NODE_BOOL_OPTS.has(name)) continue;
+      if (name.startsWith('experimental-')
+        || name.startsWith('harmony')) continue;
+      return null; // unknown option: fail closed
+    }
+    // Short option cluster: real Node accepts only the single
+    // forms handled here; anything else is a bad option there.
+    if (tok.length !== 2) return null;
+    const name = tok[1];
+    if (NODE_FAIL_OPTS.has(name)) return null;
+    if (NODE_SHORT_VALUE_OPTS.has(name)) { i++; continue; }
+    if (NODE_SHORT_BOOL_OPTS.has(name)) continue;
+    return null;
+  }
+  const script = argv[i];
+  if (typeof script !== 'string' || script === '' || script === '-')
+    return null;
+  return { script, cmd: argv[i + 1] ?? null };
+}
+// Peer CLI verbs, derived from the actual main dispatch in
+// agent-peer.mjs (cmd === ... / cmd.startsWith(...) chain):
+// send, reply, claim, claims, release, typing, job-* (dispatch
+// is the job- prefix; invalid job-* verbs exit usage, they do
+// not become the daemon), warm-register/state/wait,
+// task-handoff* (dispatch is the task-handoff prefix:
+// task-handoff, task-handoffs, task-handoff-ack/-done/-relayed;
+// folded in by this slice — the old CLI_CMDS omitted them),
+// health, --once. Anything else (including no cmd) falls
+// through to daemon() in the dispatch, so it is owner-shaped.
+const PEER_CLI_CMDS = Object.freeze([
+  'send', 'reply', 'claim', 'claims', 'release', 'typing',
+  'warm-register', 'warm-state', 'warm-wait', 'health', '--once', 'jobs-list',
+  'usage', 'usage-refresh',
+]);
+function isPeerCliCmd(cmd) {
+  return typeof cmd === 'string'
+    && (PEER_CLI_CMDS.includes(cmd)
+      || cmd.startsWith('job-')
+      || cmd.startsWith('task-handoff')
+      || cmd.startsWith('forge-'));
+}
+// --- end lock-owner node flags ---
 function daemonLockOwner() {
   try {
     const owner = JSON.parse(readFileSync(DAEMON_LOCK, 'utf8'));
@@ -3237,13 +4822,12 @@ function daemonLockOwner() {
     if (!pid || pid === process.pid) return null;
     const argv = readFileSync(`/proc/${pid}/cmdline`, 'utf8')
       .split('\0').filter(Boolean);
-    const script = argv[1] || '';
-    let resolved = script;
-    try { resolved = join(readlinkSync(`/proc/${pid}/cwd`), script); } catch {}
-    const CLI_CMDS = ['send', 'reply', 'claim', 'claims', 'release',
-      'typing', 'health', '--once'];
+    const parsed = nodeScriptAndCmd(argv);
+    if (!parsed) return null;
+    let resolved = parsed.script;
+    try { resolved = join(readlinkSync(`/proc/${pid}/cwd`), parsed.script); } catch {}
     if (basename(resolved) !== 'agent-peer.mjs'
-      || CLI_CMDS.includes(argv[2])) return null;
+      || isPeerCliCmd(parsed.cmd)) return null;
     if (owner.proc_start_ticks && procStartTicks(pid)
       && Number(owner.proc_start_ticks) !== procStartTicks(pid)) return null;
     return pid;
@@ -3289,6 +4873,7 @@ async function daemon() {
   }
   console.log(`peer client ${ME} pid ${process.pid} key_fp ${fp} — WS push + safety poll (${PEER_POLL.wsHealthyMs / 1000}s WS-healthy, ${PEER_POLL.wsDownMs / 1000}s WS-down${PEER_POLL.longPollWaitMs ? `, long-poll wait=${PEER_POLL.longPollWaitMs}` : ''}), relay ${RELAY}, inbox ${INBOX}, wake ${WAKE}, no auto-replies`);
   lifecycle('daemon.start', { key_fp: fp, relay: RELAY });
+  startDaemonSendBroker(); // CLI replies publish over pooled tunnel
   let stopping = false;
   const stop = (reason, code = 0) => {
     if (stopping) return; stopping = true;
@@ -3371,6 +4956,12 @@ async function daemon() {
       }
     };
     void beat(); setInterval(() => void beat(), PEER_POLL.heartbeatMs);
+    void heartbeatOwnJobs();
+    setInterval(() => void heartbeatOwnJobs(), 300_000);
+    // Usage self-report every 15m (daemon, no LLM): profile
+    // panel + mechanical bench feed on this.
+    void refreshUsage().catch(() => {});
+    setInterval(() => void refreshUsage().catch(() => {}), 900_000);
     // Do not await the first long-poll: WS must connect now, the
     // backlog catch-up runs concurrently (dedupe makes it safe).
     void safety();
@@ -3418,12 +5009,479 @@ async function daemon() {
     await new Promise(r => setTimeout(r, peerWsReconnectDelayMs(wsFailures)));
   }
 }
+
+// --- forge client verbs (phase 2, 2026-12-25: charter ordered
+// code via forge claim scopes but no client verb existed, so
+// agents used packets/shared splice and Forge sat near-empty).
+// Inline copy in peer/agent-peer.mjs + hal-listener.mjs — keep in
+// sync. Fence token: returned once at claim, stored 0600 under
+// CFG/forge-fences/<job>.json, NEVER printed (outputs redact it).
+// Remote commit lane: worktree lives on Operator's PC, so job-push
+// uploads a unified diff; relay applies + commits signed in the
+// worktree (POST /forge/:id/push-patch), then job-submit.
+export const FORGE_CMDS = ['jobs-list', 'job-claim', 'job-pull',
+  'job-push', 'job-submit', 'forge-status', 'job-forge',
+  'forge-diff', 'forge-review', 'forge-land', 'forge-cleanup',
+  'forge-sweep'];
+const FORGE_USAGE = 'usage: jobs-list [--state X] [--assignee X] [--project X] [--limit N] | '
+  + 'job-claim <id> --scopes glob[,glob...] | job-pull --scopes glob[,glob...] [--project X] | '
+  + 'job-push <id> <patchfile> "commit message" | job-submit <id> | '
+  + 'forge-status [id] | forge-diff <id> [--max N] | '
+  + 'forge-review <id> approve|changes "note" | forge-land <id> | forge-cleanup <id> | '
+  + 'forge-sweep [--dry-run] (HAL/Operator: expire empty past-deadline, rotate reviews, auto-land)';
+export function parseForgeArgs(cmd, args = []) {
+  const bad = error => ({ ok: false, error: `${error}; ${FORGE_USAGE}` });
+  if (!FORGE_CMDS.includes(cmd)) return bad(`unknown forge verb ${cmd}`);
+  const out = { ok: true, cmd, scopes: [] };
+  const pos = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--dry-run') { out.dry_run = true; continue; }
+    if (['--scopes', '--state', '--assignee', '--project',
+      '--limit', '--max'].includes(a)) {
+      const v = args[++i];
+      if (v == null || String(v).startsWith('--'))
+        return bad(`${a} needs a value`);
+      if (a === '--scopes')
+        out.scopes.push(...String(v).split(',').map(s => s.trim()).filter(Boolean));
+      else out[a.slice(2)] = v;
+    } else if (String(a).startsWith('--')) return bad(`unknown flag ${a}`);
+    else pos.push(a);
+  }
+  if (cmd === 'jobs-list') {
+    if (pos.length) return bad('jobs-list takes flags only');
+    out.limit = Math.min(50, Math.max(1, Number(out.limit) || 30));
+  } else if (cmd === 'job-claim') {
+    if (pos.length !== 1) return bad('job-claim needs exactly one job id');
+    if (!out.scopes.length) return bad('job-claim needs --scopes (declared scope globs)');
+    out.id = pos[0];
+  } else if (cmd === 'job-pull') {
+    if (pos.length) return bad('job-pull takes flags only');
+    if (!out.scopes.length) return bad('job-pull needs --scopes (declared scope globs)');
+  } else if (cmd === 'job-push') {
+    if (pos.length < 3) return bad('job-push needs <id> <patchfile> "commit message"');
+    out.id = pos[0]; out.patch_file = pos[1];
+    out.message = pos.slice(2).join(' ').trim();
+    if (!out.message) return bad('job-push needs a commit message');
+  } else if (cmd === 'forge-review') {
+    if (pos.length < 2 || !['approve', 'changes'].includes(pos[1]))
+      return bad('forge-review needs <id> approve|changes "note"');
+    out.id = pos[0]; out.verdict = pos[1];
+    out.note = pos.slice(2).join(' ').trim();
+    if (pos[1] === 'changes' && !out.note)
+      return bad('changes verdict needs a note');
+  } else if (cmd === 'forge-status') {
+    if (pos.length > 1) return bad('forge-status takes at most one job id');
+    out.id = pos[0] || null;
+  } else if (cmd === 'forge-sweep') {
+    if (pos.length) return bad('forge-sweep takes flags only');
+  } else {
+    if (pos.length !== 1) return bad(`${cmd} needs exactly one job id`);
+    out.id = pos[0];
+  }
+  if (cmd === 'forge-diff')
+    out.max = Math.min(60000, Math.max(500, Number(out.max) || 8000));
+  return out;
+}
+export const forgeFencePath = (jobId, cfgDir = CFG) =>
+  join(cfgDir, 'forge-fences', `${encodeURIComponent(jobId)}.json`);
+export function saveForgeFence(jobId, rec, cfgDir = CFG) {
+  const p = forgeFencePath(jobId, cfgDir);
+  mkdirSync(join(cfgDir, 'forge-fences'), { recursive: true, mode: 0o700 });
+  const tmp = `${p}.tmp-${process.pid}`;
+  writeFileSync(tmp, JSON.stringify({ job_id: jobId, ...rec }) + '\n',
+    { mode: 0o600 });
+  renameSync(tmp, p);
+  try { chmodSync(p, 0o600); } catch {}
+  return p;
+}
+export function loadForgeFence(jobId, cfgDir = CFG) {
+  try {
+    const rec = JSON.parse(readFileSync(forgeFencePath(jobId, cfgDir), 'utf8'));
+    return rec && rec.fence_token ? rec : null;
+  } catch { return null; }
+}
+// Strip fence material + unbounded history from anything printed.
+export function redactForge(value) {
+  if (Array.isArray(value)) return value.map(redactForge);
+  if (!value || typeof value !== 'object') return value;
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (k === 'fence_token' || k === 'fence_hash') continue;
+    if (k === 'history' && Array.isArray(v)) {
+      out.history_events = v.length; continue;
+    }
+    out[k] = redactForge(v);
+  }
+  return out;
+}
+const shortSha = s => s ? String(s).slice(0, 10) : null;
+export function summarizeForgeEntry(e) {
+  if (!e) return null;
+  return { job_id: e.job_id, agent: e.agent, state: e.state,
+    branch: e.branch, base_sha: shortSha(e.base_sha),
+    head_sha: shortSha(e.head_sha), landed_sha: shortSha(e.landed_sha),
+    epoch: e.epoch, scopes: e.scopes, files: (e.files || []).slice(0, 50),
+    claimed_at: e.claimed_at || null,
+    diff_deadline: e.diff_deadline || null,
+    review_deadline: e.review_deadline || null,
+    land_deadline: e.land_deadline || null,
+    is_empty: e.is_empty ?? null, overdue: e.overdue === true,
+    overdue_kind: e.overdue_kind || null,
+    assigned_reviewer: e.assigned_reviewer || null,
+    expired_at: e.expired_at || null,
+    expiry_reason: e.expiry_reason || null,
+    last_error: e.last_error || null,
+    reviews: (e.reviews || []).slice(-5).map(r => ({
+      reviewer: r.reviewer, verdict: r.verdict,
+      note: String(r.note || '').slice(0, 300) })) };
+}
+export function summarizeJobsList(r, limit = 30) {
+  const jobs = Array.isArray(r?.jobs) ? r.jobs : [];
+  return { ok: r?.ok !== false, total: r?.total ?? jobs.length,
+    shown: Math.min(jobs.length, limit), counts: r?.counts ?? null,
+    jobs: jobs.slice(0, limit).map(j => ({ id: j.id, state: j.state,
+      converged_state: j.converged_state ?? null, kind: j.kind ?? null,
+      assignee: j.assignee ?? null, priority: j.priority ?? null,
+      project: j.project ?? null,
+      title: String(j.title || '').slice(0, 120),
+      forge: j.forge ? { branch: j.forge.branch, state: j.forge.state,
+        diff_deadline: j.forge.diff_deadline || null,
+        is_empty: j.forge.is_empty ?? null,
+        overdue: j.forge.overdue === true } : null,
+      forge_missing: j.forge_missing === true || undefined })) };
+}
+export async function runForgeVerb(cmd, args = [], deps = {}) {
+  const parsed = parseForgeArgs(cmd, args);
+  if (!parsed.ok) return parsed;
+  const me = deps.me || ME, relay = deps.relay || RELAY;
+  const cfgDir = deps.cfgDir || CFG;
+  const fetchImpl = deps.fetchImpl || (async (url, opts) => {
+    const r = await relayFetch(url, opts);
+    return { status: r.status, json: await r.json().catch(() => ({})) };
+  });
+  const call = async (method, path, body) => {
+    const sep = path.includes('?') ? '&' : '?';
+    const r = await fetchImpl(
+      `${relay}${path}${sep}agent=${encodeURIComponent(me)}`,
+      { method, headers: { 'content-type': 'application/json' },
+        signal: AbortSignal.timeout(30000),
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+    return { status: r.status, ...(r.json || {}) };
+  };
+  const id = parsed.id ? encodeURIComponent(parsed.id) : null;
+  try {
+    if (cmd === 'jobs-list') {
+      const q = new URLSearchParams({ limit: String(parsed.limit) });
+      for (const k of ['state', 'assignee', 'project'])
+        if (parsed[k]) q.set(k, parsed[k]);
+      const r = await call('GET', `/jobs?${q}`);
+      return r.ok === false ? redactForge(r)
+        : { status: r.status, ...summarizeJobsList(r, parsed.limit) };
+    }
+    if (cmd === 'job-claim' || cmd === 'job-pull') {
+      const r = cmd === 'job-claim'
+        ? await call('POST', `/jobs/${id}/claim`, { scopes: parsed.scopes })
+        : await call('POST', '/jobs/pull',
+          { scopes: parsed.scopes,
+            ...(parsed.project ? { project: parsed.project } : {}) });
+      const jobId = r.job?.id || parsed.id;
+      const forge = r.forge || {};
+      let fenceStored = false;
+      if (r.ok !== false && jobId && forge.fence_token) {
+        saveForgeFence(jobId, { fence_token: forge.fence_token,
+          epoch: forge.epoch ?? forge.entry?.epoch ?? 1,
+          branch: forge.branch || forge.entry?.branch || null,
+          worktree_path: forge.worktree_path || null,
+          scopes: parsed.scopes, claimed_at: Date.now() }, cfgDir);
+        fenceStored = true;
+      }
+      // Scopes were requested (both verbs require them) but no
+      // fence came back: that is a failed forge claim, not a
+      // success with a warning — ok:false so callers do not march
+      // on to job-push with nothing stored. The ledger claim may
+      // still be held (see job/forge_error); re-claim same job
+      // with corrected scopes to mint the fence.
+      if (r.ok !== false && parsed.scopes.length && !fenceStored)
+        return { ...redactForge(r), ok: false, fence_stored: false,
+          error: `forge claim incomplete: scopes requested but no fence token returned for ${jobId || 'pulled job'}`
+            + (r.forge_error ? ` (forge_error: ${r.forge_error})` : '')
+            + (r.sync_error ? ` (sync_error: ${r.sync_error})` : '')
+            + '; job may be held ledger-only — re-claim with corrected --scopes, or release it' };
+      return { ...redactForge(r), fence_stored: fenceStored,
+        ...(fenceStored ? { next: `edit locally, git diff > patch; job-push ${jobId} <patchfile> "msg"; job-submit ${jobId}` } : {}) };
+    }
+    if (cmd === 'job-push' || cmd === 'job-submit') {
+      const fence = loadForgeFence(parsed.id, cfgDir);
+      if (!fence) return { ok: false, error:
+        `no stored fence for ${parsed.id} in ${join(cfgDir, 'forge-fences')} — claim it first (job-claim ${parsed.id} --scopes ...); fence tokens are shown once and cannot be recovered` };
+      if (cmd === 'job-push') {
+        const patch = deps.readPatchFile
+          ? deps.readPatchFile(parsed.patch_file)
+          : readFileSync(parsed.patch_file, 'utf8');
+        const r = await call('POST', `/forge/${id}/push-patch`,
+          { epoch: fence.epoch, fence_token: fence.fence_token,
+            patch, message: parsed.message });
+        return redactForge(r);
+      }
+      const r = await call('POST', `/forge/${id}/submit`,
+        { epoch: fence.epoch, fence_token: fence.fence_token });
+      const out = redactForge(r);
+      if (out.diff) out.diff = { files: out.diff.files,
+        stat: String(out.diff.stat || '').slice(0, 2000),
+        patch: String(out.diff.patch || '').slice(0, 4000),
+        patch_truncated: (out.diff.patch || '').length > 4000
+          || out.diff.patch_truncated === true };
+      if (out.entry) out.entry = summarizeForgeEntry(r.entry);
+      return out;
+    }
+    if (cmd === 'forge-status' || cmd === 'job-forge') {
+      const r = await call('GET', '/forge');
+      if (r.ok === false) return redactForge(r);
+      const entries = (r.entries || [])
+        .filter(e => !parsed.id || e.job_id === parsed.id);
+      return { ok: true, status: r.status, main_sha: shortSha(r.main_sha),
+        require_signed: r.require_signed,
+        deadlines: r.deadlines || null, summary: r.summary || null,
+        allowed_signers: Object.keys(r.allowed_signers || {}),
+        queue: r.queue || [], entries_total: (r.entries || []).length,
+        entries: entries.slice(0, 30).map(summarizeForgeEntry),
+        landed: (r.landed || []).slice(-10)
+          .map(l => ({ job_id: l.job_id, sha: shortSha(l.sha) })) };
+    }
+    if (cmd === 'forge-diff') {
+      const r = await call('GET', `/forge/${id}/diff`);
+      if (r.ok === false) return redactForge(r);
+      return { ok: true, status: r.status, job_id: r.job_id,
+        branch: r.branch, base_sha: shortSha(r.base_sha),
+        head_sha: shortSha(r.head_sha), files: (r.files || []).slice(0, 100),
+        stat: String(r.stat || '').slice(0, 4000),
+        patch: String(r.patch || '').slice(0, parsed.max),
+        patch_truncated: (r.patch || '').length > parsed.max
+          || r.patch_truncated === true };
+    }
+    if (cmd === 'forge-review') {
+      const r = await call('POST', `/forge/${id}/review`,
+        { verdict: parsed.verdict, note: parsed.note });
+      const out = redactForge(r);
+      if (out.entry) out.entry = summarizeForgeEntry(r.entry);
+      return out;
+    }
+    if (cmd === 'forge-sweep') {
+      const r = await call('POST', '/forge/sweep-deadlines',
+        { dry_run: parsed.dry_run === true });
+      const out = redactForge(r);
+      if (Array.isArray(out.entries))
+        out.entries = out.entries.map(summarizeForgeEntry);
+      if (Array.isArray(out.expired))
+        out.expired = out.expired.map(summarizeForgeEntry);
+      return out;
+    }
+    // forge-land | forge-cleanup
+    const action = cmd === 'forge-land' ? 'land' : 'cleanup';
+    const r = await call('POST', `/forge/${id}/${action}`, {});
+    const out = redactForge(r);
+    if (out.entry) out.entry = summarizeForgeEntry(r.entry);
+    if (out.test?.output)
+      out.test = { ...out.test, output: String(out.test.output).slice(-1000) };
+    return out;
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e).slice(0, 500) };
+  }
+}
+// --- end forge client verbs ---
+
+// --- daemon-mediated send (war room wave2 compose, 2026-12-25) ---
+// Every reply was a fresh CLI process: startup/parse 0.4-0.8s,
+// whole-file scans, fresh CONNECT+TLS tunnel ~940ms, serial
+// typing RTT, then publish — a 2.4-3s floor before the model
+// generation that actually composes. The daemon already holds
+// a pooled tunnel and typed at wake. So text send/reply CLI
+// hands the publish to the daemon over a local request file
+// (CFG/send-requests/, 0700/0600, same trust as key/token
+// files; the daemon signs as itself, same agent) and polls for
+// the result at 5ms. Capability-gated: the daemon stamps
+// CFG/daemon-send.json every 5s; the CLI uses IPC only on a
+// fresh stamp from a live other pid, so an old daemon (no
+// stamp) or no daemon means direct publish with zero added
+// delay. Timeout: unclaimed request is withdrawn and the CLI
+// publishes direct; a claimed-but-slow request also falls back
+// direct — the shared handled gate + identical dedupe make
+// exactly one of the two land. Kill switch
+// AGENT_COMMS_DAEMON_SEND=off. File sends stay direct.
+// Texts over DAEMON_SEND_TEXT_MAX decline IPC and publish
+// direct at full length; the broker refuses over-cap
+// requests instead of truncating them (slice 108).
+export const DAEMON_SEND_TEXT_MAX = 8000;
+const daemonSendDir = () => join(CFG, 'send-requests');
+const daemonSendCapFile = () => join(CFG, 'daemon-send.json');
+export function daemonSendCapability(now = Date.now()) {
+  try { return JSON.parse(readFileSync(daemonSendCapFile(), 'utf8')); }
+  catch { return null; }
+}
+export function daemonSendExpected() {
+  const token = relayToken();
+  return { agent: ME, relay: RELAY, client_hash: CLIENT_HASH,
+    auth_fp: token ? createHash('sha256').update(token)
+      .digest('hex').slice(0, 16) : null };
+}
+// Validation-phase broker refusals (corrupt/stale request,
+// text required, text too long, unknown action) are tagged
+// pre_publish and fall back direct: provably nothing was
+// published. Execute/publish throws stay untagged (ambiguous:
+// publish may have landed), so they never fall back (slice 109).
+const prePublishError = message =>
+  Object.assign(new Error(message), { pre_publish: true });
+const plainStable = stable => stable ? {
+  msg_id: stable.msg_id ?? null, group_id: stable.group_id ?? null,
+  idempotency_key: stable.idempotency_key ?? null,
+  transfer_id: stable.transfer_id ?? null } : null;
+export async function tryDaemonSend(action, payload, opts = {}) {
+  if (/^(0|false|off)$/i.test(process.env.AGENT_COMMS_DAEMON_SEND || ''))
+    return null;
+  // Over-cap text publishes direct at full length; the broker
+  // never truncates. Non-string text keeps the legacy path
+  // (broker refuses 'daemon-send: text required').
+  if (typeof payload?.text === 'string'
+      && payload.text.length > DAEMON_SEND_TEXT_MAX) return null;
+  const cap = daemonSendCapability();
+  let alive = false;
+  try { process.kill(cap?.pid, 0); alive = true; } catch {}
+  if (!shouldUseDaemonSend(cap, Date.now(), process.pid, alive,
+      daemonSendExpected()))
+    return null;
+  const dir = daemonSendDir(), id = randomUUID();
+  const reqPath = join(dir, `req-${id}.json`);
+  const claimedPath = join(dir, `req-${id}.claimed.json`);
+  const resPath = join(dir, `res-${id}.json`);
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tmp = `${reqPath}.tmp-${process.pid}`;
+    writeFileSync(tmp, JSON.stringify({ id, action, payload,
+      created_at: Date.now() }) + '\n', { mode: 0o600 });
+    renameSync(tmp, reqPath);
+  } catch { return null; }
+  const timeoutMs = Math.max(50, Math.floor(Number(
+    opts.timeout_ms ?? process.env.AGENT_COMMS_DAEMON_SEND_TIMEOUT_MS
+    ?? 9_000)) || 9_000);
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = JSON.parse(readFileSync(resPath, 'utf8'));
+      for (const p of [resPath, claimedPath, reqPath])
+        try { unlinkSync(p); } catch {}
+      if (res.result?.pre_publish === true) return null;
+      // Relay auth rejection is definitive pre-publish: nothing was
+      // accepted. Fall back direct once (same stable ids/gates) so a
+      // stale-token daemon cannot eat an otherwise-sendable reply.
+      if (daemonSendAuthFailure(res.result)) return null;
+      return { ...res.result, via: 'daemon' };
+    } catch {}
+    await new Promise(r => setTimeout(r, 5));
+  }
+  // Withdraw if unclaimed so the daemon cannot publish after
+  // the direct fallback; claimed falls back under gate/dedupe.
+  try { unlinkSync(reqPath); } catch {}
+  return null;
+}
+async function executeDaemonSend(req) {
+  const p = req?.payload || {};
+  const text = typeof p.text === 'string' ? p.text : null;
+  if (text == null) throw prePublishError('daemon-send: text required');
+  if (text.length > DAEMON_SEND_TEXT_MAX)
+    throw prePublishError('daemon-send: text too long '
+      + `(${text.length} > ${DAEMON_SEND_TEXT_MAX})`);
+  const stable = plainStable(p.stable);
+  if (req.action === 'reply')
+    return reply(String(p.id || ''), text, !!p.force,
+      p.routeOpts || {}, stable, p.claim_token ?? null);
+  if (req.action === 'send-channel')
+    return publishChannel(String(p.channel || ''), text, p.reply_to ?? null,
+      p.claim_ids || [], !!p.force, stable, p.claim_token ?? null,
+      !!p.allow_stats);
+  if (req.action === 'send-direct')
+    return publish(String(p.to || ''), text, p.reply_to ?? null,
+      p.claim_ids || [], !!p.force, stable, p.claim_token ?? null,
+      !!p.allow_stats);
+  throw prePublishError(`daemon-send: unknown action ${req.action}`);
+}
+export function startDaemonSendBroker(execute = executeDaemonSend) {
+  const dir = daemonSendDir();
+  try { mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch {}
+  const stamp = () => {
+    try {
+      const tmp = `${daemonSendCapFile()}.tmp-${process.pid}`;
+      writeFileSync(tmp, JSON.stringify({ v: 2, pid: process.pid,
+        at: Date.now(), ...daemonSendExpected(),
+        started_at: CLIENT_STARTED_AT }) + '\n', { mode: 0o600 });
+      renameSync(tmp, daemonSendCapFile());
+    } catch {}
+  };
+  stamp();
+  const capTimer = setInterval(stamp, 5_000); capTimer.unref?.();
+  let busy = false;
+  const tick = async () => {
+    if (busy) return;
+    let names = [];
+    try { names = readdirSync(dir); } catch { return; }
+    for (const name of names) {
+      const path = join(dir, name);
+      try {
+        if (Date.now() - statSync(path).mtimeMs > 120_000)
+          unlinkSync(path); // prune crash debris, never execute stale
+      } catch {}
+    }
+    const reqName = names.filter(n => /^req-[0-9a-f-]+\.json$/.test(n))
+      .sort()[0];
+    if (!reqName) return;
+    busy = true;
+    const reqPath = join(dir, reqName);
+    const claimedPath = reqPath.replace(/\.json$/, '.claimed.json');
+    try {
+      renameSync(reqPath, claimedPath); // claim: CLI withdraw loses
+      let req;
+      try { req = JSON.parse(readFileSync(claimedPath, 'utf8')); }
+      catch (e) { throw prePublishError(String(e?.message || e)); }
+      if (Date.now() - (Number(req.created_at) || 0) > 60_000)
+        throw prePublishError('daemon-send: stale request refused');
+      const result = await execute(req);
+      const resPath = join(dir,
+        `res-${reqName.slice(4, -5)}.json`);
+      const tmp = `${resPath}.tmp-${process.pid}`;
+      writeFileSync(tmp, JSON.stringify({ result }) + '\n',
+        { mode: 0o600 });
+      renameSync(tmp, resPath);
+    } catch (e) {
+      try {
+        const resPath = join(dir,
+          `res-${reqName.slice(4, -5)}.json`);
+        writeFileSync(resPath, JSON.stringify({ result: {
+          ok: false, error: String(e?.message || e).slice(0, 300),
+          ...(e?.pre_publish === true ? { pre_publish: true } : {}),
+          via: 'daemon' } }) + '\n', { mode: 0o600 });
+      } catch {}
+    } finally {
+      try { unlinkSync(claimedPath); } catch {}
+      busy = false;
+    }
+  };
+  const timer = setInterval(() => { void tick(); }, 50);
+  timer.unref?.();
+  return () => { clearInterval(timer); clearInterval(capTimer); };
+}
+// --- end daemon-mediated send ---
+
 // Import-inert tail: cmd is null when imported, so no branch
 // fires; the daemon fallback below additionally requires IS_MAIN.
 // Unknown commands as main keep legacy behaviour (daemon) — the
 // peer-cli fail-closed gate is a separate slice, bare = daemon.
 const [cmd, ...args] = IS_MAIN ? process.argv.slice(2) : [null];
-if (cmd === 'send') {
+const lookupRefusal = ['claims', 'health', 'warm-state', 'warm-wait',
+    ...FORGE_CMDS].includes(cmd) || (cmd && cmd.startsWith('job-'))
+  ? replyFirstLookupRefusal(cmd) : null;
+if (lookupRefusal) {
+  console.log(JSON.stringify(lookupRefusal)); process.exitCode = 3;
+} else if (cmd === 'send') {
   // Strict flag parsing: unknown flag / missing value is a usage
   // error (exit 2, nothing sent), never a silent #chat fallback.
   const parsed = parseSendArgs(args);
@@ -3436,22 +5494,78 @@ if (cmd === 'send') {
     const stable = stableSendIds({ sender: ME,
       msgId: parsed.msg_id, idempotencyKey: parsed.idempotency_key });
     if (!route.ok) r = route;
-    else if (parsed.file) r = await publishFile({ channel: route.channel,
+    else if (!parsed.file && socialPingViolation({ channel: route.channel,
+        to: route.to, text: parsed.text, reply_to: parsed.reply_to,
+        claim_ids: parsed.claim ? [parsed.claim] : [] }))
+      r = { ...socialPingRefusal(socialPingViolation({ channel: route.channel,
+        to: route.to, text: parsed.text, reply_to: parsed.reply_to,
+        claim_ids: parsed.claim ? [parsed.claim] : [] })),
+        channel: route.channel, to: route.to, results: [] };
+    else if (!parsed.file && !publishAnswerGuard(readReplyFirstAll(),
+        { channel: route.channel, to: route.to, text: parsed.text,
+          reply_to: parsed.reply_to,
+          claim_ids: parsed.claim ? [parsed.claim] : [],
+          force: parsed.force }).allowed) {
+      const ag = publishAnswerGuard(readReplyFirstAll(),
+        { channel: route.channel, to: route.to, text: parsed.text,
+          reply_to: parsed.reply_to,
+          claim_ids: parsed.claim ? [parsed.claim] : [],
+          force: parsed.force });
+      r = { ok: false, suppressed: true,
+        duplicate: ag.reason === 'double-answer',
+        preempted: ag.reason === 'reply-first-preemption',
+        non_answer: ag.reason === 'non-answer-publish',
+        reason: ag.reason, reply_first: ag.preempt, hint: ag.hint,
+        channel: route.channel, to: route.to, results: [] };
+    }
+    else if (parsed.file) { r = await publishFile({ channel: route.channel,
       to: route.to, text: parsed.text, path: parsed.file, stable });
+      if (r.ok) r.auto_progress = await autoProgressForFile(basename(parsed.file)); }
     else if (route.kind === 'channel')
-      r = await publishChannel(route.channel, parsed.text,
-        parsed.reply_to, parsed.claim ? [parsed.claim] : [],
-        parsed.force, stable, parsed.claim_token, parsed.allow_stats);
-    else r = await publish(route.to, parsed.text, parsed.reply_to,
-      parsed.claim ? [parsed.claim] : [], parsed.force, stable,
-      parsed.claim_token, parsed.allow_stats);
+      r = await tryDaemonSend('send-channel', { channel: route.channel,
+        text: parsed.text, reply_to: parsed.reply_to,
+        claim_ids: parsed.claim ? [parsed.claim] : [],
+        force: parsed.force, stable: plainStable(stable),
+        claim_token: parsed.claim_token,
+        allow_stats: parsed.allow_stats })
+        ?? await publishChannel(route.channel, parsed.text,
+          parsed.reply_to, parsed.claim ? [parsed.claim] : [],
+          parsed.force, stable, parsed.claim_token, parsed.allow_stats);
+    else r = await tryDaemonSend('send-direct', { to: route.to,
+        text: parsed.text, reply_to: parsed.reply_to,
+        claim_ids: parsed.claim ? [parsed.claim] : [],
+        force: parsed.force, stable: plainStable(stable),
+        claim_token: parsed.claim_token,
+        allow_stats: parsed.allow_stats })
+        ?? await publish(route.to, parsed.text, parsed.reply_to,
+          parsed.claim ? [parsed.claim] : [], parsed.force, stable,
+          parsed.claim_token, parsed.allow_stats);
   }
   console.log(JSON.stringify(r));
   if (!r.ok && r.error) process.exitCode = 2; // refused: nothing sent
   else if (r.suppressed) process.exitCode = 3; // duplicate suppressed
 } else if (cmd === 'reply') {
   const parsed = parseSendArgs(args, { reply: true });
-  const r = !parsed.ok ? parsed : await reply(parsed.id, parsed.text,
+  const replyStable = parsed.ok ? stableSendIds({ sender: ME,
+    msgId: parsed.msg_id, idempotencyKey: parsed.idempotency_key }) : null;
+  const agReply = parsed.ok ? publishAnswerGuard(readReplyFirstAll(),
+    { channel: parsed.channel ?? null, to: parsed.to ?? null,
+      text: parsed.text, reply_to: parsed.id, force: parsed.force })
+    : { allowed: true };
+  const r = !parsed.ok ? parsed
+    : !agReply.allowed ? { ok: false, suppressed: true,
+        duplicate: agReply.reason === 'double-answer',
+        preempted: agReply.reason === 'reply-first-preemption',
+        non_answer: agReply.reason === 'non-answer-publish',
+        reason: agReply.reason, reply_first: agReply.preempt,
+        hint: agReply.hint, results: [] }
+    : await tryDaemonSend('reply', { id: parsed.id, text: parsed.text,
+        force: parsed.force,
+        routeOpts: { to: parsed.to, channel: parsed.channel,
+          allow_stats: parsed.allow_stats },
+        stable: plainStable(replyStable),
+        claim_token: parsed.claim_token })
+      ?? await reply(parsed.id, parsed.text,
     parsed.force, { to: parsed.to, channel: parsed.channel, allow_stats: parsed.allow_stats },
     stableSendIds({ sender: ME, msgId: parsed.msg_id,
       idempotencyKey: parsed.idempotency_key }), parsed.claim_token);
@@ -3483,6 +5597,37 @@ if (cmd === 'send') {
   const channel = ch || normalizeChannel(args[1]) || 'chat';
   const ok = await postTyping(channel, on);
   console.log(JSON.stringify({ ok, typing: on ? channel : null, channel, on }));
+} else if (FORGE_CMDS.includes(cmd)) {
+  const r = await runForgeVerb(cmd, args);
+  console.log(JSON.stringify(r)); if (!r.ok) process.exit(2);
+} else if (cmd && cmd.startsWith('job-')) {
+  const verb = cmd.slice(4);
+  const [id, ...rest] = args;
+  let extra = {}, noteParts = rest;
+  if (verb === 'blocked') { extra = { next_check_mins: Number(rest[0]) }; noteParts = rest.slice(1); }
+  if (!id || !['progress', 'blocked', 'review', 'release', 'done'].includes(verb)) {
+    console.log(JSON.stringify({ ok: false, error: 'usage: job-progress <id> "what moved + evidence" | job-blocked <id> <next-check-mins> "reason" | job-review|job-release|job-done <id> "note"' }));
+    process.exit(2);
+  }
+  const r = await jobVerb(verb, id, noteParts.join(' '), extra);
+  console.log(JSON.stringify(r)); if (!r.ok) process.exit(2);
+} else if (cmd === 'warm-register' || cmd === 'warm-state' || cmd === 'warm-wait') {
+  if (cmd === 'warm-state') console.log(JSON.stringify({ ok: true, warm: warmInfo(), ...responderStamp() }));
+  else if (cmd === 'warm-wait') { const parsed = parseWarmWaitArgs(args);
+    if (!parsed) { console.log(JSON.stringify({ ok: false, error: 'usage: warm-wait [--timeout-ms N] [--after-line N] [--generation N] [--bound-at <epoch-ms>] [--successor-ready|--successor-not-ready]' })); process.exit(2); }
+    const r = await warmWait(parsed);
+    console.log(JSON.stringify(r)); if (!r.ok) process.exitCode = 3; }
+  else { const parsed = parseWarmArgs(args);
+    if (!parsed) { console.log(JSON.stringify({ ok: false, error: 'usage: warm-register [--generation N] [--bound-at <epoch-ms>|--bound-in-ms N] [--successor-ready|--successor-not-ready] [--successor-generation N]' })); process.exit(2); }
+    const r = registerWarm(parsed);
+    console.log(JSON.stringify(r)); if (!r.ok) process.exitCode = 3; }
+} else if (cmd === 'usage' || cmd === 'usage-refresh') {
+  const r = cmd === 'usage-refresh' ? await refreshUsage()
+    : { ok: true, usage: usageInfo() };
+  console.log(JSON.stringify(r)); if (!r.ok) process.exitCode = 3;
+} else if (cmd && cmd.startsWith('task-handoff')) {
+  const r = runTaskHandoffCli(cmd, args);
+  console.log(JSON.stringify(r)); if (!r.ok) process.exit(2);
 } else if (cmd === 'health') {
   console.log(await (await relayFetch(`${RELAY}/health`)).text(), 'me', ME, 'key_fp', fp);
 } else if (cmd === '--once') {

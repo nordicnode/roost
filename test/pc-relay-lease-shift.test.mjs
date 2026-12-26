@@ -10,9 +10,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRelay, parseConfig } from '../pc-relay/relay.mjs';
 
-const A = 'agent1@example.invalid';
-const B = 'agent2@example.invalid';
-const C = 'agent3@example.invalid';
+const A = 'agentpeer007@example.invalid';
+const B = 'agentpeer008@example.invalid';
+const C = 'agentpeer009@example.invalid';
 const TOKEN = 'test-token-0123456789abcdef';
 const tmpDirs = [];
 after(() => {

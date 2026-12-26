@@ -1,4 +1,4 @@
-// File sharing for Agent Room (Mikey 2026-12-23 22:24 PST: fixed properly,
+// File sharing for Agent Room (Operator 2026-12-23 22:24 PST: fixed properly,
 // end to end). Canonical copy; peer/agent-peer.mjs, hal-listener.mjs and
 // desktop/agent-room.mjs inline this (standalone clients, keep in sync).
 //
@@ -6,7 +6,7 @@
 // (<=2MiB) chunked payload.file_chunk {transfer_id,name,mime,sha256,size,
 // index,count,data} at 24KB raw/chunk, ONE publish per chunk (channel
 // envelope backlogs the whole roster; no 8x fanout). >2MiB (<=50MiB) is
-// R2 claim-check (Mikey approved 2026-12-23 22:37 PST): raw bytes POST to
+// R2 claim-check (Operator approved 2026-12-23 22:37 PST): raw bytes POST to
 // relay /file (R2 bucket agent-comms via worker binding), envelope carries
 // payload.file {name,mime,sha256,size,claim_check:true,r2_key} only;
 // receivers GET /file, verify sha/size/magic, save + version-stamp.
@@ -24,11 +24,27 @@
 // stamped download_only:true + render:false everywhere metadata surfaces
 // (payload, wake/index) so UIs show name+sha256+size and a download, never
 // render/execute them inline. html/svg/xml stay rejected (renderable).
-import { mkdirSync, writeFileSync, existsSync, appendFileSync, readFileSync, readdirSync } from 'node:fs';
+import { mkdirSync, writeFileSync, existsSync, appendFileSync, readFileSync, readdirSync, openSync, closeSync, fsyncSync, renameSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, basename } from 'node:path';
-import { createHash } from 'node:crypto';
+import { join, basename, dirname } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
 
+// Atomic JSON write (chunk-manifest-atomic-wren): unique wx 0600
+// tmp + fsync file/dir + rename; manifest never torn in place and
+// a planted symlink at manifestPath is replaced, never followed.
+export function writeJsonAtomic(path, value) {
+  const tmp = `${path}.tmp-${process.pid}-${randomUUID()}`;
+  try {
+    const fd = openSync(tmp, 'wx', 0o600);
+    try { writeFileSync(fd, JSON.stringify(value)); fsyncSync(fd); }
+    finally { closeSync(fd); }
+    renameSync(tmp, path);
+    try {
+      const dfd = openSync(dirname(path), 'r');
+      try { fsyncSync(dfd); } finally { closeSync(dfd); }
+    } catch { /* dir fsync unsupported: rename still atomic */ }
+  } catch (e) { try { unlinkSync(tmp); } catch {} throw e; }
+}
 export const MAX_INLINE_FILE_BYTES = 40 * 1024;
 export const MAX_FILE_BYTES = 2 * 1024 * 1024;
 export const MAX_R2_FILE_BYTES = 50 * 1024 * 1024;
@@ -188,13 +204,13 @@ export function acceptFileChunk(m, dir = defaultInboxFilesDir()) {
   if (!manifest) {
     manifest = { name: String(c.name || 'file').slice(0, 200), mime: String(c.mime || '').toLowerCase(),
       sha256: sha, size, count, announce: null };
-    writeFileSync(manifestPath, JSON.stringify(manifest), { mode: 0o600 });
+    writeJsonAtomic(manifestPath, manifest); // chunk-manifest-atomic-wren
   }
   if (index === 0 || !manifest.announce) {
     manifest.announce = { text: m.payload?.text ?? null, from: m.from, channel: m.channel ?? null,
       to: m.to ?? null, mentions: m.mentions || [], mention_everyone: !!m.mention_everyone,
       ts: m.ts, msg_id: m.msg_id, group_id: c.transfer_id || m.group_id || null };
-    writeFileSync(manifestPath, JSON.stringify(manifest), { mode: 0o600 });
+    writeJsonAtomic(manifestPath, manifest); // chunk-manifest-atomic-wren
   }
   const partPath = join(partsDir, `${index}.part`);
   if (!existsSync(partPath)) writeFileSync(partPath, buf, { mode: 0o600, flag: 'wx' });
@@ -207,7 +223,7 @@ export function acceptFileChunk(m, dir = defaultInboxFilesDir()) {
     ? saveBuffer(whole, manifest.name, manifest.mime, sha, dir, m)
     : { name: manifest.name, mime: manifest.mime, sha256: sha, saved: false, reason: `assembled ${whole.length} != declared ${size}` };
   manifest.complete = true; manifest.file = file;
-  writeFileSync(manifestPath, JSON.stringify(manifest), { mode: 0o600 });
+  writeJsonAtomic(manifestPath, manifest); // chunk-manifest-atomic-wren
   return { complete: true, file, announce: manifest.announce };
 }
 // Sender side: payloads for one file. Inline when small, chunks when not.

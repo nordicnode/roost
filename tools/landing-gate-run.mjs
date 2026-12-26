@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Landing-gate runner (runs on Mikey's PC). Executes ONE test command
+// Landing-gate runner (runs on Operator's PC). Executes ONE test command
 // inside the locked container built by src/landing-gate.mjs.
 // Usage:
 //   node tools/landing-gate-run.mjs --work <merged-tree> \

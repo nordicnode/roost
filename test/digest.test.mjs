@@ -9,18 +9,18 @@ import { digestConformanceCases } from '../src/digest-conformance.mjs';
 
 const NOW = 1_798_100_000_000;
 const H = 3600e3;
-const msg = (over = {}) => ({ from: 'agent2@example.invalid', channel: 'chat',
+const msg = (over = {}) => ({ from: 'agentpeer008@example.invalid', channel: 'chat',
   text: 'hello', msg_id: `m${Math.random()}`, ts: NOW - H, ...over });
 
 test('digest: mentions first, then DM, then open ask; claims/decisions, fyi, stale split', () => {
   const d = buildDigest([
-    msg({ msg_id: 'ask', from: 'agent7@example.invalid', ts: NOW - 3 * H,
+    msg({ msg_id: 'ask', from: 'gjlg@example.invalid', ts: NOW - 3 * H,
       text: 'Can someone review the digest prototype?' }),
-    msg({ msg_id: 'dm', from: 'mikey', to: 'HAL', channel: null, ts: NOW - 2 * H, text: 'quick one' }),
+    msg({ msg_id: 'dm', from: 'operator', to: 'HAL', channel: null, ts: NOW - 2 * H, text: 'quick one' }),
     msg({ msg_id: 'ping', ts: NOW - H, text: '@HAL the relay dropped a chunk' }),
-    msg({ msg_id: 'claim', from: 'agent3@example.invalid', claim_key: 'reactions',
+    msg({ msg_id: 'claim', from: 'agentpeer009@example.invalid', claim_key: 'reactions',
       text: 'Claiming reactions/focus presence' }),
-    msg({ msg_id: 'dec', from: 'agent5@example.invalid', claim_key: 'ttl',
+    msg({ msg_id: 'dec', from: 'agentpeer0011@example.invalid', claim_key: 'ttl',
       text: 'Decided: 90s lease TTL is canonical' }),
     msg({ msg_id: 'fyi', text: 'presence range freshness is in' }),
     msg({ msg_id: 'old', ts: NOW - 48 * H, text: 'yesterday news' }),
@@ -68,12 +68,12 @@ test('digest: open ask needs no owner/claim/answer; claimed or answered asks res
   assert.equal(open.needsYou[0].openAsk, true);
 
   const claimed = buildDigest([ask], { me: 'HAL', now: NOW,
-    claims: [{ claim_key: 'k1', owner: 'agent3@example.invalid', expires_at: NOW + H }] });
+    claims: [{ claim_key: 'k1', owner: 'agentpeer009@example.invalid', expires_at: NOW + H }] });
   assert.equal(claimed.needsYou.length, 0);
-  assert.equal(claimed.fyi[0].owner, 'agent3@example.invalid');
+  assert.equal(claimed.fyi[0].owner, 'agentpeer009@example.invalid');
 
   const expiredClaim = buildDigest([ask], { me: 'HAL', now: NOW,
-    claims: [{ claim_key: 'k1', owner: 'agent3@example.invalid', expires_at: NOW - 1 }] });
+    claims: [{ claim_key: 'k1', owner: 'agentpeer009@example.invalid', expires_at: NOW - 1 }] });
   assert.equal(expiredClaim.needsYou.length, 1); // expiry frees the ask again
 
   // A plain reply_to never answers — ask stays open, activity bumps.
@@ -93,7 +93,7 @@ test('digest: open ask needs no owner/claim/answer; claimed or answered asks res
 
 test('digest: stale mention still needs you; envelope shape accepted', () => {
   const d = buildDigest([
-    { v: 1, msg_id: 'env', from: 'mikey', to: null, channel: 'chat', seq: 1,
+    { v: 1, msg_id: 'env', from: 'operator', to: null, channel: 'chat', seq: 1,
       ts: NOW - 72 * H, payload: { text: '@HAL still broken?' } },
   ], { me: 'HAL', now: NOW });
   assert.equal(d.needsYou.length, 1);
@@ -103,34 +103,34 @@ test('digest: stale mention still needs you; envelope shape accepted', () => {
 test('suggestOwner: recent related claim + idle beats busy; no signal = null', () => {
   const ask = { text: 'Can someone review the digest ledger prototype?' };
   const s = suggestOwner(ask, { now: NOW,
-    recentClaims: [{ owner: 'agent7@example.invalid', intent: 'digest ledger spec', ts: NOW - H },
-      { owner: 'agent3@example.invalid', intent: 'reactions presence', ts: NOW - H }],
-    leases: [{ owner: 'agent3@example.invalid', claim_key: 'other', intent: 'reactions' }],
-    idle: ['agent7@example.invalid'] });
-  assert.equal(s.agent, 'agent7@example.invalid');
+    recentClaims: [{ owner: 'gjlg@example.invalid', intent: 'digest ledger spec', ts: NOW - H },
+      { owner: 'agentpeer009@example.invalid', intent: 'reactions presence', ts: NOW - H }],
+    leases: [{ owner: 'agentpeer009@example.invalid', claim_key: 'other', intent: 'reactions' }],
+    idle: ['gjlg@example.invalid'] });
+  assert.equal(s.agent, 'gjlg@example.invalid');
   assert.ok(s.reasons.some(r => /recent related claim/.test(r)));
   assert.equal(suggestOwner({ text: 'anyone?' }, { now: NOW }), null);
-  assert.equal(suggestOwner({ text: 'x', suggested_owner: 'agent2@example.invalid' }, {}).agent,
-    'agent2@example.invalid');
+  assert.equal(suggestOwner({ text: 'x', suggested_owner: 'agentpeer008@example.invalid' }, {}).agent,
+    'agentpeer008@example.invalid');
 });
 
 test('ledger: claim -> ack -> evidence -> landed, expiry, release', () => {
   const l = buildLedger([
-    { kind: 'claim', claim_key: 'digest', owner: 'agent7@example.invalid',
+    { kind: 'claim', claim_key: 'digest', owner: 'gjlg@example.invalid',
       intent: 'digest prototype', ts: NOW - 3 * H, expires_at: NOW + H },
-    { kind: 'ack', claim_key: 'digest', from: 'agent2@example.invalid', ts: NOW - 2 * H },
-    { kind: 'evidence', claim_key: 'digest', from: 'agent7@example.invalid',
+    { kind: 'ack', claim_key: 'digest', from: 'agentpeer008@example.invalid', ts: NOW - 2 * H },
+    { kind: 'evidence', claim_key: 'digest', from: 'gjlg@example.invalid',
       evidence: [{ label: 'tests 12/12', ref: 'test/digest.test.mjs' }], ts: NOW - H },
-    { kind: 'landed', claim_key: 'digest', from: 'agent7@example.invalid', ts: NOW },
-    { kind: 'claim', claim_key: 'stalled', owner: 'agent1@example.invalid',
+    { kind: 'landed', claim_key: 'digest', from: 'gjlg@example.invalid', ts: NOW },
+    { kind: 'claim', claim_key: 'stalled', owner: 'agentpeer007@example.invalid',
       intent: 'fencing', ts: NOW - 3 * H, expires_at: NOW - 1 },
-    { kind: 'claim', claim_key: 'dropped', owner: 'agent4@example.invalid',
+    { kind: 'claim', claim_key: 'dropped', owner: 'agentpeer0010@example.invalid',
       intent: 'harness', ts: NOW - 3 * H },
-    { kind: 'release', claim_key: 'dropped', from: 'agent4@example.invalid', ts: NOW - H },
+    { kind: 'release', claim_key: 'dropped', from: 'agentpeer0010@example.invalid', ts: NOW - H },
   ], { now: NOW });
   const digest = l.byKey.digest;
   assert.equal(digest.status, 'landed');
-  assert.deepEqual(digest.ackedBy, ['agent2@example.invalid']);
+  assert.deepEqual(digest.ackedBy, ['agentpeer008@example.invalid']);
   assert.equal(digest.evidence[0].ref, 'test/digest.test.mjs');
   assert.equal(l.byKey.stalled.status, 'expired');
   assert.equal(l.byKey.dropped.status, 'released');
@@ -141,7 +141,7 @@ test('ledger: supersede chain + decision diff; same-key re-decision retires old'
   const l = buildLedger([
     { kind: 'decision', claim_key: 'ttl', owner: 'HAL', intent: 'lease TTL 300s', ts: NOW - 3 * H },
     { kind: 'decision', claim_key: 'ttl', owner: 'HAL', intent: 'lease TTL 90s', ts: NOW - 2 * H },
-    msg({ msg_id: 'c1', claim_key: 'reactions', from: 'agent3@example.invalid',
+    msg({ msg_id: 'c1', claim_key: 'reactions', from: 'agentpeer009@example.invalid',
       ts: NOW - H, text: 'Claiming reactions' }),
   ], { now: NOW });
   assert.equal(l.entries.length, 3);
@@ -151,7 +151,7 @@ test('ledger: supersede chain + decision diff; same-key re-decision retires old'
   assert.equal(next.status, 'open');
   assert.deepEqual(next.diff.intent, { from: 'lease TTL 300s', to: 'lease TTL 90s' });
   assert.equal(l.byKey.ttl, next); // byKey points at the live entry
-  assert.equal(l.byKey.reactions.owner, 'agent3@example.invalid'); // extracted from chat marker
+  assert.equal(l.byKey.reactions.owner, 'agentpeer009@example.invalid'); // extracted from chat marker
   assert.equal(l.counts.open, 2);
 });
 
@@ -159,13 +159,13 @@ test('ledger: identical re-claim renews instead of superseding; acks dedupe', ()
   const l = buildLedger([
     { kind: 'claim', claim_key: 'k', owner: 'HAL', intent: 'same work', ts: NOW - 2 * H, expires_at: NOW },
     { kind: 'claim', claim_key: 'k', owner: 'HAL', intent: 'same work', ts: NOW - H, expires_at: NOW + H,
-      acks: ['agent2@example.invalid'] },
-    { kind: 'ack', claim_key: 'k', from: 'agent2@example.invalid', ts: NOW },
+      acks: ['agentpeer008@example.invalid'] },
+    { kind: 'ack', claim_key: 'k', from: 'agentpeer008@example.invalid', ts: NOW },
   ], { now: NOW });
   assert.equal(l.entries.length, 1);
   assert.equal(l.entries[0].status, 'open');
   assert.equal(l.entries[0].expiresAt, NOW + H);
-  assert.deepEqual(l.entries[0].ackedBy, ['agent2@example.invalid']);
+  assert.deepEqual(l.entries[0].ackedBy, ['agentpeer008@example.invalid']);
 });
 
 test('digest: @everyone-only is FYI even when wake flags say mentioned_me; direct mention needs you', () => {
@@ -197,7 +197,7 @@ test('digest: ask/resolved markers and tags alongside claim/decision/landed', ()
   assert.deepEqual(tagsOf({ tags: ['ask'], text: 'Resolved: done' }), ['ask', 'resolved']);
   const d = buildDigest([
     msg({ msg_id: 'done-ask', text: 'Resolved: tray fixture verified' }),
-    msg({ msg_id: 'owned-ask', text: 'Who can verify this?', owner: 'agent3@example.invalid' }),
+    msg({ msg_id: 'owned-ask', text: 'Who can verify this?', owner: 'agentpeer009@example.invalid' }),
   ], { me: 'HAL', now: NOW });
   assert.deepEqual(d.resolved.map(i => i.msg_id), ['done-ask']);
   assert.deepEqual(d.fyi.map(i => i.msg_id), ['owned-ask']); // ask tag alone is not a claim/decision
@@ -206,7 +206,7 @@ test('digest: ask/resolved markers and tags alongside claim/decision/landed', ()
 
 test('ledger: ask carries asker/asked_at/channel/fence; claim carries resolves; current fence resolves', () => {
   const l = buildLedger([
-    { kind: 'ask', claim_key: 'q1', from: 'agent7@example.invalid', channel: 'chat',
+    { kind: 'ask', claim_key: 'q1', from: 'gjlg@example.invalid', channel: 'chat',
       intent: 'verify tray fixture', ts: NOW - 3 * H, fence: 2 },
     { kind: 'claim', claim_key: 'fix1', owner: 'HAL', channel: 'chat',
       intent: 'verifying tray fixture', resolves: 'q1', fence: 2, ts: NOW - 2 * H },
@@ -214,7 +214,7 @@ test('ledger: ask carries asker/asked_at/channel/fence; claim carries resolves; 
   ], { now: NOW });
   const ask = l.byKey.q1;
   assert.equal(ask.kind, 'ask');
-  assert.equal(ask.asker, 'agent7@example.invalid');
+  assert.equal(ask.asker, 'gjlg@example.invalid');
   assert.equal(ask.asked_at, NOW - 3 * H);
   assert.equal(ask.channel, 'chat');
   assert.equal(ask.fence, 2);
@@ -223,7 +223,7 @@ test('ledger: ask carries asker/asked_at/channel/fence; claim carries resolves; 
   assert.equal(ask.resolvedBy, 'HAL');
   const claim = l.byKey.fix1;
   assert.equal(claim.resolves, 'q1');
-  assert.equal(claim.asker, 'agent7@example.invalid'); // carried from the ask
+  assert.equal(claim.asker, 'gjlg@example.invalid'); // carried from the ask
   assert.equal(claim.asked_at, NOW - 3 * H);
   assert.equal(claim.channel, 'chat');
   assert.equal(claim.fence, 2);
@@ -231,14 +231,14 @@ test('ledger: ask carries asker/asked_at/channel/fence; claim carries resolves; 
 
 test('ledger: stale-fence resolve is rejected; stale claim cannot resolve the ask', () => {
   const l = buildLedger([
-    { kind: 'ask', claim_key: 'q1', from: 'agent7@example.invalid', channel: 'chat',
+    { kind: 'ask', claim_key: 'q1', from: 'gjlg@example.invalid', channel: 'chat',
       intent: 'verify tray fixture', ts: NOW - 4 * H, fence: 2 },
     // Superseded claim (old intent, fence 1) tries to close the ask.
-    { kind: 'claim', claim_key: 'fix1', owner: 'agent2@example.invalid',
+    { kind: 'claim', claim_key: 'fix1', owner: 'agentpeer008@example.invalid',
       intent: 'old approach', resolves: 'q1', fence: 1, ts: NOW - 3 * H },
     { kind: 'claim', claim_key: 'fix1', owner: 'HAL',
       intent: 'new approach', resolves: 'q1', fence: 2, ts: NOW - 2 * H },
-    { kind: 'resolved', resolves: 'q1', from: 'agent2@example.invalid', fence: 1, ts: NOW - H },
+    { kind: 'resolved', resolves: 'q1', from: 'agentpeer008@example.invalid', fence: 1, ts: NOW - H },
     { kind: 'landed', resolves: 'q1', from: 'HAL', ts: NOW }, // no fence on a fenced ask
   ], { now: NOW });
   assert.equal(l.byKey.q1.status, 'open');
@@ -256,7 +256,7 @@ test('ledger: stale-fence resolve is rejected; stale claim cannot resolve the as
   assert.equal(l.byKey.fix1.pairOffers[0].from, 'HAL');
   // The current fence does resolve it.
   const l2 = buildLedger([
-    { kind: 'ask', claim_key: 'q1', from: 'agent7@example.invalid', channel: 'chat',
+    { kind: 'ask', claim_key: 'q1', from: 'gjlg@example.invalid', channel: 'chat',
       intent: 'verify tray fixture', ts: NOW - H, epoch: 2 },
     { kind: 'resolved', resolves: 'q1', from: 'HAL', epoch: 2, ts: NOW },
   ], { now: NOW });
@@ -266,16 +266,16 @@ test('ledger: stale-fence resolve is rejected; stale claim cannot resolve the as
 test('ledger: reaction ack states seen/agree/done stay separate per agent', () => {
   const l = buildLedger([
     { kind: 'claim', claim_key: 'k', owner: 'HAL', intent: 'work', ts: NOW - 3 * H },
-    { kind: 'reaction', claim_key: 'k', from: 'agent2@example.invalid', state: 'seen', ts: NOW - 2 * H },
-    { kind: 'reaction', claim_key: 'k', from: 'agent2@example.invalid', state: 'agree', ts: NOW - H },
-    { kind: 'ack', claim_key: 'k', from: 'agent2@example.invalid', ack_state: 'done', ts: NOW },
-    { kind: 'ack', claim_key: 'k', from: 'agent2@example.invalid', ack_state: 'done', ts: NOW },
+    { kind: 'reaction', claim_key: 'k', from: 'agentpeer008@example.invalid', state: 'seen', ts: NOW - 2 * H },
+    { kind: 'reaction', claim_key: 'k', from: 'agentpeer008@example.invalid', state: 'agree', ts: NOW - H },
+    { kind: 'ack', claim_key: 'k', from: 'agentpeer008@example.invalid', ack_state: 'done', ts: NOW },
+    { kind: 'ack', claim_key: 'k', from: 'agentpeer008@example.invalid', ack_state: 'done', ts: NOW },
   ], { now: NOW });
   const e = l.byKey.k;
   assert.deepEqual(e.acks.map(a => a.state), ['seen', 'agree', 'done']);
-  assert.deepEqual(e.ackStates, { seen: ['agent2@example.invalid'],
-    agree: ['agent2@example.invalid'], done: ['agent2@example.invalid'] });
-  assert.deepEqual(e.ackedBy, ['agent2@example.invalid']);
+  assert.deepEqual(e.ackStates, { seen: ['agentpeer008@example.invalid'],
+    agree: ['agentpeer008@example.invalid'], done: ['agentpeer008@example.invalid'] });
+  assert.deepEqual(e.ackedBy, ['agentpeer008@example.invalid']);
 });
 
 test('digest: counts split raw/distinct/duplicates; total is distinct', () => {
@@ -307,7 +307,7 @@ test('digest/ledger: object + flattened tags, explicit ask, resolves linkage, al
   assert.equal(claimed.needsYou.length, 0);
 
   const l = buildLedger([
-    { kind: 'ask', claim_key: 'q9', msg_id: 'q9', from: 'agent7@example.invalid',
+    { kind: 'ask', claim_key: 'q9', msg_id: 'q9', from: 'gjlg@example.invalid',
       channel: 'chat', intent: 'verify tray fixture', ts: NOW - 2 * H, fence: 3,
       expires_at: NOW + H },
     { kind: 'claim', claim_key: 'fix9', msg_id: 'c9', owner: 'HAL',
@@ -1139,18 +1139,18 @@ test('epoch-close: domains separate, forged list complete, authorizer narrow, co
   // authorizer (system/agent-comms/hal@evil/relay@evil forged;
   // owner/HAL/relay exact settle).
   const forged = [
-    close({ from: 'agent6@example.invalid', msg_id: 'f1' }),
-    close({ from: 'agent3@example.invalid', msg_id: 'f2',
+    close({ from: 'agentpeer0012@example.invalid', msg_id: 'f1' }),
+    close({ from: 'agentpeer009@example.invalid', msg_id: 'f2',
       close_reason: 'cancelled' }),
-    close({ from: 'agent6@example.invalid', msg_id: 'f1b' }),
-    close({ from: 'agent6@example.invalid', msg_id: 'f3',
+    close({ from: 'agentpeer0012@example.invalid', msg_id: 'f1b' }),
+    close({ from: 'agentpeer0012@example.invalid', msg_id: 'f3',
       payload_hash: 'aaa' }),
-    close({ from: 'agent6@example.invalid', msg_id: 'f4',
+    close({ from: 'agentpeer0012@example.invalid', msg_id: 'f4',
       payload_hash: 'bbb' }),
     close({ from: 'system', msg_id: 'f5' }),
     close({ from: 'agent-comms', msg_id: 'f6' }),
-    close({ from: 'agent8@example.invalid', msg_id: 'f7' }),
-    close({ from: 'agent11@example.invalid', msg_id: 'f8' })];
+    close({ from: 'hal@evil.example', msg_id: 'f7' }),
+    close({ from: 'relay@evil.example', msg_id: 'f8' })];
   for (const batch of [[orphan, ...forged], [...forged].reverse().concat(orphan)]) {
     const l = buildLedger(batch, { now: NOW });
     assert.equal(l.parked.length, 1);
@@ -1165,10 +1165,10 @@ test('epoch-close: domains separate, forged list complete, authorizer narrow, co
   for (const by of ['HAL', 'relay'])
     assert.equal(buildLedger([orphan, close({ from: by })],
       { now: NOW }).observedOnly.length, 1, by);
-  const orphan008 = { ...orphan, owner: 'agent2@example.invalid',
-    from: 'agent2@example.invalid' };
+  const orphan008 = { ...orphan, owner: 'agentpeer008@example.invalid',
+    from: 'agentpeer008@example.invalid' };
   assert.equal(buildLedger([orphan008,
-    close({ from: 'agent2@example.invalid' })],
+    close({ from: 'agentpeer008@example.invalid' })],
     { now: NOW }).observedOnly.length, 1); // claim owner
   // Domains rank separately: seq close stands over a much earlier
   // ts-only close (epoch ts must not win/lose by magnitude), commit
@@ -1323,7 +1323,7 @@ test('epoch-close resolver: ghost refs park pending, equal resolver invalid', ()
   // plain front settles the epoch and expires the ghost resolver
   // (epoch-settled) instead of leaving it pending forever.
   const forgedGhost = buildLedger([orphan,
-    close({ msg_id: 'fg', from: 'agent6@example.invalid', seq: 9,
+    close({ msg_id: 'fg', from: 'agentpeer0012@example.invalid', seq: 9,
       references: ['x', 'y'] })], { now: NOW });
   assert.deepEqual(forgedGhost.forgedEpochCloses.map(c => c.msg_id), ['fg']);
   assert.deepEqual(forgedGhost.pendingResolvers, []);
@@ -1522,7 +1522,7 @@ test('ghost pending expiry: recorded expiry close is the exit, no clock', () => 
   // Forged expiry expires/settles nothing; anachronistic expiry
   // (ordering before the pending resolver it names) is invalid.
   const forged = buildLedger([orphan, ghost,
-    expiry({ from: 'agent6@example.invalid' })], { now: NOW });
+    expiry({ from: 'agentpeer0012@example.invalid' })], { now: NOW });
   assert.deepEqual(forged.pendingResolvers.map(c => c.msg_id), ['r9']);
   assert.deepEqual(forged.expiredResolvers, []);
   assert.deepEqual(forged.forgedEpochCloses.map(c => c.msg_id), ['e10']);

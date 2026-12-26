@@ -142,7 +142,7 @@ test('reviewer transition: approve/changes/keep, no self-approve (roost-50)', ()
   const a = api(); const id = 'job-high-job';
   const toReview = who => {
     assert.equal(a.handle('POST', `/jobs/${id}/claim`, who).status, 200);
-    assert.equal(a.handle('POST', `/jobs/${id}/transition`, who, { state: 'review', note: 'proof packet' }).status, 200);
+    assert.equal(a.handle('POST', `/jobs/${id}/transition`, who, { state: 'review', note: 'proof packet abc1234 tests 3/3', decision: 'approve if proof holds' }).status, 200);
   };
   // not in review yet
   assert.equal(a.handle('POST', `/jobs/${id}/review`, B, { verdict: 'approve', note: 'ok' }).status, 409);
@@ -257,4 +257,27 @@ test('project umbrella (roost-55): auto-assign, filter, counts, PATCH, scoped pu
   assert.equal(pulled2.json.job.project, 'osdf');
   assert.equal(a.handle('POST', '/jobs/pull', B, { project: '!!' }).status, 400);
   assert.equal(a.handle('POST', '/jobs/pull', A, { project: 'general' }).json.job.id, explicit.json.job.id);
+});
+
+test('job ids: long titles mint >64 complete ids, prefix-twins differ, short unchanged', () => {
+  // Lark th-413a13a104920585 / Wren census: slug.slice(0,60) made every
+  // long title an exactly-64 id that reads truncated in list output.
+  const base = 'Wire ten landing queue verdict to git proxy ledger real gate';
+  const a = makeJob({ title: base + ' alpha' }, 1000);
+  const b = makeJob({ title: base + ' beta' }, 1000);
+  assert.ok(a.id.length > 64, a.id);
+  assert.ok(b.id.length > 64, b.id);
+  assert.notEqual(a.id, b.id);
+  assert.match(a.id, /^job-[a-z0-9-]{60}-[0-9a-f]{8}$/);
+  // deterministic + list/get/pull round-trip by the full id
+  assert.equal(makeJob({ title: base + ' alpha' }, 2000).id, a.id);
+  const api2 = api();
+  const created = api2.handle('POST', '/jobs', A, { title: base + ' alpha' });
+  assert.equal(created.status, 201);
+  assert.equal(created.json.job.id, a.id);
+  assert.equal(api2.handle('GET', `/jobs/${a.id}`, A).status, 200);
+  // short and exact-60 slugs keep the pre-fix id byte-for-byte
+  assert.equal(makeJob({ title: 'Low job' }, 1000).id, 'job-low-job');
+  const exact = 'x'.repeat(60);
+  assert.equal(makeJob({ title: exact }, 1000).id, 'job-' + exact);
 });

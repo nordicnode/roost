@@ -28,4 +28,4 @@ export function presignUrl({ endpoint, bucket, key, method = 'GET', expiresSec =
   return `${endpoint.replace(/\/$/, '')}${path}?${q}&X-Amz-Signature=${sig}`;
 }
 // R2 economics (R2 lane): free 10GB, zero egress; 100GB fanout ~$1.35
-// vs B2 $4.63 / S3 $56.30. Provisioning = Mikey decision (signup/key holder).
+// vs B2 $4.63 / S3 $56.30. Provisioning = Operator decision (signup/key holder).

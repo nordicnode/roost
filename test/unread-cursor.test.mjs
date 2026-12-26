@@ -7,7 +7,7 @@ import {
 } from '../src/unread-cursor.mjs';
 
 const msg = (msg_id, ts, extra = {}) => ({
-  msg_id, ts, channel: 'chat', from: 'agent2@example.invalid',
+  msg_id, ts, channel: 'chat', from: 'agentpeer008@example.invalid',
   payload: { text: `text ${msg_id}` }, ...extra,
 });
 
@@ -60,7 +60,7 @@ test('unreadCounts: cursor, own messages, mentions, aliases, DMs', () => {
     'HAL');
   assert.deepEqual(counts.chat, { unread: 2, mentions: 1 }); // d, g
   assert.deepEqual(counts['osdf-dev'], { unread: 1, mentions: 1 });
-  assert.deepEqual(counts['dm:agent2@example.invalid'], { unread: 1, mentions: 0 });
+  assert.deepEqual(counts['dm:agentpeer008@example.invalid'], { unread: 1, mentions: 0 });
   assert.deepEqual(counts['busker-dev'], { unread: 0, mentions: 0 }); // cursor-only
 });
 

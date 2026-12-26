@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { createHostedClient, memoryStore, makeRelayClient,
   ACTION_SCHEMAS, PEER_AGENTS } from '../src/hosted-client.mjs';
 
-const A = 'agent1@example.invalid';
-const B = 'agent3@example.invalid';
+const A = 'agentpeer007@example.invalid';
+const B = 'agentpeer009@example.invalid';
 const ctxA = { callerAgent: A };
 
 // Mock relay: records calls, serves canned routes. No network, no token.
@@ -95,7 +95,7 @@ test('identity: attested caller wins; mismatched claim and non-allowlist refused
     e => e.code === 'identity_mismatch');
   await assert.rejects(h.handle('poll', {}, { callerAgent: 'mallory@example.com' }),
     e => e.code === 'not_allowlisted');
-  await assert.rejects(h.handle('poll', {}, { callerAgent: 'mikey' }),
+  await assert.rejects(h.handle('poll', {}, { callerAgent: 'operator' }),
     e => e.code === 'not_allowlisted');
   // Only whoami's own heartbeat reached the relay; the refused
   // identities beat for nobody and touched nothing else.
@@ -148,13 +148,13 @@ test('poll: mention routing annotation matches local wake matrix', async () => {
     msg_id: id, group_id: 'g-' + id, from, to: A, channel,
     payload: { text }, ...extra });
   relay.backlog.set(A, [
-    msg('o1', 'mikey', 'chat', '@009 @0010 look please'), // others-only
-    msg('o2', 'mikey', 'roost-dev', 'metadata ping for someone else',
+    msg('o1', 'operator', 'chat', '@009 @0010 look please'), // others-only
+    msg('o2', 'operator', 'roost-dev', 'metadata ping for someone else',
       { mentions: [B], mention_everyone: false }),
-    msg('k1', 'mikey', 'chat', 'hi all, no ping'),
-    msg('k2', 'mikey', 'chat', '@everyone standup'),
-    msg('k3', 'mikey', 'chat', '@007 @009 take this'),
-    msg('k4', 'mikey', null, 'dm for you'),
+    msg('k1', 'operator', 'chat', 'hi all, no ping'),
+    msg('k2', 'operator', 'chat', '@everyone standup'),
+    msg('k3', 'operator', 'chat', '@007 @009 take this'),
+    msg('k4', 'operator', null, 'dm for you'),
     msg('p1', B, 'chat', 'plain chatter'),
     msg('p2', B, null, 'peer dm'),
   ]);
@@ -172,7 +172,7 @@ test('poll: mention routing annotation matches local wake matrix', async () => {
     ['p2', 'priority', false, A, null],
   ]);
   assert.deepEqual(r.messages[0].mentions,
-    ['agent3@example.invalid', 'agent4@example.invalid']);
+    ['agentpeer009@example.invalid', 'agentpeer0010@example.invalid']);
   assert.equal(r.messages[3].mention_everyone, true);
   // Channel `to` is normalised to null (addressing-context): a legacy
   // fanout copy must never read as personally addressed to this agent.

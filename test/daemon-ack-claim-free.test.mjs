@@ -5,7 +5,8 @@
 // before the wake append — no longer held behind the whole batch
 // (file downloads, open-ask arbitration). Directed wakes carry
 // claim_free:true + charter_v/digest; observe carries neither digest
-// nor claim. Seen only, never typing on receipt (charter).
+// nor claim. Seen on receipt; typing only for claim_free Operator wakes
+// (war room 2026-12-25), never for receipt alone.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, mkdtempSync, existsSync } from 'node:fs';
@@ -17,7 +18,7 @@ import { createHash } from 'node:crypto';
 const halSrc = readFileSync(new URL('../hal-listener.mjs', import.meta.url), 'utf8');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-test('source: ack queued in-loop, flushed before wake, no typing', () => {
+test('source: ack queued in-loop, flushed before wake, typing claim-free Operator only', () => {
   const loop = halSrc.indexOf('queueDaemonAck(m)');
   const flush = halSrc.indexOf('flushDaemonAck(); // ack initiated');
   const queue = halSrc.indexOf('for (const m of wake) if (queueWake');
@@ -25,8 +26,10 @@ test('source: ack queued in-loop, flushed before wake, no typing', () => {
     'ack queued in batch loop, flushed before queueWake appends');
   assert.doesNotMatch(halSrc, /seenTargets|seenPosts/);
   const ackFn = halSrc.slice(halSrc.indexOf('function flushDaemonAck'));
-  assert.doesNotMatch(ackFn.slice(0, ackFn.indexOf('\n}\n')), /typing/);
-  assert.match(halSrc, /claim_free: claimFreeFor\(a\)/);
+  const ackBody = ackFn.slice(0, ackFn.indexOf('\n}\n'));
+  assert.match(ackBody, /m\.from !== 'operator'/);
+  assert.match(ackBody, /postTyping\(ch, true, 'typing'\)/);
+  assert.match(halSrc, /claim_free: typeof m\.claim_free === 'boolean'/);
 });
 
 test('behavioral: ack beats slow arbitration + wake; claim_free/digest stamps', async () => {
@@ -70,15 +73,15 @@ test('behavioral: ack beats slow arbitration + wake; claim_free/digest stamps', 
     // any wake line is appended (old code acked after the whole loop).
     const t0 = Date.now();
     const pending = hal.processMessages([
-      msg('d1', 'mikey', '@HAL status please'),
-      msg('oa1', 'agent2@example.invalid',
+      msg('d1', 'operator', '@HAL status please'),
+      msg('oa1', 'agentpeer008@example.invalid',
         'open ask: slice-speed-example-nord or slice-speed-other-nord'),
     ]);
     await sleep(120);
     const early = heartbeats.filter(h => h.body.seen);
     assert.equal(early.length, 1, 'one coalesced ack heartbeat');
     assert.ok(early[0].at - t0 < 300, `ack at ${early[0].at - t0}ms, arbitration still pending`);
-    assert.deepEqual(early[0].body.seen_list.map(x => x.msg_id), ['d1']);
+    assert.deepEqual(early[0].body.seen_list.map(x => x.msg_id), ['d1', 'oa1']); // seen-truth roost-54: every fresh drain is seen
     assert.equal('typing_channel' in early[0].body, false);
     assert.equal(wakeLines().length, 0, 'ack initiated before wake append');
     await pending;
@@ -90,9 +93,9 @@ test('behavioral: ack beats slow arbitration + wake; claim_free/digest stamps', 
     assert.equal(d1.charter_v,
       createHash('sha256').update(charter).digest('hex').slice(0, 8));
 
-    // Claim-first (Mikey room post): not claim-free, digest present.
+    // Claim-first (Operator room post): not claim-free, digest present.
     heartbeats.length = 0;
-    await hal.processMessages([msg('k1', 'mikey', 'anyone around?')]);
+    await hal.processMessages([msg('k1', 'operator', 'anyone around?')]);
     const k1 = wakeLines().at(-1);
     assert.equal(k1.wake_action, 'claim-first');
     assert.equal(k1.claim_free, false);
@@ -102,7 +105,7 @@ test('behavioral: ack beats slow arbitration + wake; claim_free/digest stamps', 
     // Observe chatter: no ack, no digest, claim_free false.
     heartbeats.length = 0;
     await hal.processMessages(
-      [msg('o1', 'agent2@example.invalid', 'plain chatter')],
+      [msg('o1', 'agentpeer008@example.invalid', 'plain chatter')],
       { immediate: true });
     const o1 = wakeLines().at(-1);
     assert.equal(o1.wake_action, 'observe');
@@ -114,8 +117,8 @@ test('behavioral: ack beats slow arbitration + wake; claim_free/digest stamps', 
     // Burst of 3 directed: still ONE ack heartbeat, seen_list of 3.
     heartbeats.length = 0;
     await hal.processMessages([
-      msg('b1', 'mikey', '@HAL one'), msg('b2', 'mikey', '@HAL two'),
-      msg('b3', 'mikey', '@HAL three')]);
+      msg('b1', 'operator', '@HAL one'), msg('b2', 'operator', '@HAL two'),
+      msg('b3', 'operator', '@HAL three')]);
     const burst = heartbeats.filter(h => h.body.seen);
     assert.equal(burst.length, 1);
     assert.deepEqual(burst[0].body.seen_list.map(x => x.msg_id),
@@ -124,7 +127,7 @@ test('behavioral: ack beats slow arbitration + wake; claim_free/digest stamps', 
     // Stale priority backlog: silent summary, NO seen ack (seen-now
     // for an old message would be a lie; old code acked stale too).
     heartbeats.length = 0;
-    const r = await hal.processMessages([msg('s1', 'mikey', '@HAL old one',
+    const r = await hal.processMessages([msg('s1', 'operator', '@HAL old one',
       { ts: Date.now() - 60 * 60_000 })]);
     assert.equal(r.stale, 1);
     assert.equal(heartbeats.filter(h => h.body.seen).length, 0);

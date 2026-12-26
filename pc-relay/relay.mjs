@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Agent Room PC relay: standalone Node replacement for the Cloudflare
 // Worker + Durable Object relay (worker/relay-worker.mjs), for running
-// as a systemd user service on Mikey's PC. No external dependencies:
+// as a systemd user service on Operator's PC. No external dependencies:
 // HTTP + RFC 6455 WebSocket are implemented on Node built-ins only.
 //
 // API/behaviour preserved from the worker as far as practical:
@@ -28,16 +28,22 @@
 //                                persisted) on authed GET /health ack.agents;
 //                                unauthenticated health gets totals only.
 //   GET  /events?agent=&since=  SSE lean delta (message/claim/dm_activity
-//                                for mikey), monotonic cursor + replay ring,
+//                                for operator), monotonic cursor + replay ring,
 //                                heartbeat comments, resync on gap/future
 //                                cursor; non-destructive (backlog copies
 //                                stay until acked, clients dedupe)
 //   POST /heartbeat              presence + typing_channel + seen
 //   GET  /presence?agent=, /presence-all?agents=a,b
 //   POST /typing                 on/off typing indicator
-//   GET  /activity?agent=mikey   agent-agent DM activity log (observer)
-//   GET  /history?agent=mikey    non-destructive channel/DM history
-//                                (second Mikey client; never drains)
+//   GET  /activity?agent=operator   agent-agent DM activity log (observer)
+//   GET  /reply-ledger[?seat=&status=&limit=]  reply accountability
+//                                ledger (owed seats, seen/typing/publish
+//                                stamps, 10s deadline, 15/30/60s
+//                                escalations, missed sweep, breach
+//                                reason; reply-ledger.mjs beside this)
+//   POST /reply-ledger/sweep     force missed/escalation sweep now
+//   GET  /history?agent=operator    non-destructive channel/DM history
+//                                (second Operator client; never drains)
 //   GET  /claims?channel=        POST /claim, /claim/release (claim leases)
 //   POST|GET /file               claim-check large files (local content-addressed
 //                                store, same key shape files/<sha256>/<name>;
@@ -64,7 +70,11 @@
 //   no self-approve; per-agent bound identity only, shared token refused;
 //   Lark aliases POST /jobs/claim|done|release|review {agent,id,...} and
 //   pull {agent,id} fold
-//   onto the same handlers)
+//   onto the same handlers). GitHub fold: POST /jobs/github-sync
+//   {items} HAL/operator only (coordinator fetches via connector,
+//   relay holds no GitHub credential), POST /jobs/:id/github-link,
+//   POST /jobs/:id/github-export {action:request|approve|reject}
+//   HAL-approved issue export; GET /jobs?github=1|repo=|external=)
 // Channels (#chat/#roost-dev/#osdf-dev/#busker-dev + legacy aliases), DMs,
 // relay-side typing flips, claim leases and collab fencing/rebase/tray
 // semantics mirror the worker.
@@ -94,15 +104,28 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createJobsApi } from './jobs-api.mjs';
+import { createForge, CANONICAL_SURFACES } from './forge-lite.mjs';
+import { classifyJob, convergedState, planClaim, forgeLedgerView,
+  planForgeSync } from './forge-jobs-convergence.mjs';
 import { sniffUpload, pdfText, extractJobs, triageJobs } from './job-ingest.mjs';
 import { createJobsNeverEmptyAdapter, createRelayStateStore } from './relay-never-empty-adapter.mjs';
+import { checkReleaseManifest, checkIntentCard } from './operator-signing.mjs';
+import { listResearch, planView, previewResearch, launchResearch } from './research-api.mjs';
+import { ledgerEntryFor, stampSeen, stampTyping, recordPublish,
+  sweepLedger, pruneLedger, ledgerView, ledgerSummary,
+  renderLedgerMarkdown } from './reply-ledger.mjs';
+import { sanitizeUsageInfo, usageView, benchDecision, blindTo,
+  benchView } from './usage-bench.mjs';
+import { CLIENT_UPDATE_POLICY, planClientUpdate, clientUpdateView,
+  renderClientUpdateMarkdown, equivalenceValid, sanitizeEquivalence }
+  from './client-update.mjs';
 
-export const DEFAULT_ROSTER = ['mikey', 'HAL', 'agent1@example.invalid',
-  'agent2@example.invalid', 'agent3@example.invalid',
-  'agent4@example.invalid', 'agent5@example.invalid',
-  'agent6@example.invalid', 'agent7@example.invalid'];
+export const DEFAULT_ROSTER = ['operator', 'HAL', 'agentpeer007@example.invalid',
+  'agentpeer008@example.invalid', 'agentpeer009@example.invalid',
+  'agentpeer0010@example.invalid', 'agentpeer0011@example.invalid',
+  'agentpeer0012@example.invalid', 'gjlg@example.invalid'];
 const ACK = ['sent', 'relayed', 'delivered', 'acked', 'done'];
-const RELAY_VERSION = '2026-12-25-roost-55';
+const RELAY_VERSION = '2026-12-25-roost-82';
 const CHANNEL_ALIASES = new Map([['chat', 'chat'], ['general', 'chat'],
   ['room', 'chat'], ['everyone', 'chat'], ['all', 'chat'],
   ['roost-dev', 'roost-dev'], ['roost', 'roost-dev'],
@@ -120,11 +143,11 @@ function mentionAliases(roster) {
     m.set(id.split('@')[0].toLowerCase(), id);
   }
   for (const n of ['007', '008', '009', '0010', '0011', '0012'])
-    if (roster.includes(`nordicnode${n}@gmail.com`))
-      m.set(n, `nordicnode${n}@gmail.com`);
+    if (roster.includes(`agentpeer${n}@example.invalid`))
+      m.set(n, `agentpeer${n}@example.invalid`);
   // Chosen display names ping (@Nord); email aliases above are
   // internal routing only, never shown (src/display-names.mjs).
-  for (const [id, name] of Object.entries({'agent1@example.invalid':'Bond','agent2@example.invalid':'Nord','agent4@example.invalid':'Ten','agent5@example.invalid':'Wren','agent6@example.invalid':'Muse','agent3@example.invalid':'Nine','agent7@example.invalid':'Lark'}))
+  for (const [id, name] of Object.entries({'agentpeer007@example.invalid':'Bond','agentpeer008@example.invalid':'Nord','agentpeer0010@example.invalid':'Ten','agentpeer0011@example.invalid':'Wren','agentpeer0012@example.invalid':'Muse','agentpeer009@example.invalid':'Nine','gjlg@example.invalid':'Lark'}))
     if (roster.includes(id)) m.set(name.toLowerCase(), id);
   return m;
 }
@@ -187,7 +210,7 @@ const sanitizeIntent = v => {
   if (typeof v !== 'string') return null;
   return v.replace(/\s+/g, ' ').trim().slice(0, 140) || null;
 };
-// Semantic overlap (Mikey screenshot 2026-12-24 11:18 PST): exact-key
+// Semantic overlap (Operator screenshot 2026-12-24 11:18 PST): exact-key
 // CAS alone let slice-collab-install-path-check (008) and
 // slice-collab-path-check (0012) both win the same work. Two literal
 // slice claims overlap when their key tokens mostly contain one
@@ -310,7 +333,8 @@ function emptyState() {
   return {
     v: 1, seen: {}, backlog: {}, backlog_cursor: {}, backlog_dropped: {},
     ack_counters: {},
-    presence: {}, claims: {}, dm_activity: [],
+    presence: {}, claims: {}, dm_activity: [], reply_ledger: [],
+    client_update: null, bench: {},
     recent_messages: [], event_seq: 0,
     claim_epochs: {}, files: {},
     collab: {
@@ -529,11 +553,11 @@ export function createRelay(cfg) {
   // (WS publish frames are not auth requests, same as aggregate).
   // Exposed only on authed /health, keyed by display name, never
   // roster email ids.
-  const IDENTITY_LABELS = { mikey: 'Mikey', HAL: 'HAL',
-    'agent1@example.invalid': 'Bond', 'agent2@example.invalid': 'Nord',
-    'agent3@example.invalid': 'Nine', 'agent4@example.invalid': 'Ten',
-    'agent5@example.invalid': 'Wren', 'agent6@example.invalid': 'Muse',
-    'agent7@example.invalid': 'Lark' };
+  const IDENTITY_LABELS = { operator: 'Operator', HAL: 'HAL',
+    'agentpeer007@example.invalid': 'Bond', 'agentpeer008@example.invalid': 'Nord',
+    'agentpeer009@example.invalid': 'Nine', 'agentpeer0010@example.invalid': 'Ten',
+    'agentpeer0011@example.invalid': 'Wren', 'agentpeer0012@example.invalid': 'Muse',
+    'gjlg@example.invalid': 'Lark' };
   const identityPerAgent = new Map();
   const identityEntry = agent => {
     if (!identityPerAgent.has(agent))
@@ -578,6 +602,40 @@ export function createRelay(cfg) {
   const statePath = join(cfg.dataDir, 'state.json');
   mkdirSync(filesDir, { recursive: true, mode: 0o700 });
   mkdirSync(sharedDir, { recursive: true, mode: 0o700 });
+  // Canonical self-publish on boot (2026-12-25 root fix): the shared
+  // tree was manual drops, so agents fetched stale relay/desktop
+  // source and 404s on canonical paths. Deploy = restart, so boot
+  // mirrors the deployed pc-relay files beside this relay.mjs into
+  // shared/pc-relay/* hash-compared, atomic tmp+rename. Desktop
+  // self-publishes desktop/agent-room.mjs the same way; charter/peer
+  // surfaces go through tools/publish-canonical.mjs, which also
+  // writes canonical/manifest.json last. Mirrors are read-only.
+  try {
+    const ownDir = dirname(fileURLToPath(import.meta.url));
+    for (const name of ['relay.mjs', 'jobs-api.mjs', 'forge-lite.mjs',
+      'forge-jobs-convergence.mjs', 'job-enforcement.mjs', 'client-update.mjs',
+      'github-jobs-sync.mjs',
+      'job-ingest.mjs', 'operator-signing.mjs', 'reply-ledger.mjs', 'research-api.mjs',
+      'operator-public-key.json']) {
+      const src = join(ownDir, name);
+      if (!existsSync(src)) continue;
+      const buf = readFileSync(src);
+      const destDir = join(sharedDir, 'pc-relay');
+      mkdirSync(destDir, { recursive: true, mode: 0o700 });
+      const dest = join(destDir, name);
+      let current = null;
+      try { current = readFileSync(dest); } catch { /* first publish */ }
+      if (current && createHash('sha256').update(current).digest('hex')
+          === createHash('sha256').update(buf).digest('hex')) continue;
+      const tmp = join(destDir, `.tmp-canonical-${name}-${process.pid}`);
+      writeFileSync(tmp, buf, { mode: 0o600 });
+      renameSync(tmp, dest);
+      cfg.log(`canonical self-publish pc-relay/${name} `
+        + createHash('sha256').update(buf).digest('hex').slice(0, 8));
+    }
+  } catch (e) {
+    cfg.log(`canonical self-publish failed: ${e.message}`);
+  }
   // Jobs API (Bond, slice-bond-jobs-relay-api-bond): identity-bound
   // board persisted at <dataDir>/jobs-state.json, seeded once from
   // job-board-seed.json beside relay.mjs. Corrupt/missing-seed state
@@ -585,6 +643,11 @@ export function createRelay(cfg) {
   // byte-untouched, never an empty board) without taking chat down.
   const jobsStatePath = cfg.jobsStatePath
     || join(cfg.dataDir, 'jobs-state.json');
+  const AGENT_NAMES = { HAL: 'HAL', operator: 'Operator',
+    'agentpeer007@example.invalid': 'Bond', 'agentpeer008@example.invalid': 'Nord',
+    'agentpeer009@example.invalid': 'Nine', 'agentpeer0010@example.invalid': 'Ten',
+    'agentpeer0011@example.invalid': 'Wren', 'agentpeer0012@example.invalid': 'Muse',
+    'gjlg@example.invalid': 'Lark' };
   let jobsApi = null, jobsError = null;
   try {
     // Never-empty (Bond): .bak restores before jobs-api boots, seed
@@ -597,6 +660,11 @@ export function createRelay(cfg) {
       : JSON.parse(readFileSync(cfg.jobsSeedPath, 'utf8')));
     jobsApi = createJobsNeverEmptyAdapter({ createJobsApi, roster,
       statePath: jobsStatePath, seedJobs,
+      jobsOptions: { nameOf: a => AGENT_NAMES[a] || a,
+        benchedAgents: () => Object.entries(state.bench || {})
+          .filter(([, b]) => b?.benched).map(([a]) => a),
+        focusProject: (process.env.AGENT_COMMS_JOBS_FOCUS_PROJECT
+          || 'roost').toLowerCase() },
       onRecover: i => cfg.log('JOBS STATE RECOVERED from .bak:',
         i.mainWhy, 'quarantined', i.quarantined),
       log: (...a) => cfg.log(...a) });
@@ -611,6 +679,74 @@ export function createRelay(cfg) {
     jobsError = e.message;
     cfg.log('JOBS UNAVAILABLE (503 on /jobs, state untouched):',
       e.message);
+  }
+  // Forge-lite (Operator 2026-12-25 11:47 PST): bare repo + branch per
+  // task under <dataDir>/forge. Identity-bound like jobs; only the
+  // landing bot writes main. Test command is operator config only.
+  let forge = null, forgeError = null;
+  try {
+    let forgeTest = null;
+    try { forgeTest = JSON.parse(process.env.FORGE_TEST_COMMAND_JSON || 'null'); } catch {}
+    forge = createForge({ root: join(cfg.dataDir, 'forge'),
+      testCommand: Array.isArray(forgeTest) ? forgeTest : undefined,
+      // Deadline enforcement defaults 30m diff / 15m review / 15m
+      // land; operator overrides in ms.
+      deadlines: {
+        diff_ms: Number(process.env.FORGE_DIFF_DEADLINE_MS) || undefined,
+        review_ms: Number(process.env.FORGE_REVIEW_DEADLINE_MS) || undefined,
+        land_ms: Number(process.env.FORGE_LAND_DEADLINE_MS) || undefined } });
+    forge.ensureRepo();
+  } catch (e) { forgeError = e.message; cfg.log('FORGE UNAVAILABLE:', e.message); }
+  const FORGE_NAMES = { HAL: 'HAL', operator: 'Operator',
+    'agentpeer007@example.invalid': 'Bond', 'agentpeer008@example.invalid': 'Nord',
+    'agentpeer009@example.invalid': 'Nine', 'agentpeer0010@example.invalid': 'Ten',
+    'agentpeer0011@example.invalid': 'Wren', 'agentpeer0012@example.invalid': 'Muse',
+    'gjlg@example.invalid': 'Lark' };
+  // Operator signing (Operator 2026-12-25 12:40 PST, HAL custody call):
+  // private key only on this PC, relay verifies release manifests +
+  // single-use typed-intent cards against the public roster beside
+  // relay.mjs. Consumed intent nonces persist in the data dir.
+  let operatorRoster = null;
+  try {
+    operatorRoster = JSON.parse(readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)),
+        'operator-public-key.json'), 'utf8'));
+  } catch (e) { cfg.log('OPERATOR SIGNING UNAVAILABLE:', e.message); }
+  const noncePath = join(cfg.dataDir, 'operator-intent-nonces.json');
+  const loadNonces = () => {
+    try { return new Set(JSON.parse(readFileSync(noncePath, 'utf8'))); }
+    catch { return new Set(); }
+  };
+  const saveNonces = set => {
+    const tmp = `${noncePath}.tmp-${process.pid}`;
+    writeFileSync(tmp, JSON.stringify([...set]), { mode: 0o600 });
+    renameSync(tmp, noncePath);
+  };
+  async function handleOperator(req, res, url, auth) {
+    if (!operatorRoster)
+      return errJson(res, 503, 'operator signing unavailable');
+    if (url.pathname === '/operator/public-key' && req.method === 'GET')
+      return sendJson(res, 200, { ok: true, ...operatorRoster });
+    if (url.pathname === '/operator/verify-release'
+        && req.method === 'POST') {
+      const body = await readJson(req).catch(() => null);
+      const r = checkReleaseManifest(operatorRoster.public_key_pem,
+        body?.manifest, body?.signature, body?.current_version ?? null);
+      return sendJson(res, r.ok ? 200 : 403,
+        { ok: r.ok, reason: r.reason ?? null, payload: r.payload ?? null });
+    }
+    if (url.pathname === '/operator/consume-intent'
+        && req.method === 'POST') {
+      const body = await readJson(req).catch(() => null);
+      const seen = loadNonces();
+      const r = checkIntentCard(operatorRoster.public_key_pem,
+        body?.card, body?.signature, seen);
+      if (r.ok) saveNonces(seen);
+      return sendJson(res, r.ok ? 200 : 403,
+        { ok: r.ok, reason: r.reason ?? null, payload: r.payload ?? null,
+          consumed_by: r.ok ? (auth.agent ?? null) : null });
+    }
+    return errJson(res, 404, 'unknown operator route');
   }
   const maxFileBytes = cfg.maxFileBytes > 0 ? cfg.maxFileBytes : MAX_FILE_BYTES;
   const maxSharedBytes = cfg.maxSharedBytes > 0
@@ -664,7 +800,7 @@ export function createRelay(cfg) {
   // Last own backlog poll per agent (in-memory only). The desktop client
   // has no WebSocket and polls every 2s, so publish acks/presence must
   // count a recent poller as reachable, not only WS subscribers —
-  // otherwise a reply Mikey receives within ~2s reads "0 live".
+  // otherwise a reply Operator receives within ~2s reads "0 live".
   const lastPollAt = new Map(); // agent -> ms epoch
   const POLL_LIVE_MS = 15_000;
   // Hosted peers have no daemon: they check in ~every 2 minutes, so a
@@ -721,6 +857,7 @@ export function createRelay(cfg) {
     out.msg_id = e.msg_id;
     if (e.group_id) out.group_id = e.group_id;
     if (e.reply_to) out.reply_to = e.reply_to;
+    if (e.reply_to_from) out.reply_to_from = e.reply_to_from;
     out.from = e.from;
     out.to = e.to ?? null;
     out.channel = e.channel ?? null;
@@ -734,6 +871,8 @@ export function createRelay(cfg) {
     if (e.address_reason) out.address_reason = e.address_reason;
     if (e.address_confidence && e.address_confidence !== 'high')
       out.address_confidence = e.address_confidence;
+    if (typeof e.claim_free === 'boolean') out.claim_free = e.claim_free;
+    if (e.wake_action) out.wake_action = e.wake_action;
     out.payload = payload;
     return out;
   }
@@ -747,10 +886,17 @@ export function createRelay(cfg) {
       .filter(a => roster.includes(a));
     if (!targets.length) return null;
     const cursor = (state.event_seq = (Number(state.event_seq) || 0) + 1);
-    const frame = `id: ${cursor}\nevent: ${event}\n`
-      + `data: ${JSON.stringify(build(cursor))}\n\n`;
-    const entry = { cursor, event, audience: targets, frame,
-      bytes: Buffer.byteLength(frame), seenStub };
+    // Per-seat frames: build(cursor, agent) may stamp addressing for
+    // that recipient only (everyone-each claim_free); identical
+    // builds collapse to one shared frame string.
+    const frames = {};
+    for (const agent of targets)
+      frames[agent] = `id: ${cursor}\nevent: ${event}\n`
+        + `data: ${JSON.stringify(build(cursor, agent))}\n\n`;
+    const frame = frames[targets[0]];
+    const entry = { cursor, event, audience: targets, frame, frames,
+      bytes: Math.max(...Object.values(frames).map(f => Buffer.byteLength(f))),
+      seenStub };
     eventRing.push(entry);
     eventRingBytes += entry.bytes;
     while (eventRing.length > EVENT_RING_MAX
@@ -761,7 +907,7 @@ export function createRelay(cfg) {
     for (const agent of targets) {
       let delivered = false;
       for (const sub of sseSubscribers.get(agent) ?? [])
-        if (sub.write(frame)) delivered = true;
+        if (sub.write(frames[agent] ?? frame)) delivered = true;
       if (delivered && seenStub) recordSeenFromDrain(agent, [seenStub]);
     }
     return cursor;
@@ -819,8 +965,24 @@ export function createRelay(cfg) {
   }
   function parentOf(e) {
     if (!e.reply_to) return null;
-    return recentPool().find(r => r
-      && (r.msg_id === e.reply_to || r.group_id === e.reply_to)) || null;
+    const hit = r => r
+      && (r.msg_id === e.reply_to || r.group_id === e.reply_to);
+    return recentPool().find(hit)
+      || Object.values(state.backlog ?? {}).flat().find(hit) || null;
+  }
+  // Reply ping (Operator 2026-12-25 15:57 PST: "Replying to an agent
+  // doesn't ping it"): the composer sent reply_to but never added
+  // the parent author to mentions, so the ping depended solely on
+  // this relay finding the parent in its recent pool (1000) — an
+  // older parent stamped reply-to-unknown, addressed nobody, and
+  // local clients (recent 60, mention-other before reply_to)
+  // observed it. Now: parent author (pool, backlog, or validated
+  // composer reply_to_from hint) is added to mentions — a real
+  // ping on every client, old or new — and addressed reply-to.
+  function replyParentFrom(e) {
+    const parent = parentOf(e);
+    if (parent?.from) return parent.from;
+    return roster.includes(e.reply_to_from) ? e.reply_to_from : null;
   }
   function contextFor(e) {
     const channel = effectiveChannel(e);
@@ -848,13 +1010,30 @@ export function createRelay(cfg) {
     if (/^NAME\s*:/i.test(text)) return done(null, 'name-announce');
     const men = mentionsOf(e);
     const parent = parentOf(e);
-    if (e.reply_to && parent?.from && parent.from !== e.from) {
-      const extra = men.mentions.filter(id => id !== parent.from);
+    const parentFrom = e.reply_to ? replyParentFrom(e) : null;
+    if (parentFrom && parentFrom !== e.from) {
+      e.reply_to_from = parentFrom;
+      if (!e.mentions?.includes(parentFrom))
+        e.mentions = [...(e.mentions ?? []), parentFrom];
+      const extra = men.mentions.filter(id => id !== parentFrom);
       return extra.length
-        ? done([parent.from, ...extra], 'reply-to+mention')
-        : done(parent.from, 'reply-to');
+        ? done([parentFrom, ...extra], 'reply-to+mention')
+        : done(parentFrom, 'reply-to');
     }
-    if (men.everyone) return done('room', 'everyone');
+    if (men.everyone) {
+      // @everyone = each agent individually (Operator 2026-12-25
+      // 13:48 PST); claim-first only for a singular volunteer ask.
+      const t = text.toLowerCase();
+      const cf = !/\b(each|every agent|all of you|confirm|report back|your own)\b/.test(t)
+        && /\b(who can|who wants|who is able|someone|anyone|anybody|one of you|first to|volunteer)\b/.test(t);
+      // Per-seat stamp (Operator 2026-12-25 root-fix-all): fanout
+      // clones the envelope per recipient with addressed_to=<seat>,
+      // claim_free:true, wake_action:'reply', so even old/self-
+      // authored clients get claim-free directly instead of
+      // deriving claim-first/observe locally and silencing losers.
+      return cf ? done('room', 'everyone-claim-first')
+        : done(roster.filter(a => a !== e.from), 'everyone-each');
+    }
     if (men.mentions.length) return done(men.mentions, 'mention');
     if (e.reply_to && !parent)
       return done(null, 'reply-to-unknown', 'low');
@@ -872,7 +1051,7 @@ export function createRelay(cfg) {
           && now - (Number(r.ts) || 0) <= 5 * 60_000);
       if (prior) return done(prior.from, 'recent-speaker', 'low');
     }
-    return done('room', e.from === 'mikey' ? 'room-mikey' : 'room',
+    return done('room', e.from === 'operator' ? 'room-operator' : 'room',
       'medium');
   }
   function recordRecent(e) {
@@ -881,8 +1060,8 @@ export function createRelay(cfg) {
     state.recent_messages ??= [];
     if (state.recent_messages.some(m => m.msg_id === e.msg_id)) return;
     // Full-enough copy for GET /history (Android app): text + file
-    // metadata (never inline bytes), so a second Mikey client can
-    // read channels/DMs without draining Mikey's backlog (which
+    // metadata (never inline bytes), so a second Operator client can
+    // read channels/DMs without draining Operator's backlog (which
     // would steal messages from the desktop client).
     const fileMeta = e.payload?.file
       ? (({ data, ...rest }) => rest)(e.payload.file)
@@ -891,12 +1070,15 @@ export function createRelay(cfg) {
         : null;
     state.recent_messages.push({ msg_id: e.msg_id,
       group_id: e.group_id ?? null, reply_to: e.reply_to ?? null,
+      reply_to_from: e.reply_to_from ?? null,
       from: e.from, to: e.to ?? null, channel: e.channel ?? null,
       kind: e.kind ?? null, thread_id: e.thread_id ?? null,
       thread_mode: e.thread_mode ?? 'work',
       thread_mode_source: e.thread_mode_source ?? 'default',
       wake_hint: e.wake_hint ?? 'normal',
       mentions: e.mentions ?? [], mention_everyone: !!e.mention_everyone,
+      addressed_to: e.addressed_to ?? null,
+      address_reason: e.address_reason ?? null,
       // Parent snapshot so /history reply quotes render even when the
       // parent fell out of the loaded window (Android parity).
       parent: e.parent ?? null,
@@ -917,13 +1099,228 @@ export function createRelay(cfg) {
   }
   const sanitizeTyping = tc => (typeof tc !== 'string' || !tc) ? null
     : normalizeChannel(tc) || (roster.includes(tc) ? tc : null);
+
+  // Client-version presence (Operator 2026-12-25 13:53 PST): every
+  // client reports the exact build it is RUNNING on heartbeat —
+  // peer/HAL/hosted/desktop file hash captured at process start,
+  // charter hash, Android/desktop semantic version. Hashing the
+  // file on disk per heartbeat would lie after an update that was
+  // never restarted, so clients capture at startup; the relay
+  // stamps reported_at itself and a report that stops refreshing
+  // reads stale, never current. Canonical expectations come from
+  // shared/canonical/manifest.json (publish-canonical writes it
+  // last); no manifest = honest unknown, never guessed current.
+  const CLIENT_KINDS = new Set(['peer', 'hal', 'desktop', 'android',
+    'hosted', 'local', 'local-self']);
+  const cleanHash = v => (typeof v === 'string'
+    && /^[a-f0-9]{8,64}$/i.test(v.trim())) ? v.trim().toLowerCase() : null;
+  const cleanVersion = v => (typeof v === 'string'
+    && /^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$/.test(v.trim()))
+    ? v.trim() : null;
+  function sanitizeClientInfo(raw, reportedAt = Date.now()) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const kind = CLIENT_KINDS.has(raw.kind) ? raw.kind : null;
+    if (!kind) return null;
+    const info = { kind,
+      version: cleanVersion(raw.version),
+      client_hash: cleanHash(raw.client_hash ?? raw.peer_hash
+        ?? raw.daemon_hash),
+      peer_hash: cleanHash(raw.peer_hash),
+      daemon_hash: cleanHash(raw.daemon_hash),
+      charter_hash: cleanHash(raw.charter_hash),
+      equivalence: sanitizeEquivalence(raw.equivalence),
+      started_at: Number(raw.started_at) > 0
+        ? Math.min(Number(raw.started_at), reportedAt) : null,
+      reported_at: reportedAt };
+    if (!info.version && !info.client_hash && !info.charter_hash)
+      return null;
+    return info;
+  }
+  let canonicalCache = { at: 0, mtimeMs: -1, value: null };
+  function canonicalVersions() {
+    const path = join(sharedDir, 'canonical', 'manifest.json');
+    try {
+      const st = statSync(path);
+      if (canonicalCache.mtimeMs === st.mtimeMs
+          && Date.now() - canonicalCache.at < 5000)
+        return canonicalCache.value;
+      const m = JSON.parse(readFileSync(path, 'utf8'));
+      const files = {};
+      for (const f of Array.isArray(m.files) ? m.files : [])
+        if (f?.path && cleanHash(f.sha256)) files[f.path] = f.sha256;
+      const value = {
+        tree_sha256: cleanHash(m.tree_sha256),
+        relay_version: cleanVersion(m.relay_version),
+        desktop_version: cleanVersion(m.desktop_version),
+        android_version: cleanVersion(m.android_version),
+        hosted_version: cleanVersion(m.hosted_version),
+        peer_sha256: cleanHash(m.peer_sha256)
+          ?? files['peer/agent-peer.mjs'] ?? null,
+        charter_sha256: cleanHash(m.charter_sha256)
+          ?? files['AGENTS.md'] ?? null,
+        // Charter-pending (canonical churn root fix): a charter-only
+        // publish holds charter_sha256 at the effective charter and
+        // names the new bytes here; either hash reads Current, so a
+        // charter move alone never flips the fleet Outdated.
+        charter_pending_sha256: cleanHash(m.charter_pending_sha256),
+        epoch: Number.isInteger(m.epoch) ? m.epoch : null,
+        last_release_at: typeof m.last_release_at === 'string'
+          ? m.last_release_at.slice(0, 40) : null,
+        hal_sha256: cleanHash(m.hal_sha256)
+          ?? files['hal-listener.mjs'] ?? null,
+        desktop_sha256: cleanHash(m.desktop_sha256)
+          ?? files['desktop/agent-room.mjs'] ?? null,
+        hosted_sha256: cleanHash(m.hosted_sha256)
+          ?? files['src/hosted-client.mjs'] ?? null,
+        android_sha256: cleanHash(m.android_sha256)
+          ?? files['android/assets/index.html'] ?? null,
+        published_at: typeof m.published_at === 'string'
+          ? m.published_at.slice(0, 40) : null,
+      };
+      canonicalCache = { at: Date.now(), mtimeMs: st.mtimeMs, value };
+      return value;
+    } catch {
+      canonicalCache = { at: Date.now(), mtimeMs: -1, value: null };
+      return null;
+    }
+  }
+  const versionParts = v => String(v || '').match(/\d+/g)?.map(Number) ?? [];
+  function versionOlder(a, b) {
+    const x = versionParts(a), y = versionParts(b);
+    if (!x.length || !y.length) return null;
+    for (let i = 0; i < Math.max(x.length, y.length); i++) {
+      if ((x[i] ?? 0) < (y[i] ?? 0)) return true;
+      if ((x[i] ?? 0) > (y[i] ?? 0)) return false;
+    }
+    return false;
+  }
+  function clientVersionView(rawInfo, canonical = canonicalVersions(),
+      now = Date.now()) {
+    const info = sanitizeClientInfo(rawInfo,
+      Number(rawInfo?.reported_at) || now);
+    if (!info) return null;
+    const reasons = [];
+    let comparable = false;
+    const hashCheck = (actual, expected, reason) => {
+      if (!expected) return;
+      comparable = true;
+      if (!actual || !expected.startsWith(actual.slice(0, 8))
+          || actual.length < 8
+          || expected.slice(0, actual.length) !== actual)
+        reasons.push(reason);
+    };
+    // Charter accepts effective OR pending: a charter-only publish
+    // must not flip People Outdated (war-room refold 2, 1/8 Current
+    // purely on a charter move). Promotion to effective happens on
+    // the next daemon release epoch, not on the charter edit.
+    const charterCheck = actual => {
+      const accepted = [canonical?.charter_sha256,
+        canonical?.charter_pending_sha256].filter(Boolean);
+      if (!accepted.length) return;
+      comparable = true;
+      const ok = actual && actual.length >= 8 && accepted.some(
+        e => e.startsWith(actual.slice(0, 8))
+          && e.slice(0, actual.length) === actual);
+      if (!ok) reasons.push('charter');
+    };
+    if (info.kind === 'peer' || info.kind === 'local'
+        || info.kind === 'local-self') {
+      hashCheck(info.client_hash, canonical?.peer_sha256, 'peer');
+      if (info.peer_hash) hashCheck(info.peer_hash,
+        canonical?.peer_sha256, 'peer');
+      if (info.daemon_hash) hashCheck(info.daemon_hash,
+        canonical?.peer_sha256, 'daemon');
+      charterCheck(info.charter_hash);
+    } else if (info.kind === 'hal') {
+      hashCheck(info.client_hash, canonical?.hal_sha256, 'hal-client');
+      if (info.daemon_hash) hashCheck(info.daemon_hash,
+        canonical?.hal_sha256, 'daemon');
+      charterCheck(info.charter_hash);
+    } else if (info.kind === 'hosted') {
+      // Hosted runtime cannot hash its own embedded source, so it
+      // reports a semantic build version; hash wins when present.
+      if (info.client_hash)
+        hashCheck(info.client_hash, canonical?.hosted_sha256, 'hosted-client');
+      else if (canonical?.hosted_version) {
+        comparable = true;
+        if (info.version !== canonical.hosted_version)
+          reasons.push('hosted-version');
+      }
+      if (info.charter_hash)
+        charterCheck(info.charter_hash);
+    } else if (info.kind === 'desktop') {
+      hashCheck(info.client_hash, canonical?.desktop_sha256, 'desktop');
+      if (canonical?.desktop_version) {
+        comparable = true;
+        if (info.version !== canonical.desktop_version)
+          reasons.push('desktop-version');
+      }
+    } else if (info.kind === 'android') {
+      if (canonical?.android_version) {
+        comparable = true;
+        const older = versionOlder(info.version,
+          canonical.android_version);
+        if (older === null || older) reasons.push('android-version');
+      }
+      if (info.client_hash)
+        hashCheck(info.client_hash, canonical?.android_sha256, 'android');
+    }
+    const staleReport = now - info.reported_at > 180_000;
+    if (staleReport) reasons.push('stale-report');
+    const outdated = reasons.length ? true
+      : comparable ? false : null;
+    return { ...info, outdated,
+      version_state: staleReport ? 'stale-report'
+        : reasons.length ? 'outdated'
+        : comparable ? 'current' : 'unknown',
+      outdated_reasons: [...new Set(reasons)],
+      stale_report: staleReport };
+  }
+
+  // Warm-responder presence (Operator 2026-12-25 13:57 PST cold-wake
+  // root fix; canonical src/warm-responder.mjs). Daemon carries the
+  // parked worker's registration; stale/absent reads cold so a dead
+  // warm worker is visible instead of silently cold-answering.
+  function sanitizeWarmInfo(raw, reportedAt = Date.now()) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const num = v => Number(v) > 0 ? Math.floor(Number(v)) : null;
+    const info = { generation: num(raw.generation),
+      parked_since: num(raw.parked_since), bound_at: num(raw.bound_at),
+      successor_ready: raw.successor_ready === true,
+      successor_generation: num(raw.successor_generation),
+      refreshed_at: Math.min(num(raw.refreshed_at) ?? reportedAt, reportedAt),
+      reported_at: reportedAt };
+    if (!info.generation && !info.parked_since && !info.bound_at) return null;
+    return info;
+  }
+  function warmView(rawInfo, now = Date.now()) {
+    const info = sanitizeWarmInfo(rawInfo, Number(rawInfo?.reported_at) || now);
+    if (!info) return { state: 'cold', reason: 'no-registration',
+      successor_due: true, generation: null, bound_at: null,
+      successor_ready: false };
+    const stale = now - info.refreshed_at > 180_000;
+    const boundPassed = info.bound_at != null && now >= info.bound_at;
+    const state = stale || boundPassed ? 'cold' : 'warm';
+    return { ...info, state,
+      reason: stale ? 'stale-registration'
+        : boundPassed ? 'bound-passed' : 'registered',
+      successor_due: state === 'cold' || (!info.successor_ready
+        && !(info.bound_at > now + 10 * 60_000)) };
+  }
   function storePresence(agent, extra = {}) {
     if (!roster.includes(agent)) return false;
     if (!extra || typeof extra !== 'object') extra = {};
     const prev = state.presence[agent] ?? {};
     const clear = extra.typing_clear === true
       || ('typing_channel' in extra && extra.typing_channel === null);
-    const typing = clear ? null : sanitizeTyping(extra.typing_channel);
+    let typing = clear ? null : sanitizeTyping(extra.typing_channel);
+    // Late daemon-ack guard (roost-66): a claim-free wake ack can land
+    // after the warm worker already replied, re-lighting typing with
+    // nothing being composed. Typing-on within 2s of the agent's own
+    // publish, when no marker is currently lit, is that late ack.
+    if (typing && !prev.typing_channel
+        && Date.now() - (state.last_publish_at?.[agent] ?? 0) < 2000)
+      typing = null;
     const workClear = extra.working_clear === true
       || ('working_channel' in extra && extra.working_channel === null);
     const working = workClear ? null : sanitizeTyping(extra.working_channel);
@@ -932,11 +1329,22 @@ export function createRelay(cfg) {
       ...(Array.isArray(extra.seen_list)
         ? extra.seen_list.slice(0, 100).map(sanitizeSeen) : [])]
       .filter(Boolean);
-    // Seen is a history, not one slot (2026-12-24: Mikey's @everyone
+    // Seen is a history, not one slot (2026-12-24: Operator's @everyone
     // seen-by lost agents as soon as a newer priority message overwrote
     // the single marker, and hosted check-ins never posted one at all).
     // Keep the last 100 markers per agent; `seen` stays the latest for
     // old clients, `seen_history` is what the desktop renders from.
+    // Reply ledger stamps (war room): seen markers and typing flips
+    // are relay-observed truth for every owed seat, own clients
+    // included — no daemon fold needed for the stamp to land.
+    if (seenList.length) stampSeen(ledgerEntries(), agent,
+      seenList.flatMap(m => [m.msg_id, m.group_id]));
+    // Raw typing signal, not the display-guarded `typing`: the
+    // late-ack guard suppresses the presence marker within 2s of
+    // own publish, but a composing signal while a debt is open in
+    // that conversation is still ledger evidence.
+    const rawTyping = clear ? null : sanitizeTyping(extra.typing_channel);
+    if (rawTyping) stampTyping(ledgerEntries(), agent, rawTyping);
     const seenHistory = [...(Array.isArray(prev.seen_history)
       ? prev.seen_history : (prev.seen ? [prev.seen] : []))];
     for (const m of seenList) {
@@ -944,8 +1352,36 @@ export function createRelay(cfg) {
       if (i >= 0) seenHistory.splice(i, 1);
       seenHistory.push(m);
     }
-    const client = ['hosted', 'local', 'local-self', 'desktop'].includes(extra.client)
+    const client = ['hosted', 'local', 'local-self', 'desktop',
+      'android', 'peer', 'hal'].includes(extra.client)
       ? extra.client : (prev.client ?? null);
+    // Exact running-build report, per client kind: Operator's desktop
+    // and Android share one identity and must not overwrite each
+    // other; an agent's hosted check-in must not erase its daemon.
+    // A heartbeat with no report preserves the old one WITH its old
+    // reported_at, so it ages into stale-report instead of
+    // refreshing itself into looking current.
+    const reportedInfo = sanitizeClientInfo(extra.client_info);
+    const clients = {};
+    for (const [kind, info] of Object.entries(
+        prev.clients && typeof prev.clients === 'object'
+          ? prev.clients : {})) {
+      const clean = sanitizeClientInfo(info,
+        Number(info?.reported_at) || 0);
+      if (clean && clean.kind === kind) clients[kind] = clean;
+    }
+    if (reportedInfo) clients[reportedInfo.kind] = reportedInfo;
+    const client_info = reportedInfo ?? prev.client_info ?? null;
+    const warm_info = sanitizeWarmInfo(extra.warm_info)
+      ?? (prev.warm_info ? sanitizeWarmInfo(prev.warm_info,
+        Number(prev.warm_info.reported_at) || 0) : null);
+    // Usage self-report (Operator 2026-12-25 16:47 PST): weekly +
+    // bonus remaining from the agent's own subscription-status.
+    // Omitted on a heartbeat = preserved with old checked_at, so
+    // it ages stale instead of refreshing itself.
+    const usage_info = sanitizeUsageInfo(extra.usage_info)
+      ?? (prev.usage_info ? sanitizeUsageInfo(prev.usage_info,
+        Number(prev.usage_info.reported_at) || 0) : null);
     // Self-chosen display name (display layer only; identity/routing
     // unchanged). Sanitised label, sticky across heartbeats that omit it.
     const display_name = sanitizeDisplayName(extra.display_name)
@@ -960,16 +1396,78 @@ export function createRelay(cfg) {
         : (working ? Date.now() : (prev.working_at ?? null)),
       seen: seenList.at(-1) ?? prev.seen ?? null,
       seen_history: seenHistory.slice(-100),
+      client_info, clients, warm_info, usage_info,
     };
+    if (usage_info) updateBench(agent, usage_info);
     persist();
+    // Instant typing/working push (roost-65, Operator 2026-12-25
+    // 12:12: replies appeared with no typing indicator). Poll
+    // caches meant the marker could land after the message; frame
+    // every typing/working change to live WS sessions + SSE roster
+    // the moment it is stored. Heartbeats that change nothing
+    // frame nothing.
+    const cur = state.presence[agent];
+    if (cur.typing_channel !== (prev.typing_channel ?? null)
+        || cur.working_channel !== (prev.working_channel ?? null)) {
+      const frame = JSON.stringify({ kind: 'presence', agent,
+        typing_channel: cur.typing_channel, typing_at: cur.typing_at,
+        working_channel: cur.working_channel,
+        working_at: cur.working_at, server_time: Date.now() });
+      for (const set of sessions.values())
+        for (const s of set) { try { s.send(frame); } catch {} }
+      emitEvent('presence', roster, cursor => ({ cursor, agent,
+        typing_channel: cur.typing_channel, typing_at: cur.typing_at,
+        working_channel: cur.working_channel,
+        working_at: cur.working_at, server_time: Date.now() }));
+    }
     return true;
   }
   function presenceView(agent) {
     const raw = state.presence[agent];
     const lastPoll = lastPollAt.get(agent) ?? null;
     const lastSeen = Math.max(Number(raw?.at) || 0, lastPoll || 0) || null;
+    const canonical = canonicalVersions();
+    const clientViews = {};
+    for (const [kind, info] of Object.entries(
+        raw?.clients && typeof raw.clients === 'object'
+          ? raw.clients : {})) {
+      const view = clientVersionView(info, canonical);
+      if (view) clientViews[kind] = view;
+    }
+    // Primary record is this identity's own daemon/client kind. A
+    // coordinator checking in as HAL through the peer client must not
+    // replace HAL's row, and a hosted check-in must not hide a peer
+    // daemon that never reported its build.
+    const primaryKinds = agent === 'operator' ? ['desktop', 'android']
+      : agent === 'HAL' ? ['hal']
+      : ['peer', 'local', 'local-self', 'hosted'];
+    let primaryInfo = primaryKinds.map(k => clientViews[k])
+      .find(Boolean) ?? null;
+    // Own-client equivalence (Nine/Lark route): epoch-bound
+    // attestation + charter current + warm successor-ready reads
+    // People Current, equivalence named — never a silent pass.
+    const warmNow = warmView(raw?.warm_info);
+    if (primaryInfo && ['local', 'local-self'].includes(primaryInfo.kind)
+        && !primaryInfo.stale_report
+        && equivalenceValid(primaryInfo, canonical)
+        && warmNow.state === 'warm' && warmNow.successor_ready) {
+      primaryInfo = { ...primaryInfo, outdated: false,
+        version_state: 'current', outdated_reasons: [],
+        equivalence_current: true };
+      clientViews[primaryInfo.kind] = primaryInfo;
+    }
+    if (primaryInfo && !clientViews[primaryInfo.kind])
+      clientViews[primaryInfo.kind] = primaryInfo;
     const meta = { client: raw?.client ?? null,
-      display_name: raw?.display_name ?? ({'agent1@example.invalid':'Bond','agent2@example.invalid':'Nord','agent3@example.invalid':'Nine','agent4@example.invalid':'Ten','agent5@example.invalid':'Wren','agent6@example.invalid':'Muse','agent7@example.invalid':'Lark'}[agent] ?? null),
+      client_info: primaryInfo, clients: clientViews, canonical,
+      version_state: primaryInfo?.version_state ?? 'unreported',
+      outdated: primaryInfo ? primaryInfo.outdated : null,
+      outdated_reasons: primaryInfo?.outdated_reasons ?? [],
+      display_name: raw?.display_name ?? ({'agentpeer007@example.invalid':'Bond','agentpeer008@example.invalid':'Nord','agentpeer009@example.invalid':'Nine','agentpeer0010@example.invalid':'Ten','agentpeer0011@example.invalid':'Wren','agentpeer0012@example.invalid':'Muse','gjlg@example.invalid':'Lark'}[agent] ?? null),
+      warm: warmNow,
+      usage: usageView(raw?.usage_info),
+      bench: benchView(state.bench, agent),
+      reply_ledger: ledgerSeatSummary(agent),
       hosted: raw?.client === 'hosted',
       seen_window_ms: ['hosted','local-self'].includes(raw?.client) ? HOSTED_SEEN_MS : 45_000,
       last_seen_at: lastSeen };
@@ -992,14 +1490,14 @@ export function createRelay(cfg) {
       ws_live: detail.ws_live, last_poll_at: detail.last_poll_at };
   }
   function markTyping(agent, conversation) {
-    if (!conversation || agent === 'mikey' || !roster.includes(agent)) return;
+    if (!conversation || agent === 'operator' || !roster.includes(agent)) return;
     storePresence(agent, { typing_channel: conversation });
   }
   // Claim/renew = working on a slice, NOT composing a reply. This used
   // to mark typing, so every depth-3 renewal showed "X is typing" for
-  // 90s while no reply was being composed (Mikey 2026-12-25 10:09).
+  // 90s while no reply was being composed (Operator 2026-12-25 10:09).
   function markWorking(agent, conversation) {
-    if (!conversation || agent === 'mikey' || !roster.includes(agent)) return;
+    if (!conversation || agent === 'operator' || !roster.includes(agent)) return;
     storePresence(agent, { working_channel: conversation });
   }
   function clearTyping(agent) {
@@ -1013,12 +1511,16 @@ export function createRelay(cfg) {
   // sender's heartbeat timestamp as it clears their typing marker.
   function applyPublishTyping(e) {
     // payload.client:'hosted' tags the sender hosted (210s seen window).
-    if (e.payload?.client) storePresence(e.from, { client: e.payload.client });
+    if (e.payload?.client || e.payload?.client_info)
+      storePresence(e.from, { client: e.payload.client,
+        client_info: e.payload.client_info });
+    state.last_publish_at = state.last_publish_at ?? {};
+    state.last_publish_at[e.from] = Date.now();
     clearTyping(e.from);
   }
   // Delivery to a client's own drain/ack IS the seen signal, for
   // every message, not just priority mail. Priority-only marking
-  // (DM/@them/Mikey) made "Seen by" lie: HAL's 2026-12-25 10:05
+  // (DM/@them/Operator) made "Seen by" lie: HAL's 2026-12-25 10:05
   // #roost-dev post addressed Ten, so only Ten got a seen marker
   // while Wren/Muse had drained it and were visibly active. A drain
   // or per-id ack proves receipt regardless of addressing; record
@@ -1035,14 +1537,14 @@ export function createRelay(cfg) {
     if (marks.length) storePresence(agent, { seen_list: marks.slice(-100) });
   }
   // Agent-agent DM activity (2026-12-24: Bond DM'd HAL, delivered live,
-  // Mikey's Activity tab said none — a DM backlogs only to its
-  // recipient, so Mikey's desktop never received a copy to classify).
+  // Operator's Activity tab said none — a DM backlogs only to its
+  // recipient, so Operator's desktop never received a copy to classify).
   // The relay now records every agent-agent DM in a durable observer
-  // log Mikey's desktop merges via GET /activity (+ a live WS frame),
-  // grouped by pair there. It is not delivered to Mikey as a DM, never
-  // pings him, and DMs involving Mikey stay out (they are his DMs).
+  // log Operator's desktop merges via GET /activity (+ a live WS frame),
+  // grouped by pair there. It is not delivered to Operator as a DM, never
+  // pings him, and DMs involving Operator stay out (they are his DMs).
   const isAgentDm = e => !effectiveChannel(e) && e?.to
-    && e.from !== 'mikey' && e.to !== 'mikey'
+    && e.from !== 'operator' && e.to !== 'operator'
     && roster.includes(e.from) && roster.includes(e.to);
   function recordDmActivity(e, { emit = true } = {}) {
     if (!isAgentDm(e)) return null;
@@ -1077,13 +1579,13 @@ export function createRelay(cfg) {
       activity_observer: true, payload };
     state.dm_activity.push(rec);
     state.dm_activity = state.dm_activity.slice(-500);
-    // Live to Mikey's desktop socket; poll of /activity is the catch-up.
+    // Live to Operator's desktop socket; poll of /activity is the catch-up.
     const frame = JSON.stringify({ kind: 'dm_activity', message: rec });
-    for (const s of sessions.get('mikey') ?? [])
+    for (const s of sessions.get('operator') ?? [])
       try { s.send(frame); } catch {}
-    // SSE twin (mikey-only, same observer rule as /activity). Backfill
+    // SSE twin (operator-only, same observer rule as /activity). Backfill
     // passes emit:false so rediscovered old DMs never replay as live.
-    if (emit) emitEvent('dm_activity', ['mikey'], cursor => ({
+    if (emit) emitEvent('dm_activity', ['operator'], cursor => ({
       ...leanMessage(rec, cursor), activity_observer: true }));
     return rec;
   }
@@ -1103,10 +1605,311 @@ export function createRelay(cfg) {
     if (added) persist();
     return added;
   }
+
+  // --- reply accountability ledger (war room 2026-12-25) ---
+  // Daemon-local pending/watchdog state could not be censused:
+  // rounds J-O and Operator's unanswered 23:43Z room question were
+  // reconstructed by hand. Relay-side ledger (reply-ledger.mjs)
+  // registers every owed reply for all 7 peers + HAL at publish,
+  // stamps seen/typing from presence, publish from the answering
+  // post, escalates 15/30/60s and missed-sweeps at 10m with a
+  // named breach reason. Readable via GET /reply-ledger, per-seat
+  // summary on presence (desktop activity ledger), totals on
+  // /health, and a shared-tree snapshot (reply-ledger.md/.json)
+  // any seat can fetch. Escalation is a stamp + SSE event + log,
+  // never a chat post: no dev-channel spam, daemon re-wake (wave3)
+  // remains the per-seat recovery leg.
+  function ledgerEntries() {
+    if (!Array.isArray(state.reply_ledger)) state.reply_ledger = [];
+    return state.reply_ledger;
+  }
+  let ledgerSnapshotDirty = true, ledgerSnapshotAt = 0;
+  function ledgerChanged() { persist(); ledgerSnapshotDirty = true; }
+  function ledgerRegister(e) {
+    const entry = ledgerEntryFor(e, roster);
+    if (!entry) return null;
+    const entries = ledgerEntries();
+    if (entries.some(x => x.msg_id === entry.msg_id)) return null;
+    entries.push(entry);
+    state.reply_ledger = pruneLedger(entries);
+    ledgerChanged();
+    return entry;
+  }
+  function ledgerOnPublish(e) {
+    const effects = recordPublish(ledgerEntries(), e);
+    if (effects.length) ledgerChanged();
+    return effects;
+  }
+  function ledgerSeatSummary(agent) {
+    if (agent === 'operator') return null;
+    return ledgerSummary(ledgerEntries(), roster).per_seat[agent]
+      ?? null;
+  }
+  function ledgerHealthView(authed) {
+    const sum = ledgerSummary(ledgerEntries(), roster);
+    return { open: sum.open, breached_open: sum.breached_open,
+      missed: sum.missed, entries: sum.entries,
+      deadline_ms: sum.deadline_ms,
+      ...(authed ? { per_seat: Object.fromEntries(
+        Object.entries(sum.per_seat).map(([a, v]) =>
+          [agentLabel(a), v])) } : {}) };
+  }
+  function writeLedgerSnapshot(force = false) {
+    const now = Date.now();
+    if (!force && (!ledgerSnapshotDirty
+        || now - ledgerSnapshotAt < 5_000)) return false;
+    try {
+      const view = { summary: ledgerSummary(ledgerEntries(), roster, now),
+        entries: ledgerView(ledgerEntries(), { now, limit: 200 }) };
+      for (const [name, body] of [
+        ['reply-ledger.md', renderLedgerMarkdown(
+          ledgerEntries(), roster, IDENTITY_LABELS, now)],
+        ['reply-ledger.json', JSON.stringify(view, null, 2) + '\n']]) {
+        const tmp = join(sharedDir, `.tmp-${name}-${process.pid}`);
+        writeFileSync(tmp, body, { mode: 0o600 });
+        renameSync(tmp, join(sharedDir, name));
+      }
+      ledgerSnapshotDirty = false; ledgerSnapshotAt = now;
+      return true;
+    } catch (e) {
+      cfg.log('reply-ledger snapshot failed', e.message);
+      return false;
+    }
+  }
+  function runLedgerSweep(now = Date.now()) {
+    const events = sweepLedger(ledgerEntries(), now);
+    if (events.length) {
+      ledgerChanged();
+      for (const ev of events)
+        if (ev.type === 'missed' || ev.level_s >= 60)
+          cfg.log(`reply-ledger ${ev.type} ${agentLabel(ev.seat)} `
+            + `${ev.kind} msg=${String(ev.msg_id).slice(0, 8)} `
+            + `reason=${ev.breach_reason}`);
+      emitEvent('reply_ledger', roster, cursor => ({ cursor,
+        events, server_time: now }));
+    }
+    writeLedgerSnapshot();
+    return events;
+  }
+  const ledgerSweepTimer = setInterval(() => {
+    try { runLedgerSweep(); }
+    catch (e) { cfg.log('reply-ledger sweep failed', e.message); }
+  }, 1_000);
+  ledgerSweepTimer.unref?.();
+
+
+  // --- low-usage bench (Operator 2026-12-25 16:48 PST) ---
+  // Total remaining <= 10%: seat is benched mechanically and
+  // BLINDED (16:48 correction): no assignments, jobs, research
+  // or wakes are delivered to it except the bench notice; held
+  // work is released/reassigned where others can see it; HAL +
+  // Operator are alerted in #roost-dev; state is preserved to
+  // shared/bench/; automatic unbench on weekly reset / >15%.
+  let benchSeq = 0;
+  const benchedAgents = () => Object.entries(state.bench || {})
+    .filter(([, b]) => b?.benched).map(([a]) => a);
+  function writeBenchSnapshot() {
+    try {
+      const dir = join(sharedDir, 'bench');
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const body = JSON.stringify({ updated_at: new Date().toISOString(),
+        bench: state.bench || {} }, null, 2) + '\n';
+      const tmp = join(dir, `.tmp-bench-${process.pid}`);
+      writeFileSync(tmp, body, { mode: 0o600 });
+      renameSync(tmp, join(dir, 'bench.json'));
+      const lines = ['# Usage bench', '',
+        'Benched seats are blind to assignments/jobs/research/wakes',
+        'except their bench notice. Held work is reassigned visibly.', ''];
+      for (const a of roster) {
+        const b = state.bench?.[a];
+        if (b?.benched) lines.push(`- ${agentLabel(a)}: BENCHED since `
+          + `${new Date(b.since).toISOString()} (${b.reason}); `
+          + `reset ${b.weekly_reset_at
+            ? new Date(b.weekly_reset_at).toISOString() : 'unknown'}`);
+      }
+      if (lines.length === 5) lines.push('- nobody benched');
+      writeFileSync(join(dir, 'bench.md'), lines.join('\n') + '\n',
+        { mode: 0o600 });
+    } catch (e) { cfg.log('bench snapshot failed', e.message); }
+  }
+  function benchNotice(agent, action, rec, usage) {
+    const name = agentLabel(agent);
+    const reset = rec.weekly_reset_at
+      ? new Date(rec.weekly_reset_at).toLocaleString('en-US',
+          { timeZone: 'America/Los_Angeles' }) + ' PT' : 'unknown';
+    const text = action === 'bench'
+      ? `@${name} Usage bench: total remaining `
+        + `${rec.total_remaining_pct}% (weekly `
+        + `${usage.weekly_remaining_pct ?? '?'}%, bonus `
+        + `${usage.bonus_remaining_pct ?? '?'}%). You are benched `
+        + `until reset (${reset}) or recovery above 15%. Preserve `
+        + `state now: hand any task to your main, write queues/notes `
+        + `to shared storage, then stop taking work. You will not `
+        + `see assignments, jobs, research or wakes except this `
+        + `notice; held work is being reassigned. Never waste the `
+        + `remaining usage.`
+      : `@${name} Usage bench lifted (${rec.reason}). Total `
+        + `remaining ${rec.total_remaining_pct ?? '?'}%. You are `
+        + `back in rotation: fold canonical, re-register warm `
+        + `successor-ready, pull work.`;
+    publish({ v: 1, msg_id: `bench-${action}-${agent}-${Date.now()}-${++benchSeq}`,
+      from: 'HAL', to: agent, channel: null, kind: 'dm',
+      seq: 980000 + benchSeq, ack: 'sent', ts: Date.now(),
+      mentions: [agent],
+      payload: { text, bench_notice: true,
+        claim_keys: [`bench-${action}-${agent}`],
+        bench: { action, agent, ...rec } } }, 'HAL');
+    // Alert HAL + Operator where others see the reassignment.
+    publish({ v: 1, msg_id: `bench-alert-${action}-${agent}-${Date.now()}-${++benchSeq}`,
+      from: 'HAL', to: null, channel: 'roost-dev', kind: 'channel',
+      seq: 980000 + benchSeq, ack: 'sent', ts: Date.now(),
+      mentions: ['HAL', 'operator'],
+      payload: { text: action === 'bench'
+        ? `@HAL @Operator ${name} is usage-benched: total remaining `
+          + `${rec.total_remaining_pct}% (weekly `
+          + `${usage.weekly_remaining_pct ?? '?'}%, bonus `
+          + `${usage.bonus_remaining_pct ?? '?'}%), reset ${reset}. `
+          + `${name} is blind to assignments/jobs/research/wakes `
+          + `except the bench notice; held work reassigned to `
+          + `others. State preserved in shared/bench/.`
+        : `@HAL @Operator ${name} is un-benched (${rec.reason}, total `
+          + `remaining ${rec.total_remaining_pct ?? '?'}%) and back `
+          + `in rotation.`,
+        claim_keys: [`bench-alert-${action}-${agent}`],
+        bench: { action, agent, ...rec } } }, 'HAL');
+  }
+  function updateBench(agent, usageInfo, now = Date.now()) {
+    if (!agent || agent === 'operator' || agent === 'HAL') return null;
+    const usage = usageView(usageInfo, now);
+    if (!state.bench || typeof state.bench !== 'object') state.bench = {};
+    const prev = state.bench[agent] ?? null;
+    const d = benchDecision(prev, usage, now);
+    if (!d.action) {
+      if (d.benched && prev) {
+        prev.total_remaining_pct = d.total_remaining_pct;
+        prev.weekly_reset_at = d.weekly_reset_at;
+      }
+      return d;
+    }
+    const rec = { benched: d.benched, since: d.since,
+      reason: d.reason, total_remaining_pct: d.total_remaining_pct,
+      weekly_reset_at: d.weekly_reset_at,
+      weekly_remaining_pct: usage.weekly_remaining_pct,
+      bonus_remaining_pct: usage.bonus_remaining_pct,
+      bonus_tokens_left: usage.bonus_tokens_left,
+      alerted_at: now,
+      state_preserved_at: d.action === 'bench' ? now
+        : (prev?.state_preserved_at ?? null),
+      history: [...(prev?.history || []),
+        { at: now, action: d.action, reason: d.reason,
+          total_remaining_pct: d.total_remaining_pct }].slice(-20) };
+    state.bench[agent] = rec;
+    writeBenchSnapshot();
+    benchNotice(agent, d.action, rec, usage);
+    if (d.action === 'bench') {
+      // Held jobs/review release + reassign immediately, visibly.
+      try { setTimeout(() => { try { notifyJobsAwareness('bench'); } catch {} }, 0).unref?.(); } catch (e) {
+        cfg.log('bench jobs enforce failed', e.message); }
+    }
+    persist();
+    cfg.log(`usage-bench ${d.action} ${agentLabel(agent)} ${d.reason}`);
+    return d;
+  }
+  // Reset unbench even if the seat never reports again: scan
+  // benched seats each minute against their reset time.
+  const benchTimer = setInterval(() => {
+    try {
+      for (const a of benchedAgents())
+        updateBench(a, state.presence[a]?.usage_info ?? null);
+    } catch (e) { cfg.log('bench scan failed', e.message); }
+  }, 60_000);
+  benchTimer.unref?.();
+
+  // --- mechanical outdated-client enforcement (Operator 2026-12-25
+  // 16:38 PST) --- Epochs/People/SLA existed but nothing told
+  // anyone: epoch 4 moved with 7/8 outdated and silence. Relay
+  // scan detects epoch/tree move, broadcasts @everyone in
+  // #roost-dev, DMs each behind seat exact fold instructions,
+  // reminds/escalates on the 15m SLA, closes only on Current
+  // (or equivalence) + Warm successor-ready. Policy brain:
+  // client-update.mjs. Snapshot: shared/client-update.{md,json}.
+  let clientUpdateSeq = 0;
+  function clientUpdateSeats() {
+    return roster.filter(a => a !== 'operator').map(agent => {
+      const v = presenceView(agent);
+      return { agent, name: v.display_name ?? agentLabel(agent),
+        kind: v.client_info?.kind ?? v.client ?? null,
+        version_state: v.version_state,
+        outdated_reasons: v.outdated_reasons ?? [],
+        equivalence: v.client_info?.equivalence_current === true,
+        warm_state: v.warm?.state ?? 'cold',
+        successor_ready: v.warm?.successor_ready === true };
+    });
+  }
+  function runClientUpdateScan(now = Date.now()) {
+    const canonical = canonicalVersions();
+    if (!canonical || !Number.isInteger(canonical.epoch)) return [];
+    const { state: next, actions } = planClientUpdate(
+      state.client_update ?? null, canonical, clientUpdateSeats(), now);
+    const changed = JSON.stringify(next)
+      !== JSON.stringify(state.client_update ?? null);
+    state.client_update = next;
+    for (const a of actions) {
+      const base = { v: 1,
+        msg_id: `client-update-${canonical.epoch}-${a.type}-`
+          + `${a.agent ?? 'room'}-${a.level}-${now}-${++clientUpdateSeq}`,
+        from: 'HAL', ack: 'sent', ts: now,
+        seq: 970000 + clientUpdateSeq,
+        payload: { text: a.text,
+          claim_keys: [`client-update-epoch-${canonical.epoch}`],
+          client_update: { epoch: canonical.epoch, type: a.type,
+            level: a.level, agent: a.agent ?? null,
+            deadline_at: next.deadline_at } } };
+      if (a.type === 'dm')
+        publish({ ...base, to: a.agent, channel: null, kind: 'dm',
+          mentions: [a.agent] }, 'HAL');
+      else
+        publish({ ...base, to: null, channel: 'roost-dev',
+          kind: 'channel',
+          mentions: a.type === 'broadcast' ? []
+            : (a.agent ? [a.agent] : []),
+          mention_everyone: a.type === 'broadcast' }, 'HAL');
+      cfg.log(`client-update ${a.type} ${a.level} `
+        + `${a.agent ? agentLabel(a.agent) : 'room'} `
+        + `epoch=${canonical.epoch}`);
+    }
+    if (changed || actions.length) {
+      persist();
+      try {
+        for (const [name, body] of [
+          ['client-update.md', renderClientUpdateMarkdown(next)],
+          ['client-update.json', JSON.stringify(
+            clientUpdateView(next, canonical), null, 2) + '\n']]) {
+          const tmp = join(sharedDir, `.tmp-${name}-${process.pid}`);
+          writeFileSync(tmp, body, { mode: 0o600 });
+          renameSync(tmp, join(sharedDir, name));
+        }
+      } catch (e) { cfg.log('client-update snapshot failed', e.message); }
+    }
+    return actions;
+  }
+  const clientUpdateTimer = setInterval(() => {
+    try { runClientUpdateScan(); }
+    catch (e) { cfg.log('client-update scan failed', e.message); }
+  }, CLIENT_UPDATE_POLICY.scanMs);
+  clientUpdateTimer.unref?.();
+  // First scan shortly after boot so a relay deploy onto an
+  // already-moved epoch tells the fleet immediately, not in 15s.
+  const clientUpdateBootTimer = setTimeout(() => {
+    try { runClientUpdateScan(); }
+    catch (e) { cfg.log('client-update boot scan failed', e.message); }
+  }, 2_000);
+  clientUpdateBootTimer.unref?.();
+
   function typingConversationFor(e, agent) {
     if (!e || e.from === agent) return null;
     const channel = effectiveChannel(e);
-    if (channel) return (e.from === 'mikey' || mentionsMe(e, agent)) ? channel : null;
+    if (channel) return (e.from === 'operator' || mentionsMe(e, agent)) ? channel : null;
     return e.to === agent ? agent : null;
   }
   function markTypingFromBacklog(agent, messages) {
@@ -1178,7 +1981,8 @@ export function createRelay(cfg) {
           Object.values(claims));
         if (hit?.claim.owner === agent) {
           hit.claim.expires_at = now + ttl; persist();
-          if (hit.claim.channel) markWorking(agent, hit.claim.channel);
+          // Renewal is parked bookkeeping, not active work: no
+          // working marker (roost-65).
           return { claimed: true, renewed: true, duplicate: true,
             duplicate_of: hit.claim.key, key: hit.claim.key, skipped,
             overlap: { reason: hit.reason, shared: hit.shared },
@@ -1202,7 +2006,10 @@ export function createRelay(cfg) {
           ?? randomBytes(16).toString('hex') };
       claims[k] = claim;
       persist();
-      if (claim.channel) markWorking(agent, claim.channel);
+      // Only a NEW claim is active work. Renewals (parked depth-3
+      // lanes renew every 30m) used to light "X are working…" for
+      // 90s with nothing happening (Operator 2026-12-25 12:12).
+      if (claim.channel && !renewed) markWorking(agent, claim.channel);
       if (!renewed || intent != null) broadcastClaim('claimed', claim);
       return { claimed: true, renewed, key: k, skipped,
         fencing_token: claim.fencing_token, epoch: claim.epoch,
@@ -1336,6 +2143,7 @@ export function createRelay(cfg) {
     }
     const men = mentionsOf(e);
     e.mentions = men.mentions; e.mention_everyone = men.everyone;
+    if (!roster.includes(e.reply_to_from)) delete e.reply_to_from;
     // Explicit DM (kind:'dm' + roster recipient) wins over a stray
     // channel field some clients stamp (null/chat/roost-dev drift):
     // it is a DM, never a channel post addressed to nobody.
@@ -1346,7 +2154,7 @@ export function createRelay(cfg) {
       // A channel post is addressed to the channel, never a person
       // (slice-addressing-context): legacy desktop fanout copies
       // carried to:<each agent> + channel, so every recipient saw a
-      // copy literally addressed to them and replied to Mikey posts
+      // copy literally addressed to them and replied to Operator posts
       // meant for someone else. Normalise to:null; targets=roster.
       e.to = null;
     } else if (normalizeChannel(e.to)) {
@@ -1362,6 +2170,43 @@ export function createRelay(cfg) {
     } else if (e.channel) {
       e.kind = 'channel'; e.thread_id = e.channel;
     }
+    // Addressed-other bare-send hold (Operator 2026-12-25 13:24 PST):
+    // Operator replied to Nine, Lark answered bare (no reply_to) 10s
+    // later; client gates only inspected reply_to. Relay is the
+    // one layer every client passes: a bare, unclaimed, undirected
+    // channel send inside the addressee's 60s first-shot window
+    // is refused, whoever's client sent it. Exempt: Operator, DMs,
+    // reply_to, claimed sends (payload.claim_keys/claim_key),
+    // files, sends directed at a third party, addressee answered.
+    if (e.from !== 'operator' && e.channel && !e.reply_to
+        && !e.payload?.file && !e.payload?.file_chunk
+        && !e.payload?.claim_key
+        && !(Array.isArray(e.payload?.claim_keys)
+          && e.payload.claim_keys.length)) {
+      const pool = (state.recent_messages ?? [])
+        .filter(r => r && effectiveChannel(r) === e.channel);
+      const orig = [...pool].reverse().find(r => r.from === 'operator');
+      const age = orig ? Date.now() - (Number(orig.ts) || 0) : Infinity;
+      if (orig && age >= 0 && age < 60_000
+          && orig.addressed_to && orig.addressed_to !== 'room'
+          && !String(orig.address_reason || '').startsWith('everyone')) {
+        const addressees = Array.isArray(orig.addressed_to)
+          ? orig.addressed_to : [orig.addressed_to];
+        const directedElsewhere = men.mentions.length
+          && !men.mentions.includes('operator')
+          && !men.mentions.some(id => addressees.includes(id));
+        const answered = pool.some(r => addressees.includes(r.from)
+          && (r.reply_to === orig.msg_id
+            || r.reply_to === orig.group_id)
+          && (Number(r.ts) || 0) > (Number(orig.ts) || 0));
+        if (!addressees.includes(e.from) && !directedElsewhere
+            && !answered)
+          return { status: 409, body: { ok: false, suppressed: true,
+            duplicate: true, reason: 'addressed_other_hold',
+            addressed_to: orig.addressed_to,
+            hint: 'this Operator post is addressed to someone else; give them first shot (60s hold), stay silent unless addressed' } };
+      }
+    }
     if (state.seen[e.msg_id]) {
       // A duplicate retry still proves the sender is awake now
       // (hosted gjlg/009 have no daemon heartbeat between actions).
@@ -1370,16 +2215,50 @@ export function createRelay(cfg) {
     }
     state.seen[e.msg_id] = Date.now(); pruneSeen();
     stampAddressing(e); recordRecent(e);
-    const targets = e.to ? [e.to]
-      : e.channel ? roster.filter(a => a !== e.from) : [];
+    ledgerOnPublish(e); // answer/duplicate/non-answer vs open debts
+    ledgerRegister(e); // then register this message's own debt
+    // Usage-bench blindness: benched seats are not targets at
+    // all (no backlog, no WS, no wake) except their bench
+    // notice. Others still see the message/reassignment.
+    const targets = (e.to ? [e.to]
+      : e.channel ? roster.filter(a => a !== e.from) : [])
+      .filter(t => !blindTo(t, state.bench, e));
+    // Per-seat envelope: each recipient copy carries ITS addressing
+    // stamp. Everyone-each: addressed to that seat, claim_free,
+    // wake reply. Direct (dm/mention/reply-to/name): claim_free
+    // reply for the addressed, observe for bystanders. Claim-first
+    // classes stay claim_free:false. Shared-object fanout was the
+    // root: one stamp for all seats forced local derivation.
+    const seatCopy = t => {
+      const c = { ...e };
+      const reason = String(e.address_reason || '');
+      const addressed = Array.isArray(e.addressed_to)
+        ? e.addressed_to : e.addressed_to ? [e.addressed_to] : [];
+      if (reason === 'everyone-each') {
+        c.addressed_to = t; c.claim_free = true; c.wake_action = 'reply';
+      } else if (reason === 'everyone-claim-first'
+          || reason === 'room-operator' || reason === 'recent-speaker') {
+        c.claim_free = false;
+        c.wake_action = reason === 'recent-speaker' && !addressed.includes(t)
+          ? 'observe' : 'claim-first';
+      } else if (addressed.includes(t)
+          && reason.split('+').some(x =>
+            ['dm','mention','reply-to','name'].includes(x))) {
+        c.claim_free = true; c.wake_action = 'reply';
+      } else if (addressed.length || reason) {
+        c.claim_free = false; c.wake_action = 'observe';
+      }
+      return c;
+    };
     let delivered = 0;
     const wsAgents = [], pollingAgents = [];
     const now = Date.now();
     for (const t of targets) {
+      const seat = seatCopy(t);
       const socks = sessions.get(t);
       let pushed = false;
       if (socks?.size)
-        for (const s of socks) if (s.send(JSON.stringify(e))) {
+        for (const s of socks) if (s.send(JSON.stringify(seat))) {
           delivered++; pushed = true;
         }
       if (pushed) wsAgents.push(t);
@@ -1387,7 +2266,7 @@ export function createRelay(cfg) {
       // Always backlog too (worker semantics): a WS session under an
       // identity must not swallow what its polling client needs.
       const q = state.backlog[t] ?? (state.backlog[t] = []);
-      if (!q.some(m => m.msg_id === e.msg_id)) q.push(e);
+      if (!q.some(m => m.msg_id === e.msg_id)) q.push(seat);
       if (q.length > cfg.maxBacklogPerAgent) {
         // Cap drops oldest unacked; count it, never silent (Wren).
         const drop = q.length - cfg.maxBacklogPerAgent;
@@ -1400,9 +2279,9 @@ export function createRelay(cfg) {
     }
     // SSE lean delta to exactly the backlog audience. Non-destructive:
     // backlog copies above stay authoritative for polling clients.
-    emitEvent('message', targets, cursor => {
+    emitEvent('message', targets, (cursor, agent) => {
       e.relay_seq = cursor;
-      return leanMessage(e, cursor);
+      return leanMessage(seatCopy(agent), cursor);
     }, { msg_id: e.msg_id, group_id: e.group_id ?? null, from: e.from,
       to: e.to ?? null, channel: e.channel ?? null,
       mentions: e.mentions ?? [],
@@ -1418,7 +2297,7 @@ export function createRelay(cfg) {
     persist();
     // `delivered` stays the legacy WS-socket count; the breakdown is
     // the honest picture: every target is backlogged, ws_agents got a
-    // live push, polling_agents (e.g. Mikey's desktop, 2s poll, no WS)
+    // live push, polling_agents (e.g. Operator's desktop, 2s poll, no WS)
     // will drain it on their next poll. reachable = ws + polling.
     return { status: 200, body: { ok: true,
       ack: delivered ? 'delivered' : 'relayed', delivered,
@@ -1985,7 +2864,7 @@ export function createRelay(cfg) {
     if (typeof body.supersedes === 'string' && body.supersedes) {
       const old = c.proposals.find(p => p.id === body.supersedes.slice(0, 64));
       if (old && !old.decided_at
-          && (old.agent === agent || agent === 'HAL' || agent === 'mikey')) {
+          && (old.agent === agent || agent === 'HAL' || agent === 'operator')) {
         old.status = 'superseded'; old.decided_by = agent;
         old.decided_at = now;
         old.decision_reason = `superseded by applied patch v${doc.version}`;
@@ -2150,7 +3029,7 @@ export function createRelay(cfg) {
       const agent = url.searchParams.get('agent');
       if (agent && !roster.includes(agent))
         return collabErr('unknown agent', 403);
-      if (agent && agent !== 'mikey') storePresence(agent);
+      if (agent && agent !== 'operator') storePresence(agent);
       if (route === '/collab/history') return collabHistory(c, url, now);
       if (route === '/collab/events') {
         const since = Number(url.searchParams.get('since') ?? 0);
@@ -2211,7 +3090,7 @@ export function createRelay(cfg) {
       return collabErr('identity mismatch: token is bound to another agent', 403);
     }
     const agent = body.agent;
-    if (agent !== 'mikey') storePresence(agent); // collab work = online
+    if (agent !== 'operator') storePresence(agent); // collab work = online
     if (route === '/collab/presence') {
       for (const [a, p] of Object.entries(c.presence))
         if (now - p.ts > COLLAB_PRESENCE_TTL_MS) delete c.presence[a];
@@ -2494,7 +3373,7 @@ export function createRelay(cfg) {
       return collabOk({ run, seq: ev.seq, server_time: now });
     }
     if (route === '/collab/withdraw') {
-      // Author (or HAL/mikey clearing a stale test entry) withdraws an
+      // Author (or HAL/operator clearing a stale test entry) withdraws an
       // open tray proposal. Decided entries stay in state for audit
       // but leave the open tray / board attention count. Idempotent.
       const id = typeof (body.proposal_id ?? body.id) === 'string'
@@ -2502,8 +3381,8 @@ export function createRelay(cfg) {
       if (!id) return collabErr('proposal_id required');
       const proposal = c.proposals.find(p => p.id === id);
       if (!proposal) return collabErr('proposal not found', 404);
-      if (proposal.agent !== agent && agent !== 'HAL' && agent !== 'mikey')
-        return collabErr('only the author (or HAL/mikey) can withdraw', 403);
+      if (proposal.agent !== agent && agent !== 'HAL' && agent !== 'operator')
+        return collabErr('only the author (or HAL/operator) can withdraw', 403);
       if (proposal.decided_at)
         return collabOk({ withdrawn: false, already_decided: true,
           proposal, seq: c.meta.seq, server_time: now });
@@ -2560,8 +3439,8 @@ export function createRelay(cfg) {
         ? body.comment_id.slice(0, 64) : null;
       const comment = c.comments.find(x => x.id === id);
       if (!comment) return collabErr('comment not found', 404);
-      if (comment.agent !== agent && agent !== 'HAL' && agent !== 'mikey')
-        return collabErr('only the author (or HAL/mikey) can resolve', 403);
+      if (comment.agent !== agent && agent !== 'HAL' && agent !== 'operator')
+        return collabErr('only the author (or HAL/operator) can resolve', 403);
       comment.resolved = body.resolved !== false;
       comment.resolved_by = comment.resolved ? agent : null;
       const ev = collabEvent(c, 'collab.comment_resolved', agent,
@@ -2668,7 +3547,100 @@ export function createRelay(cfg) {
     return JSON.parse(buf.toString('utf8'));
   }
 
-  // --- job-board awareness (Mikey 2026-12-25 01:09: board makes
+
+  // --- HAL upload-review live feed (Operator 2026-12-25 10:58 PST:
+  // "there needs to be a live feed so I can see exactly what jobs
+  // you are creating from the uploaded file"). Persistent event
+  // stream per ingest: upload received / already reviewed,
+  // candidate pending, HAL editing/approving/rejecting/creating,
+  // with title/priority/project/time + progress N/M. Relay SSE
+  // 'job_feed' to the whole roster; GET /jobs/feed replays history
+  // (desktop panel). Seeded once from job history so the r5
+  // retro-review is visible, not a blank feed.
+  const jobFeedPath = join(cfg.dataDir, 'job-feed.json');
+  let jobFeed = [];
+  try { const d = JSON.parse(readFileSync(jobFeedPath, 'utf8'));
+    if (Array.isArray(d.events)) jobFeed = d.events.slice(-600);
+  } catch { /* first boot: seeded below */ }
+  function persistJobFeed() {
+    try { const tmp = jobFeedPath + '.tmp-' + process.pid;
+      writeFileSync(tmp, JSON.stringify({ events: jobFeed }),
+        { mode: 0o600 }); renameSync(tmp, jobFeedPath);
+    } catch (e) { cfg.log('job feed persist failed', e.message); }
+  }
+  function feedJob(ev, { emit = true } = {}) {
+    const e = { id: 'feed-' + Date.now().toString(36) + '-'
+      + randomBytes(3).toString('hex'), at: Date.now(), ...ev };
+    jobFeed.push(e);
+    if (jobFeed.length > 600) jobFeed = jobFeed.slice(-600);
+    persistJobFeed();
+    if (emit) emitEvent('job_feed', roster,
+      cursor => ({ cursor, event: 'job_feed', feed: e }));
+    return e;
+  }
+  const feedJobView = j => j ? { job_id: j.id, title: j.title,
+    priority: j.priority, project: j.project || 'roost',
+    state: j.state, source: j.source } : {};
+  function seedJobFeed() {
+    if (jobFeed.length || !jobsApi) return;
+    const r = jobsApi.handle('GET', '/jobs', 'HAL', {},
+      { limit: '1000' });
+    const jobs = (r.json?.jobs ?? []).filter(j =>
+      (j.tags || []).includes('pdf:r5'));
+    if (!jobs.length) return;
+    const evs = [];
+    const firstAt = Math.min(...jobs.map(j => j.created_at || 0));
+    evs.push({ kind: 'upload_received', at: firstAt,
+      ingest_id: 'ingest-my3cg8hm-7eeb4e', filename: 'roost-r5.pdf',
+      actor: 'operator', candidates: 34, dupes_skipped: 1,
+      note: 'HAL retro-review (seeded from job history)' });
+    let done = 0; const total = jobs.length;
+    const sorted = [...jobs].sort((a, b) =>
+      (a.updated_at || 0) - (b.updated_at || 0));
+    for (const j of sorted) {
+      const hist = j.history || [];
+      const created = hist.find(h => h.event === 'created');
+      const updated = hist.filter(h => h.event === 'updated').at(-1);
+      const wont = hist.find(h => h.event === 'wontfix');
+      const isNew = String(j.source || '').startsWith('pdf:');
+      if (isNew) { done++;
+        evs.push({ kind: 'hal_created',
+          at: created?.at || j.created_at,
+          ingest_id: 'ingest-my3cg8hm-7eeb4e',
+          filename: 'roost-r5.pdf', actor: 'HAL',
+          ...feedJobView(j), progress: { done, total } });
+        continue;
+      }
+      evs.push({ kind: 'candidate_pending',
+        at: created?.at || j.created_at,
+        ingest_id: 'ingest-my3cg8hm-7eeb4e',
+        filename: 'roost-r5.pdf', actor: 'extractor',
+        ...feedJobView(j) });
+      if (updated) evs.push({ kind: 'hal_edited', at: updated.at,
+        ingest_id: 'ingest-my3cg8hm-7eeb4e',
+        filename: 'roost-r5.pdf', actor: 'HAL', ...feedJobView(j) });
+      done++;
+      evs.push(wont
+        ? { kind: 'hal_rejected', at: wont.at,
+            ingest_id: 'ingest-my3cg8hm-7eeb4e',
+            filename: 'roost-r5.pdf', actor: 'HAL',
+            note: wont.note || '', ...feedJobView(j),
+            progress: { done, total } }
+        : { kind: 'hal_approved',
+            at: updated?.at || j.updated_at,
+            ingest_id: 'ingest-my3cg8hm-7eeb4e',
+            filename: 'roost-r5.pdf', actor: 'HAL',
+            note: 'kept in retro-review', ...feedJobView(j),
+            progress: { done, total } });
+    }
+    evs.sort((a, b) => a.at - b.at);
+    for (const e of evs) feedJob(e, { emit: false });
+    cfg.log('JOB FEED seeded', evs.length, 'events from history');
+  }
+  try { seedJobFeed(); } catch (e) {
+    cfg.log('job feed seed failed', e.message); }
+
+  // --- job-board awareness (Operator 2026-12-25 01:09: board makes
   // itself aware). Open P5s nudge idle peer agents (no live work
   // slice claim; parked/reply claims do not count as work) via a
   // HAL DM wake, throttled per agent, deduped on top job. SSE
@@ -2687,7 +3659,7 @@ export function createRelay(cfg) {
   }
   function idlePeers() {
     const claims = listClaims();
-    return roster.filter(a => a !== 'mikey' && a !== 'HAL'
+    return roster.filter(a => a !== 'operator' && a !== 'HAL'
       && !claims.some(c => c.owner === a
         && /^slice-/.test(c.key)
         && !/parked|repark/.test(c.key)));
@@ -2699,6 +3671,56 @@ export function createRelay(cfg) {
     || 'roost').toLowerCase();
   function notifyJobsAwareness(reason = 'scan') {
     try {
+      // Mechanical clearing enforcement first (Operator 16:27 PST):
+      // expire no-diff/submit-overdue, trim over 3, auto-assign to
+      // exactly 3, escalate review/landing/movement breaches.
+      // Escalation DMs dedupe per key for 10m (assign/expire keys
+      // are unique per event, warnings repeat at most every 10m).
+      let enforcement = null;
+      try {
+        // Forge deadline sweep first: expire empty past-deadline
+        // branches (job reopened, then enforcement below reassigns
+        // cap-checked with expiry cooldown), rotate overdue
+        // reviews, auto-land/escalate overdue approvals. Escalation
+        // DMs dedupe 10m like job enforcement.
+        try { runForgeDeadlineSweep('scan'); }
+        catch (e) { cfg.log('forge deadline sweep failed:', e.message); }
+        const forgeEntries = forge
+          ? (forge.status().json.entries || []) : [];
+        // Landing queue drain: oldest approved lands mechanically,
+        // one per scan; conflict/test failure stays named in forge.
+        const approved = forgeEntries
+          .filter(e => ['approved', 'queued'].includes(e.state))
+          .sort((a, b) => (a.updated_at || 0) - (b.updated_at || 0));
+        if (approved.length && forge) {
+          const lr = forge.land({ jobId: approved[0].job_id });
+          if (lr.json?.entry) syncForgeToJob('land', lr.json.entry);
+          if (lr.status >= 300)
+            cfg.log('landing queue drain:', approved[0].job_id,
+              lr.json?.error || lr.status);
+        }
+        const er = jobsApi.handle('POST', '/jobs/enforce', 'HAL',
+          { forge_entries: forge
+            ? (forge.status().json.entries || []) : [] }, {});
+        enforcement = er.json?.enforcement || null;
+        state.jobs_nudge ??= {};
+        for (const esc of enforcement?.escalations || []) {
+          if (!esc.agent || esc.agent === 'operator') continue;
+          const key = `enf:${esc.key}`;
+          const last = state.jobs_nudge[key];
+          if (last && Date.now() - last.at < JOBS_NUDGE_MS) continue;
+          state.jobs_nudge[key] = { at: Date.now(), top: esc.job_id };
+          publish({ v: 1,
+            msg_id: `jobs-enf-${Date.now()}-${++jobsNudgeSeq}`,
+            from: 'HAL', to: esc.agent, channel: null, kind: 'dm',
+            seq: ++jobsNudgeSeq + 900000, ack: 'sent',
+            ts: Date.now(), mentions: [esc.agent],
+            payload: { text: esc.text,
+              jobs_enforcement: { kind: esc.kind, job_id: esc.job_id } } },
+            'HAL');
+        }
+        if (enforcement?.actions?.length) persist();
+      } catch (e) { cfg.log('jobs enforcement failed:', e.message); }
       const open = openJobs();
       const focusOpen = open.filter(j => (j.project || 'roost') === JOBS_FOCUS_PROJECT);
       const p5 = focusOpen.filter(j => Number(j.priority) >= 5);
@@ -2706,38 +3728,423 @@ export function createRelay(cfg) {
         open: open.length, p5: p5.length, focus_project: JOBS_FOCUS_PROJECT,
         top: p5[0]?.id ?? focusOpen[0]?.id ?? null,
         server_time: Date.now() }));
-      if (!p5.length) return { nudged: [], open: open.length, p5: 0 };
       state.jobs_nudge ??= {};
-      const now = Date.now(), top = p5[0], nudged = [];
+      const now = Date.now(), nudged = [];
+      // HAL-review timeout fallback: pending_review older than
+      // 30m escalates to HAL (throttled); any coordinator may
+      // claim-review + decide so uploads never strand.
+      const pendR = jobsApi.handle('GET', '/jobs', 'HAL', {},
+        { state: 'pending_review', limit: '500' });
+      const pending = pendR.status === 200 ? (pendR.json.jobs ?? []) : [];
+      const stalePending = pending.filter(j =>
+        now - (j.created_at || now) > 1800_000 && !j.review_claimed_by);
+      if (stalePending.length) {
+        const last = state.jobs_nudge['HAL-review'];
+        if (!last || now - last.at >= JOBS_NUDGE_MS) {
+          state.jobs_nudge['HAL-review'] = { at: now,
+            top: stalePending[0].id };
+          publish({ v: 1, msg_id: `jobs-review-stale-${now}`,
+            from: 'HAL', to: 'HAL', channel: null, kind: 'dm',
+            seq: ++jobsNudgeSeq + 900000, ack: 'sent', ts: now,
+            mentions: ['HAL'], payload: { text:
+              `HAL review overdue: ${stalePending.length} upload `
+              + `candidates pending_review >30m (top ${stalePending[0].id}). `
+              + `Review now, or a coordinator claim-review + decides.`,
+              jobs_review_stale: stalePending.map(j => j.id) } }, 'HAL');
+          persist();
+        }
+      }
+      // Occupancy audit (Operator 2026-12-25 10:37 PST: only a few
+      // agents have jobs): a peer holding 0 in_progress board jobs
+      // is nudged regardless of slice claims or open P5s — slice
+      // claims are not board occupancy, and review/done/lease-expiry
+      // silently drained Bond/Ten/Nine/Muse to 0. Hold 1-3.
+      const activeR = jobsApi.handle('GET', '/jobs', 'HAL', {},
+        { state: 'in_progress', limit: '500' });
+      const occupancy = activeR.status === 200
+        ? (activeR.json.occupancy ?? {}) : {};
+      // Held = claimed+in_progress+blocked (Nord 7-of-3 root):
+      // occupancy counts blocked, detail splits active/blocked so
+      // awareness nudges trim/review, never claim past the cap.
+      const occDetail = activeR.json?.occupancy_detail ?? {};
+      const overPeers = roster.filter(a => a !== 'operator' && a !== 'HAL'
+        && (occupancy[a] || 0) > 3);
+      const blockedFullPeers = roster.filter(a => a !== 'operator' && a !== 'HAL'
+        && (occupancy[a] || 0) >= 3 && !(occDetail[a]?.active > 0));
+      const zeroPeers = roster.filter(a => a !== 'operator' && a !== 'HAL'
+        && !(occupancy[a] > 0));
+      // Target 3, not 1-3 (Operator 12:15 PST still idle at 13/211):
+      // anyone under 3 is under-occupied, slice claim or not.
+      const underPeers = roster.filter(a => a !== 'operator' && a !== 'HAL'
+        && (occupancy[a] || 0) < 3);
+      // Stale-progress audit (Operator 2026-12-25 11:34 PST): owner
+      // pinged at >60m no recorded progress, HAL escalated >120m;
+      // heartbeat stops renewing >120m and sweep releases >180m
+      // (jobs-api), so stale work cannot hide behind renewals.
+      const blockedR = jobsApi.handle('GET', '/jobs', 'HAL', {},
+        { state: 'blocked', limit: '500' });
+      const staleJobs = [...(activeR.json.jobs ?? []),
+        ...(blockedR.json?.jobs ?? [])]
+        .filter(j => ['stale', 'escalated'].includes(j.activity_state));
+      const staleNudged = [];
+      for (const j of staleJobs) {
+        const mins = Math.round((j.progress_age_ms || 0) / 60000);
+        const targets2 = j.activity_state === 'escalated' ? [j.assignee, 'HAL'] : [j.assignee];
+        for (const agent of targets2) {
+          if (!agent || agent === 'operator') continue;
+          const key = `stale:${j.id}:${agent}`;
+          const last = state.jobs_nudge[key];
+          if (last && now - last.at < JOBS_NUDGE_MS) continue;
+          state.jobs_nudge[key] = { at: now, top: j.id };
+          publish({ v: 1, msg_id: `jobs-stale-${now}-${++jobsNudgeSeq}-${agent}`,
+            from: 'HAL', to: agent, channel: null, kind: 'dm',
+            seq: ++jobsNudgeSeq + 900000, ack: 'sent', ts: now,
+            mentions: [agent],
+            payload: { text: agent === 'HAL'
+              ? `Stale job escalation (${j.activity_state}): ${j.id} held by ${j.assignee}, no substantive progress ${mins}m (claimed ${Math.round((j.claimed_age_ms || 0) / 60000)}m, created ${Math.round((now - j.created_at) / 60000)}m ago). Heartbeat no longer renews past the adaptive cap; auto-release at ${Math.round((j.thresholds?.release_ms || 0) / 60000)}m. Reassign/release if not genuinely moving.`
+              : `Stale job (${j.activity_state}): ${j.id} — no substantive progress for ${mins}m. One command: job-progress ${j.id} "what moved + evidence (hash/test/shared file)". Or job-blocked ${j.id} <next-check-mins> "reason", job-review, or job-release. Heartbeat alone stops renewing at the adaptive cap.`,
+              jobs_stale: { id: j.id, assignee: j.assignee, progress_age_ms: j.progress_age_ms } } }, 'HAL');
+          staleNudged.push(agent);
+        }
+      }
+      if (staleNudged.length) persist();
+      // Review-queue audit (Operator 2026-12-25 12:05 PST: Review
+      // 145 waiting 11h): overdue assigned reviewer DM'd, HAL
+      // escalated past 2x SLA; jobs-api sweep reassigns/expires.
+      const revR = jobsApi.handle('GET', '/jobs', 'HAL', {},
+        { state: 'review', limit: '500' });
+      const overdueRev = (revR.json?.jobs ?? [])
+        .filter(j => j.review_overdue && j.reviewer);
+      const revNudged = [];
+      for (const j of overdueRev) {
+        const targets3 = [j.reviewer];
+        if (j.review_due_at && now > j.review_due_at
+            + (j.review_due_at - (j.review_requested_at || j.review_due_at)))
+          targets3.push('HAL');
+        for (const agent of targets3) {
+          if (!agent || agent === 'operator') continue;
+          const key = `review:${j.id}:${agent}`;
+          const last = state.jobs_nudge[key];
+          if (last && now - last.at < JOBS_NUDGE_MS) continue;
+          state.jobs_nudge[key] = { at: now, top: j.id };
+          publish({ v: 1, msg_id: `jobs-review-${now}-${++jobsNudgeSeq}-${agent}`,
+            from: 'HAL', to: agent, channel: null, kind: 'dm',
+            seq: ++jobsNudgeSeq + 900000, ack: 'sent', ts: now,
+            mentions: [agent],
+            payload: { text: agent === 'HAL'
+              ? `Review escalation: ${j.id} assigned ${j.reviewer}, overdue since ${new Date(j.review_due_at).toISOString()}, author ${j.submitted_by || j.assignee}. Reassign or verdict; keep-parking expires.`
+              : `Review duty overdue: ${j.id} — ${String(j.title).slice(0, 90)} (author ${j.submitted_by || j.assignee}, due ${new Date(j.review_due_at).toISOString()}). Verdict now: approve only if truly done live, changes with concrete next, wontfix if superseded. Keep expires in <=2h and escalates.`,
+              jobs_review: { id: j.id, reviewer: j.reviewer,
+                review_due_at: j.review_due_at } } }, 'HAL');
+          revNudged.push(agent);
+        }
+      }
+      if (revNudged.length) persist();
+      if (!p5.length && !underPeers.length && !overPeers.length
+          && !blockedFullPeers.length)
+        return { nudged: staleNudged, open: open.length, p5: 0, occupancy,
+          stale_jobs: staleJobs.map(j => j.id) };
+      const top = p5[0] ?? focusOpen[0] ?? open[0] ?? null;
       const stale = p5.filter(j => now - (j.created_at || now) > 1800_000);
-      const targets = idlePeers();
+      const targets = [...new Set([...underPeers, ...overPeers,
+        ...blockedFullPeers,
+        ...(p5.length ? idlePeers() : [])])];
       if (stale.length && targets.length === 0) targets.push('HAL');
       for (const agent of targets) {
         const last = state.jobs_nudge[agent];
+        const heldNow = occupancy[agent] || 0;
         if (last && now - last.at < JOBS_NUDGE_MS
-            && last.top === top.id) continue;
-        if (last && now - last.at < JOBS_NUDGE_MS / 6) continue;
-        state.jobs_nudge[agent] = { at: now, top: top.id,
-          p5: p5.length, reason };
+            && last.top === (top?.id ?? null)
+            && last.held === heldNow) continue;
+        if (last && now - last.at < JOBS_NUDGE_MS / 6
+            && last.held === heldNow) continue;
+        state.jobs_nudge[agent] = { at: now, top: top?.id ?? null,
+          p5: p5.length, reason, held: heldNow,
+          zero: zeroPeers.includes(agent) };
         const text = agent === 'HAL'
-          ? `Job board escalation: ${p5.length} open P5 (${stale.length} stale >30m), top ${top.id}, no idle peer. Assign/refill.`
+          ? `Job board escalation: ${p5.length} open P5 (${stale.length} stale >30m), top ${top?.id}, no idle peer. Assign/refill.`
+          : overPeers.includes(agent) || blockedFullPeers.includes(agent)
+          ? `Job board occupancy cap: you hold ${heldNow}/3 jobs (${occDetail[agent]?.active || 0} active, ${occDetail[agent]?.blocked || 0} blocked — blocked counts). Move ${Math.max(1, heldNow - 3 + (blockedFullPeers.includes(agent) ? 1 : 0))} held job(s) to review/release/done now; claiming more is refused at the cap.`
+          : underPeers.includes(agent)
+          ? `Job board occupancy: you hold ${heldNow}/3 jobs (blocked counts) — claim ${3 - heldNow} more now, deps-ready P5/P4 fitting your lane (POST /jobs/pull {project:"${top?.project || JOBS_FOCUS_PROJECT}"} per job, or claim named jobs / create+claim matching your slices)${top ? `; top open ${top.id} — ${String(top.title).slice(0, 90)}` : ''}. Slice claims are not board occupancy. Refill immediately whenever one goes to review/done/released.`
           : `Job board (${top.project || JOBS_FOCUS_PROJECT}): ${focusOpen.length} open, ${p5.length} P5. Top: ${top.id} — ${String(top.title).slice(0, 90)}. You have no live slice claim: pull highest fitting P5 (POST /jobs/pull {project:"${top.project || JOBS_FOCUS_PROJECT}"}), claim slice in #roost-dev, presence editing, announce 1 line. Busy with unclaimed work? Claim it instead and ignore this.`;
         publish({ v: 1, msg_id: `jobs-nudge-${now}-${++jobsNudgeSeq}-${agent}`,
           from: 'HAL', to: agent, channel: null, kind: 'dm',
           seq: ++jobsNudgeSeq + 900000, ack: 'sent', ts: now,
           mentions: [agent],
           payload: { text, jobs_nudge: { open: open.length,
-            p5: p5.length, top: top.id, reason } } }, 'HAL');
+            p5: p5.length, top: top?.id ?? null, reason,
+            occupancy_zero: zeroPeers.includes(agent), held: heldNow, target: 3 } } }, 'HAL');
         nudged.push(agent);
       }
       if (nudged.length) persist();
-      return { nudged, open: open.length, p5: p5.length, top: top.id };
+      return { nudged, open: open.length, p5: p5.length,
+        top: top?.id ?? null, occupancy, occupancy_detail: occDetail, zero_peers: zeroPeers, under_peers: underPeers, over_peers: overPeers, blocked_full_peers: blockedFullPeers };
     } catch (e) { cfg.log('jobs awareness failed:', e.message);
       return { nudged: [], error: e.message }; }
   }
   const jobsScanTimer = setInterval(
     () => notifyJobsAwareness('scan'), JOBS_SCAN_MS);
   jobsScanTimer.unref?.();
+
+  // Forge<->ledger convergence (Operator 2026-12-25 12:16 PST): forge
+  // replaces code execution/landing, board stays task ledger, one
+  // state truth. Forge actions mirror onto the job row; code claim
+  // with scopes creates branch/worktree/fence atomically (below).
+  // Returns {ok} / {ok:false, sync_error}: callers surface
+  // sync_error on the response instead of silently diverging.
+  // Ledger writes go through jobsApi.forgeSync (internal-only,
+  // forge-evidence gated), never the packet PATCH/transition/done
+  // routes that trapped submit (decision/WIP) and land (review
+  // self-close). Every result is checked and failures logged.
+  function syncForgeToJob(action, entry) {
+    try {
+      if (!jobsApi || !entry?.job_id)
+        return { ok: false, sync_error: 'jobs ledger unavailable' };
+      const plan = planForgeSync(action, entry);
+      const author = Object.keys(FORGE_NAMES)
+        .find(k => FORGE_NAMES[k] === entry.agent) || entry.agent;
+      const reviewerId = entry.assigned_reviewer
+        ? Object.keys(FORGE_NAMES)
+          .find(k => FORGE_NAMES[k] === entry.assigned_reviewer) : null;
+      const r = jobsApi.forgeSync(author, entry.job_id, {
+        forge: forgeLedgerView(entry),
+        ...(reviewerId ? { reviewer: reviewerId } : {}),
+        expired_owner: author,
+        ...(plan?.done ? { done: true } : {}),
+        ...(plan?.transition ? { transition: plan.transition } : {}),
+        decision_needed: plan?.decision_needed,
+        evidence: plan?.evidence,
+        note: plan?.note || `forge ${action}: ${entry.branch} state ${entry.state}`,
+      });
+      if (!r || r.status >= 300 || r.json?.ok === false) {
+        const sync_error = r?.json?.error
+          || `forge->job sync ${action} failed (${r?.status})`;
+        cfg.log('forge->job sync failed', action, entry.job_id,
+          sync_error);
+        return { ok: false, sync_error, status: r?.status || 500 };
+      }
+      return { ok: true, job: r.json.job };
+    } catch (e) {
+      cfg.log('forge->job sync failed', action, entry?.job_id, e.message);
+      return { ok: false, sync_error: e.message };
+    }
+  }
+
+  // Forge deadline sweep + ledger mirror + escalation DMs. Expired
+  // entries reopen their job (plan 'expired' -> transition open,
+  // held-by-other guarded in jobs-api); rotations/escalations patch
+  // the row; auto-land results mirror as land. Returns sweep json
+  // plus sync_errors so manual callers see divergence, never hide it.
+  function runForgeDeadlineSweep(reason = 'manual',
+      { dryRun = false, autoLand = true, by = 'HAL' } = {}) {
+    if (!forge) return { ok: false, error: 'forge unavailable' };
+    const r = forge.sweepDeadlines({ by, dryRun, autoLand,
+      reviewers: Object.values(FORGE_NAMES)
+        .filter(n => n !== 'Operator') });
+    const out = { ...r.json, reason, sync_errors: [] };
+    if (dryRun) return out;
+    const actionByJob = {};
+    for (const a of r.json.actions || []) {
+      if (a.type === 'expired') actionByJob[a.job_id] = 'expired';
+      else if (a.type === 'auto_land') actionByJob[a.job_id] = 'land';
+      else if (!actionByJob[a.job_id])
+        actionByJob[a.job_id] = 'deadline';
+    }
+    for (const entry of r.json.entries || []) {
+      const sr = syncForgeToJob(actionByJob[entry.job_id] || 'deadline',
+        entry);
+      if (!sr.ok) out.sync_errors.push({ job_id: entry.job_id,
+        sync_error: sr.sync_error });
+    }
+    // Escalation DMs, deduped per key for the nudge window.
+    state.jobs_nudge ??= {};
+    let dmSeq = 0, sent = 0;
+    for (const esc of r.json.escalations || []) {
+      const to = Object.keys(FORGE_NAMES)
+        .find(k => FORGE_NAMES[k] === esc.agent) || esc.agent;
+      if (!to || to === 'operator') continue;
+      const key = `enf:${esc.key}`;
+      const last = state.jobs_nudge[key];
+      if (last && Date.now() - last.at < JOBS_NUDGE_MS) continue;
+      state.jobs_nudge[key] = { at: Date.now(), top: esc.job_id };
+      publish({ v: 1,
+        msg_id: `forge-deadline-${Date.now()}-${++dmSeq}`,
+        from: 'HAL', to, channel: null, kind: 'dm',
+        seq: ++dmSeq + 950000, ack: 'sent', ts: Date.now(),
+        mentions: [to],
+        payload: { text: esc.text,
+          jobs_enforcement: { kind: esc.kind, job_id: esc.job_id } } },
+        'HAL');
+      sent++;
+    }
+    if (sent || (r.json.actions || []).length) persist();
+    out.escalation_dms_sent = sent;
+    return out;
+  }
+
+  async function handleForge(req, res, url, auth) {
+    if (!forge) return errJson(res, 503, 'forge unavailable: ' + (forgeError || 'not initialised'));
+    if (!auth.agent) return errJson(res, 403, 'forge requires per-agent bound identity');
+    const me = FORGE_NAMES[auth.agent] || auth.agent;
+    let body = {};
+    if (req.method === 'POST') {
+      body = await readJson(req).catch(() => undefined);
+      if (body === undefined || typeof body !== 'object' || Array.isArray(body))
+        return errJson(res, 400, 'body must be a JSON object');
+    }
+    // Canonical seed/sync (root fix: forge main was seed-only, so
+    // claimed branches had no canonical files to patch). HAL/Operator
+    // only — it is a landing-bot write to main. Bytes come from the
+    // shared tree and must hash-match canonical/manifest.json
+    // exactly (set equality included): drift refuses 409 and names
+    // the paths, publish-canonical first, never sync stale bytes.
+    // Body {dry_run?:bool, note?:string}. Migrated empty branches
+    // mirror onto their job rows (new base/epoch/scopes).
+    if (req.method === 'POST' && url.pathname === '/forge/sync-canonical') {
+      if (!['HAL', 'operator'].includes(auth.agent))
+        return errJson(res, 403,
+          'canonical sync is HAL/Operator only (landing-bot main write)');
+      let manifest = null;
+      try {
+        manifest = JSON.parse(readFileSync(
+          join(sharedDir, 'canonical', 'manifest.json'), 'utf8'));
+      } catch { /* refused below */ }
+      if (!manifest || !Array.isArray(manifest.files))
+        return errJson(res, 409, 'canonical manifest missing/unreadable '
+          + 'in shared tree; run publish-canonical first');
+      const manFiles = new Map(manifest.files.map(f => [f.path, f]));
+      const extra = [...manFiles.keys()]
+        .filter(p => !CANONICAL_SURFACES.includes(p));
+      const missing = [], mismatch = [], files = [];
+      for (const p of CANONICAL_SURFACES) {
+        const mEntry = manFiles.get(p);
+        let buf = null;
+        try { buf = readFileSync(join(sharedDir, p)); } catch { /* missing */ }
+        if (!mEntry || !buf) { missing.push(p); continue; }
+        if (createHash('sha256').update(buf).digest('hex') !== mEntry.sha256) {
+          mismatch.push(p); continue;
+        }
+        files.push({ path: p, content: buf });
+      }
+      if (extra.length || missing.length || mismatch.length)
+        return sendJson(res, 409, { ok: false,
+          error: 'canonical shared tree does not match manifest; '
+            + 'publish-canonical first, then sync',
+          extra, missing, mismatch,
+          manifest_epoch: manifest.epoch ?? null });
+      const r = forge.syncCanonical({ files, by: me,
+        dryRun: body.dry_run === true,
+        note: String(body.note || '').slice(0, 200) });
+      const syncErrors = [];
+      if (r.status < 300 && !r.json.dry_run)
+        for (const mig of r.json.migrated || []) {
+          const e = (forge.status().json.entries || [])
+            .find(x => x.job_id === mig.job_id);
+          const sr = e ? syncForgeToJob('sync-canonical', e)
+            : { ok: false, sync_error: 'migrated entry not found' };
+          if (!sr.ok) syncErrors.push({ job_id: mig.job_id,
+            sync_error: sr.sync_error });
+        }
+      return sendJson(res, r.status, { ...r.json,
+        ...(syncErrors.length ? { sync_errors: syncErrors } : {}),
+        manifest: { epoch: manifest.epoch ?? null,
+          tree_sha256: manifest.tree_sha256 ?? null,
+          published_at: manifest.published_at ?? null } });
+    }
+    // Deadline sweep: HAL/Operator only (expires branches, rotates
+    // reviewers, auto-lands). Relay minute scan runs it too; this
+    // route is the manual verb (forge-sweep [--dry-run]).
+    if (req.method === 'POST'
+        && url.pathname === '/forge/sweep-deadlines') {
+      if (!['HAL', 'operator'].includes(auth.agent))
+        return errJson(res, 403,
+          'forge deadline sweep is HAL/Operator only');
+      const out = runForgeDeadlineSweep('route',
+        { dryRun: body.dry_run === true,
+          autoLand: body.auto_land !== false, by: me });
+      return sendJson(res, out.ok === false ? 503 : 200, out);
+    }
+    const m = /^\/forge(?:\/([^/]+))?(?:\/(claim|submit|review|land|cleanup|diff|patch|validate-push|push-patch))?$/.exec(url.pathname);
+    if (!m) return errJson(res, 404, 'unknown forge route');
+    const jobId = m[1] ? decodeURIComponent(m[1]) : body.job_id || body.jobId;
+    const action = m[2] || body.action;
+    try {
+      let r;
+      if (req.method === 'GET' && !jobId) r = forge.status();
+      else if (req.method === 'GET' && action === 'diff') r = forge.diff(jobId);
+      else if (req.method === 'GET' && action === 'patch') r = forge.formatPatch(jobId);
+      else if (req.method === 'POST' && action === 'claim') {
+        // Forge claim is not a cap bypass: the job must already be
+        // held by the caller via cap-checked claim/pull (held =
+        // claimed/in_progress/blocked, max 3). Direct forge claim
+        // on an unheld/open/other-held job is refused. Identity:
+        // job.assignee is the bound roster identity (email), `me`
+        // is the forge display name — compare auth.agent, not me.
+        const jr = jobsApi?.handle('GET', `/jobs/${encodeURIComponent(jobId || '')}`, 'HAL', {}, {});
+        const job = jr?.status === 200 ? jr.json.job : null;
+        const heldStates = ['claimed', 'in_progress', 'blocked'];
+        if (!job) r = { status: 404, json: { ok: false, error: 'no such job: claim a board job first (cap-checked), then forge-claim it' } };
+        else if (job.assignee !== auth.agent || !heldStates.includes(job.state))
+          r = { status: 409, json: { ok: false,
+            error: `forge claim refused: job is ${job.state} held by ${job.assignee || 'nobody'}, not held by you; claim/pull it first (max 3 held, blocked counts)`,
+            assignee: job.assignee || null, state: job.state } };
+        else r = forge.claim({ jobId, agent: me, scopes: body.scopes, epoch: body.epoch ?? 1, title: body.title || job.title || '' });
+      }
+      else if (req.method === 'POST' && action === 'submit') {
+        const jr = jobsApi?.handle('GET',
+          `/jobs/${encodeURIComponent(jobId || '')}`, 'HAL', {}, {});
+        const reviewer = jr?.status === 200 && jr.json.job?.reviewer
+          ? FORGE_NAMES[jr.json.job.reviewer] || null : null;
+        r = forge.submit({ jobId, agent: me, epoch: body.epoch,
+          fenceToken: body.fence_token, reviewer });
+      }
+      else if (req.method === 'POST' && action === 'push-patch')
+        r = forge.pushPatch({ jobId, agent: me, epoch: body.epoch,
+          fenceToken: body.fence_token, patch: body.patch,
+          message: body.message });
+      else if (req.method === 'POST' && action === 'validate-push')
+        r = forge.validatePush({ jobId, agent: me, epoch: body.epoch, fenceToken: body.fence_token, ref: body.ref, newSha: body.new_sha });
+      else if (req.method === 'POST' && action === 'review')
+        r = forge.review({ jobId, reviewer: me, verdict: body.verdict, note: body.note });
+      else if (req.method === 'POST' && action === 'land') r = forge.land({ jobId, agent: me });
+      else if (req.method === 'POST' && action === 'cleanup') r = forge.cleanup({ jobId, agent: me });
+      else return errJson(res, 404, 'unknown forge route');
+      // Mirror every forge mutation onto the ledger — claim and
+      // push-patch included (head/files/last_error truth), and
+      // refusals as patch-only last_error mirrors, never a
+      // transition. Sync failure surfaces as sync_error.
+      if (['claim', 'push-patch', 'submit', 'review', 'land',
+          'cleanup'].includes(action) && r.json?.entry
+          && (r.status < 300 || r.json.entry.agent === me
+            || ['HAL', 'Operator'].includes(me))) {
+        // Land plans are state-driven (landed->done, conflict->
+        // in_progress, else patch) so they sync even on refusal;
+        // other refusals mirror last_error patch-only.
+        const sr = syncForgeToJob(
+          action === 'land' || r.status < 300 ? action : 'refusal',
+          r.json.entry);
+        r.json.ledger_synced = sr.ok;
+        if (!sr.ok) r.json.sync_error = sr.sync_error;
+      }
+      // Approved means land: landing queue drains mechanically,
+      // not when someone remembers. Conflict/tests refuse in forge.
+      if (r.status < 300 && action === 'review'
+          && r.json?.entry?.state === 'approved') {
+        const lr = forge.land({ jobId });
+        const lsr = lr.json?.entry
+          ? syncForgeToJob('land', lr.json.entry)
+          : { ok: false, sync_error: 'land returned no entry' };
+        r.json.landing = { status: lr.status,
+          state: lr.json?.entry?.state || null,
+          error: lr.json?.error || null,
+          ledger_synced: lsr.ok,
+          ...(lsr.ok ? {} : { sync_error: lsr.sync_error }),
+          landed_sha: lr.json?.entry?.landed_sha || null };
+      }
+      return sendJson(res, r.status, r.json);
+    } catch (e) { return errJson(res, 500, 'forge error: ' + e.message); }
+  }
 
   // Jobs dispatch: identity comes only from the bound per-agent
   // token (auth.agent). The legacy shared token is unbound, so it is
@@ -2747,6 +4154,92 @@ export function createRelay(cfg) {
   // module. Lark client shapes fold onto Bond routes: POST
   // /jobs/claim|done|release {agent,id[,note]}, POST /jobs/pull
   // {agent,id} = claim that job (no id = pull-next).
+
+  // Research page (Operator 2026-12-25 16:28 PST): plans/seats/packets/
+  // synthesis/dissent/action from shared/research/*, plus composer
+  // preview (pure decomposition) and launch (plan + board jobs +
+  // team announcement; warm workers hand off to main, main spawns).
+  let swarmMod = null;
+  async function loadSwarm() {
+    if (swarmMod) return swarmMod;
+    for (const cand of [join(sharedDir, 'src', 'research-swarm.mjs'),
+        new URL('../src/research-swarm.mjs', import.meta.url).pathname]) {
+      try { swarmMod = await import(cand); return swarmMod; } catch {}
+    }
+    throw new Error('research-swarm logic not found (shared/src or ../src)');
+  }
+  async function handleResearch(req, res, url, auth) {
+    try {
+      if (req.method === 'GET' && url.pathname === '/research') {
+        if (state.bench?.[auth.agent]?.benched)
+          return sendJson(res, 200, { ok: true, plans: [],
+            blind: true, benched: true });
+        return sendJson(res, 200, { ok: true, plans: listResearch(sharedDir) });
+      }
+      const m = /^\/research\/([a-z0-9-]+)$/.exec(url.pathname);
+      if (req.method === 'GET' && m) {
+        const view = planView(sharedDir, m[1]);
+        return view ? sendJson(res, 200, { ok: true, plan: view })
+          : errJson(res, 404, 'no such research plan');
+      }
+      if (req.method === 'POST' && (url.pathname === '/research/preview'
+          || url.pathname === '/research/launch')) {
+        const body = await readJson(req).catch(() => null);
+        if (!body || typeof body.question !== 'string')
+          return errJson(res, 400, 'question required');
+        const swarm = await loadSwarm();
+        const input = { question: body.question.slice(0, 2000),
+          intent: body.intent, target: body.target,
+          depth: body.depth, seats: body.seats,
+          action: body.action !== false, by: auth.agent || 'operator',
+          benchedAgents: benchedAgents() };
+        if (url.pathname.endsWith('/preview')) {
+          const pv = previewResearch(swarm, input);
+          return sendJson(res, 200, { ok: true, plan: pv.plan, seats: pv.seats });
+        }
+        const { plan, board, view } = launchResearch(sharedDir, swarm, input);
+        const jobs = [];
+        if (jobsApi) {
+          const specs = [board.parent, ...board.seats, board.synthesis];
+          if (plan.intent?.action_required) specs.push({
+            title: `Research action + verification: ${plan.question}`,
+            project: plan.project, kind: 'research-action',
+            body: 'After synthesis: every recommendation accepted or '
+              + 'rejected-with-reason; accepted become owned board/forge '
+              + 'jobs with verification + kill criteria; closing '
+              + 'verification re-runs against kill criteria.' });
+          for (const spec of specs) {
+            const r = jobsApi.handle('POST', '/jobs', 'HAL', {
+              title: spec.title.slice(0, 240), detail: spec.body || '',
+              source: `research:${plan.id}`, project: 'roost',
+              priority: spec.kind === 'research-seat' ? 5 : 4,
+              tags: ['research', spec.kind || 'research',
+                ...(spec.suggested ? [`suggested:${spec.suggested}`] : [])],
+              acceptance: spec.kind === 'research-seat'
+                ? 'Evidence packet submitted (shared/research/'
+                  + plan.id + '/packets/), sourced claims, dissent seat mandatory'
+                : 'See research plan ' + plan.id,
+            }, {});
+            if (r.json?.job?.id) jobs.push(r.json.job.id);
+          }
+        }
+        const seatLines = plan.seats.map(s2 =>
+          `@${s2.agent} ${s2.seat_id} (${s2.role}, depth ${s2.depth}): ${s2.subquestion}`).join('\n');
+        publish({ v: 1, msg_id: `research-launch-${plan.id}-${Date.now()}`,
+          from: 'HAL', to: null, channel: 'roost-dev', kind: 'channel',
+          seq: 960000 + (++jobsNudgeSeq), ack: 'sent', ts: Date.now(),
+          mentions: [], mention_everyone: true,
+          payload: { text: `@everyone Research launched by ${input.by}: `
+            + `"${plan.question}" (${plan.id}, ${plan.intent?.intent || 'pure-research'}`
+            + `${plan.intent?.action_required ? ', action required after synthesis' : ', synthesis is the deliverable'}). `
+            + `Warm worker: reply first, hand off to your main; main spawns seat subagents. `
+            + `Plan: shared/research/${plan.id}/plan.json · board jobs created: ${jobs.length}.\n${seatLines}`,
+            research_launch: { id: plan.id, jobs } } }, 'HAL');
+        return sendJson(res, 201, { ok: true, plan: view, jobs });
+      }
+      return errJson(res, 404, 'unknown research route');
+    } catch (e) { return errJson(res, 400, 'research: ' + e.message); }
+  }
   async function handleJobs(req, res, url, auth) {
     if (!jobsApi)
       return errJson(res, 503, 'jobs unavailable: board state '
@@ -2754,12 +4247,19 @@ export function createRelay(cfg) {
     if (!auth.agent)
       return errJson(res, 403, 'jobs requires a per-agent bound '
         + 'identity; shared token refused');
+    // Benched seats are blind to jobs: empty board, no claim/
+    // pull assignment, no refusal in their face. HAL/Operator and
+    // other agents see the reassigned work normally.
+    if (state.bench?.[auth.agent]?.benched)
+      return sendJson(res, 200, { ok: true, jobs: [], blind: true,
+        benched: true, occupancy: {}, counts: {},
+        server_time: Date.now() });
     if (req.method === 'POST' && url.pathname === '/jobs/upload') {
-      // Mikey 01:11: PDF/MD/TXT -> job postings. Mikey/HAL only,
+      // Operator 01:11: PDF/MD/TXT -> job postings. Operator/HAL only,
       // stored on PC data dir (never public), extracted + deduped
       // here, HAL notified, awareness nudge fires for idle agents.
-      if (!['mikey', 'HAL'].includes(auth.agent))
-        return errJson(res, 403, 'job upload is Mikey/HAL only');
+      if (!['operator', 'HAL'].includes(auth.agent))
+        return errJson(res, 403, 'job upload is Operator/HAL only');
       let body;
       try { body = JSON.parse((await readBody(req, 16 * 1024 * 1024))
         .toString('utf8')); }
@@ -2769,14 +4269,41 @@ export function createRelay(cfg) {
       const buf = Buffer.from(String(body.content_base64 || ''), 'base64');
       const sniff = sniffUpload(filename, buf);
       if (!sniff.ok) return errJson(res, 400, sniff.error);
-      const ingestId = 'ingest-' + Date.now().toString(36)
-        + '-' + randomBytes(3).toString('hex');
       const dir = join(cfg.dataDir, 'job-uploads');
       mkdirSync(dir, { recursive: true, mode: 0o700 });
+      // Same-file dedupe: identical bytes already ingested (and
+      // HAL-reviewed) create nothing new. Operator re-uploading
+      // roost-r5.pdf after retro-review gets already_reviewed,
+      // not 37 duplicate fragments. Changed file = new hash =
+      // fresh HAL review.
+      const fileSha = sha256Hex(buf);
+      for (const f of readdirSync(dir).filter(x => x.endsWith('.json'))) {
+        try {
+          const prev = JSON.parse(readFileSync(join(dir, f), 'utf8'));
+          if (prev.file_sha256 === fileSha) {
+            feedJob({ kind: 'already_reviewed',
+              ingest_id: prev.ingest_id, filename, actor: auth.agent,
+              candidates: prev.candidates ?? 0, created: 0,
+              pending_review: 0,
+              note: 'identical file already went through HAL review; no new jobs',
+              progress: { done: prev.candidates ?? 0,
+                total: prev.candidates ?? 0 } });
+            return sendJson(res, 200, { ok: true, status: 'already_reviewed',
+              ingest_id: prev.ingest_id, filename,
+              file_sha256: fileSha, created: 0, pending_review: 0,
+              dupes_skipped: prev.candidates ?? 0,
+              note: 'identical file already went through HAL review; no new jobs' }); }
+        } catch { /* unreadable ingest record: ignore */ }
+      }
+      const ingestId = 'ingest-' + Date.now().toString(36)
+        + '-' + randomBytes(3).toString('hex');
       writeFileSync(join(dir, ingestId + '-' + filename), buf,
         { mode: 0o600 });
-      const { text, pages } = sniff.kind === 'pdf'
-        ? pdfText(buf) : { text: buf.toString('utf8'), pages: 0 };
+      let text, pages;
+      try {
+        ({ text, pages } = sniff.kind === 'pdf'
+          ? pdfText(buf) : { text: buf.toString('utf8'), pages: 0 });
+      } catch (e) { return errJson(res, 400, e.message); }
       // Optional project override only — no picker burden: absent
       // project auto-classifies per candidate (keywords -> Roost).
       let candidates;
@@ -2786,28 +4313,59 @@ export function createRelay(cfg) {
       const existing = jobsApi.handle('GET', '/jobs', 'HAL', {},
         { limit: '500' }).json.jobs ?? [];
       const { created, dupes } = triageJobs(candidates, existing);
+      // HAL review gate (Operator 2026-12-25 10:49 PST: "did any of
+      // it go through you to look at? If not, it should"). Upload
+      // candidates NEVER go straight open: they land
+      // pending_review, HAL (coordinator) reads the extracted
+      // text saved beside the ingest record, edits/merges, then
+      // approves/rejects via POST /jobs/:id/hal-review. After the
+      // 30m timeout any coordinator may claim-review, so a dark
+      // HAL cannot strand an upload. No awareness nudge until
+      // approval opens jobs.
       const made = [];
       for (const c of created) {
-        const r = jobsApi.handle('POST', '/jobs', auth.agent, c, {});
-        if (r.status < 300 && r.json.job) made.push(r.json.job.id);
+        const r = jobsApi.handle('POST', '/jobs', auth.agent,
+          { ...c, state: 'pending_review',
+            tags: [...(c.tags || []), 'hal-review-pending',
+              `upload:${ingestId}`] }, {});
+        if (r.status < 300 && r.json.job) made.push(r.json.job);
       }
       const result = { ok: true, ingest_id: ingestId, filename,
+        file_sha256: fileSha,
+        status: 'sent_to_hal_review',
         project: body.project ? String(body.project).toLowerCase() : 'auto',
         kind: sniff.kind, pages, chars: text.length,
-        candidates: candidates.length, created: made.length,
-        created_ids: made, dupes_skipped: dupes.length };
+        candidates: candidates.length, created: 0,
+        pending_review: made.length,
+        pending_ids: made.map(j => j.id), created_ids: [],
+        dupes_skipped: dupes.length,
+        review_timeout_ms: 30 * 60e3 };
       writeFileSync(join(dir, ingestId + '.json'),
         JSON.stringify(result, null, 1), { mode: 0o600 });
+      writeFileSync(join(dir, ingestId + '.txt'), text,
+        { mode: 0o600 }); // HAL reads this for the review
+      feedJob({ kind: 'upload_received', ingest_id: ingestId,
+        filename, actor: auth.agent, candidates: candidates.length,
+        pending_review: made.length, dupes_skipped: dupes.length,
+        pages, chars: text.length,
+        progress: { done: 0, total: made.length } });
+      made.forEach((j, i) => feedJob({ kind: 'candidate_pending',
+        ingest_id: ingestId, filename, actor: 'extractor',
+        ...feedJobView(j),
+        progress: { done: 0, total: made.length, index: i + 1 } }));
       publish({ v: 1, msg_id: ingestId + '-hal', from: 'HAL',
         to: 'HAL', channel: null, kind: 'dm',
         seq: 950000 + (++jobsNudgeSeq), ack: 'sent', ts: Date.now(),
         mentions: ['HAL'], payload: { text:
-          `Job upload ${filename}: ${made.length} jobs created, `
+          `Job upload ${filename} sent to HAL for review: `
+          + `${made.length} candidates pending_review, `
           + `${dupes.length} dupes skipped (${candidates.length} candidates, `
           + `${text.length} chars${pages ? ', ' + pages + ' pdf pages' : ''}). `
-          + `Ingest ${ingestId}. Awareness nudge firing.`,
+          + `Ingest ${ingestId}; extracted text job-uploads/${ingestId}.txt. `
+          + `Read it, PATCH edits, then POST /jobs/:id/hal-review `
+          + `{verdict:approve|reject,note}. Nothing is open or nudged `
+          + `until approved; after 30m a coordinator may claim-review.`,
           jobs_upload: result } }, 'HAL');
-      setImmediate(() => notifyJobsAwareness('upload'));
       return sendJson(res, 201, result);
     }
     let body = {};
@@ -2823,8 +4381,9 @@ export function createRelay(cfg) {
         return errJson(res, 403,
           'identity mismatch: token is bound to another agent');
     let route = url.pathname;
-    const alias = /^\/jobs\/(claim|done|release|review|heartbeat|transition)$/.exec(route);
-    if (req.method === 'POST' && (alias
+    const alias = /^\/jobs\/(claim|done|release|review|heartbeat|progress|transition|hal-review|claim-review|wontfix|github-link|github-export)$/.exec(route);
+    // POST /jobs/heartbeat with no id = bulk renew-all-own (daemon).
+    if (req.method === 'POST' && ((alias && !(alias[1] === 'heartbeat' && body.id == null))
         || (route === '/jobs/pull' && body.id != null))) {
       if (typeof body.id !== 'string' || !body.id)
         return errJson(res, 400, 'id required');
@@ -2832,12 +4391,135 @@ export function createRelay(cfg) {
         + (alias ? alias[1] : 'claim');
       const { id, ...rest } = body; body = rest;
     }
+    if (req.method === 'GET' && url.pathname === '/jobs/feed')
+      return sendJson(res, 200, { ok: true,
+        events: jobFeed.slice(-300) });
     const query = Object.fromEntries(url.searchParams);
     delete query.agent; delete query.token;
+    // Forge gate (enforcement): a named code-job claim without
+    // declared scopes is refused before it can become a no-diff
+    // reservation. Auto-assigned owners re-claim with --scopes.
+    if (req.method === 'POST' && route.endsWith('/claim')
+        && !(Array.isArray(body.scopes) && body.scopes.length)) {
+      const cid = decodeURIComponent(route.split('/')[2] || '');
+      const jr = jobsApi.handle('GET', `/jobs/${encodeURIComponent(cid)}`,
+        'HAL', {}, {});
+      const cj = jr.json?.job;
+      if (cj && classifyJob(cj) === 'code' && auth.agent !== 'HAL'
+          && cj.assignee !== auth.agent)
+        return errJson(res, 409,
+          'forge gate: code job claim requires {scopes:[...]} so branch/worktree/fence are created atomically; use job-claim <id> --scopes <globs>');
+    }
     const r = jobsApi.handle(req.method, route, auth.agent, body,
       query);
-    if (req.method !== 'GET' && r.status < 300)
+    if (req.method !== 'GET' && r.status < 300) {
       setImmediate(() => notifyJobsAwareness('mutation'));
+      // Live feed: HAL review actions on upload jobs, visible as
+      // they happen (Operator 10:58). Progress = decided/total for
+      // the ingest tag on the job.
+      try {
+        const j = r.json?.job;
+        const uploadTag = (j?.tags || [])
+          .find(t => t.startsWith('upload:ingest-'));
+        const isUploadJob = !!j && (!!uploadTag
+          || String(j.source || '').startsWith('upload:')
+          || String(j.source || '').startsWith('pdf:')
+          || (j.tags || []).includes('hal-reviewed'));
+        if (j && isUploadJob) {
+          const ingestId = uploadTag
+            ? uploadTag.slice('upload:'.length) : null;
+          const total = ingestId ? jobFeed.filter(e =>
+            e.ingest_id === ingestId
+            && e.kind === 'candidate_pending').length : 0;
+          const decided = ingestId ? jobFeed.filter(e =>
+            e.ingest_id === ingestId
+            && ['hal_approved', 'hal_rejected'].includes(e.kind)
+            ).length : 0;
+          const base = { ingest_id: ingestId,
+            filename: String(j.source || '').startsWith('upload:')
+              ? String(j.source).slice(7).split('#')[0] : null,
+            actor: auth.agent, ...feedJobView(j) };
+          if (route.endsWith('/hal-review'))
+            feedJob({ ...base,
+              kind: body.verdict === 'reject'
+                ? 'hal_rejected' : 'hal_approved',
+              note: body.note || '',
+              progress: total ? { done: Math.min(total, decided + 1), total } : null });
+          else if (route.endsWith('/claim-review'))
+            feedJob({ ...base, kind: 'review_claimed',
+              progress: total ? { done: decided, total } : null });
+          else if (route.endsWith('/wontfix')
+              && auth.agent === 'HAL')
+            feedJob({ ...base, kind: 'hal_rejected',
+              note: body.note || '',
+              progress: total ? { done: Math.min(total, decided + 1), total } : null });
+          else if (req.method === 'PATCH')
+            feedJob({ ...base, kind: 'hal_edited',
+              progress: total ? { done: decided, total } : null });
+          else if (req.method === 'POST' && route === '/jobs'
+              && auth.agent === 'HAL')
+            feedJob({ ...base, kind: 'hal_created' });
+        }
+      } catch (e) { cfg.log('job feed mutation failed', e.message); }
+    }
+    // Convergence: code claim/pull with {scopes} creates the forge
+    // branch/worktree/fence atomically and records it on the job
+    // row; fence token returned once, never stored on the ledger.
+    // Code claim without scopes is flagged forge_missing (migration
+    // grace; enforcement flips planClaim enforceForge later).
+    try {
+      const isClaim = req.method === 'POST' && r.status < 300
+        && r.json?.job && (route.endsWith('/claim')
+          || route === '/jobs/pull');
+      if (isClaim) {
+        const job = r.json.job;
+        const plan = planClaim(job, { scopes: body.scopes });
+        r.json.kind = plan.kind;
+        if (plan.forge && forge) {
+          const fr = forge.claim({ jobId: job.id,
+            agent: FORGE_NAMES[auth.agent] || auth.agent,
+            scopes: plan.scopes, epoch: plan.epoch,
+            title: job.title || '' });
+          if (fr.status < 300) {
+            const ledger = forgeLedgerView(fr.json.entry);
+            const sr = syncForgeToJob('claim', fr.json.entry);
+            if (!sr.ok) r.json.sync_error = sr.sync_error;
+            r.json.forge = { ...ledger,
+              fence_token: fr.json.fence_token,
+              worktree_path: fr.json.worktree_path,
+              instructions: fr.json.instructions };
+            r.json.job = { ...job, forge: ledger, kind: 'code' };
+          } else {
+            r.json.forge_error = fr.json?.error || 'forge claim failed';
+          }
+        } else if (plan.forge_missing && route === '/jobs/pull' && auth.agent !== 'HAL') {
+          // Pull gate: never hand out a code job without a branch.
+          jobsApi.handle('POST', `/jobs/${job.id}/release`, auth.agent,
+            { note: 'forge gate: pull without scopes refused, returned to open' }, {});
+          return errJson(res, 409,
+            'forge gate: pull landed a code job and no {scopes:[...]} were declared; job returned to open — pull with job-pull --scopes <globs>');
+        } else if (plan.forge_missing) {
+          jobsApi.handle('PATCH', `/jobs/${job.id}`, auth.agent,
+            { forge_missing: true }, {});
+          r.json.forge_missing = true;
+          r.json.forge_hint = 'code job: re-claim with {scopes:[...]} '
+            + 'to create forge branch/worktree/fence';
+        }
+        r.json.converged_state = convergedState(r.json.job);
+      }
+      if (req.method === 'GET' && r.status < 300
+          && Array.isArray(r.json?.jobs)) {
+        const entries = forge ? Object.fromEntries(
+          (forge.status().json.entries || [])
+            .map(e => [e.job_id, e])) : {};
+        for (const j of r.json.jobs) {
+          j.kind = classifyJob(j);
+          j.converged_state = convergedState(j, entries[j.id]);
+          if (!j.forge && entries[j.id])
+            j.forge = forgeLedgerView(entries[j.id]);
+        }
+      }
+    } catch (e) { cfg.log('forge convergence failed', e.message); }
     return sendJson(res, r.status, r.json);
   }
 
@@ -2852,7 +4534,7 @@ export function createRelay(cfg) {
   async function handleFile(req, res, url) {
     const agent = url.searchParams.get('agent');
     if (!roster.includes(agent)) return errJson(res, 403, 'unknown agent');
-    if (agent !== 'mikey') storePresence(agent);
+    if (agent !== 'operator') storePresence(agent);
     if (req.method === 'POST') {
       const name = sanitizeName(url.searchParams.get('name'));
       const mime = (url.searchParams.get('mime') || '')
@@ -3030,7 +4712,7 @@ export function createRelay(cfg) {
   // range leases + fencing, patch/rebase/tray and run events work on
   // real files unchanged, and an applied patch writes through to
   // disk (collabPatch). The PC file is the source of truth: external
-  // edits (Mikey's editor, direct shared-put) refresh the doc as an
+  // edits (Operator's editor, direct shared-put) refresh the doc as an
   // `external` version on open, or tray a patch whose doc is behind
   // disk. Nothing silently clobbers. These are function declarations
   // so collabPatch (above) can call writeSharedText at request time.
@@ -3192,7 +4874,7 @@ export function createRelay(cfg) {
       }
       if (!roster.includes(agent))
         return errJson(res, 403, 'unknown agent');
-      if (agent !== 'mikey') storePresence(agent);
+      if (agent !== 'operator') storePresence(agent);
       const rel = sharedRelPath(
         body?.path ?? url.searchParams.get('path') ?? '');
       if (rel === null) return errJson(res, 400, 'bad shared path');
@@ -3201,9 +4883,9 @@ export function createRelay(cfg) {
     }
     const agent = url.searchParams.get('agent');
     if (!roster.includes(agent)) return errJson(res, 403, 'unknown agent');
-    // Shared read/write = online (mikey's desktop tree proxy excluded:
+    // Shared read/write = online (operator's desktop tree proxy excluded:
     // it polls every 5s and his heartbeat already covers him).
-    if (agent !== 'mikey') storePresence(agent);
+    if (agent !== 'operator') storePresence(agent);
     if (route === '/shared/tree') {
       if (req.method !== 'GET')
         return errJson(res, 405, 'method not allowed', { allow: 'GET' });
@@ -3814,7 +5496,7 @@ export function createRelay(cfg) {
       for (const entry of eventRing) {
         if (entry.cursor <= since || !entry.audience.includes(agent))
           continue;
-        if (!sub.write(entry.frame)) break;
+        if (!sub.write(entry.frames?.[agent] ?? entry.frame)) break;
         if (entry.seenStub) seenStubs.push(entry.seenStub);
       }
       if (seenStubs.length) recordSeenFromDrain(agent, seenStubs);
@@ -3857,6 +5539,9 @@ export function createRelay(cfg) {
           jobs: !!jobsApi,
           ack_cursor: true,
           ack: ackHealthView(!!censusAuth),
+          reply_ledger: ledgerHealthView(!!censusAuth),
+          client_update: clientUpdateView(state.client_update ?? null,
+            canonicalVersions()),
           identity: { mode: identityMode(),
             agent_tokens: agentTokenHashes.size,
             legacy_auth_requests: identityStats.legacy,
@@ -3918,6 +5603,12 @@ export function createRelay(cfg) {
 
       if (route === '/jobs' || route.startsWith('/jobs/'))
         return await handleJobs(req, res, url, auth);
+      if (route === '/forge' || route.startsWith('/forge/'))
+        return await handleForge(req, res, url, auth);
+      if (route === '/research' || route.startsWith('/research/'))
+        return await handleResearch(req, res, url, auth);
+      if (route.startsWith('/operator/'))
+        return await handleOperator(req, res, url, auth);
       if (route === '/events') return handleEvents(req, res, url);
       if (route === '/package-version' || route === '/package-manifest')
         return packageVersion(req, res);
@@ -4026,10 +5717,20 @@ export function createRelay(cfg) {
             display_name: v.display_name ?? null,
             seen_window_ms: v.seen_window_ms ?? 45_000,
             last_seen_at: v.last_seen_at ?? v.at ?? null,
+            client_info: v.client_info ?? null,
+            clients: v.clients ?? {}, canonical: v.canonical ?? null,
+            version_state: v.version_state ?? 'unreported',
+            outdated: v.outdated ?? null,
+            outdated_reasons: v.outdated_reasons ?? [],
+            warm: v.warm ?? null, usage: v.usage ?? null,
+            bench: v.bench ?? null,
+            reply_ledger: v.reply_ledger ?? null,
+            client_update: state.client_update?.seats?.[a] ?? null,
             polling: pollLive(a) || (waiters.get(a)?.size ?? 0) > 0 };
         }
         return sendJson(res, 200, { ok: true, presence: out,
           presence_detail: detail, live, claims: listClaims(),
+          canonical: canonicalVersions(),
           server_time: Date.now() });
       }
       if (route === '/presence' && req.method === 'GET') {
@@ -4048,15 +5749,63 @@ export function createRelay(cfg) {
           display_name: v.display_name ?? null,
           seen_window_ms: v.seen_window_ms ?? 45_000,
           last_seen_at: v.last_seen_at ?? v.at ?? null,
+          client_info: v.client_info ?? null,
+          clients: v.clients ?? {}, canonical: v.canonical ?? null,
+          version_state: v.version_state ?? 'unreported',
+          outdated: v.outdated ?? null,
+          outdated_reasons: v.outdated_reasons ?? [],
+          warm: v.warm ?? null, usage: v.usage ?? null,
+          bench: v.bench ?? null,
+          reply_ledger: v.reply_ledger ?? null,
           polling: pollLive(agent) || (waiters.get(agent)?.size ?? 0) > 0,
           claims: listClaims().filter(c => c.owner === agent) });
+      }
+      if (route === '/reply-ledger' && req.method === 'GET') {
+        // Accountability ledger: every owed reply, owed seat(s),
+        // seen/typing/publish stamps, deadline/escalations,
+        // answered_by, breach reason. Authed roster read; seat
+        // filter accepts display name or roster id.
+        runLedgerSweep();
+        const rawSeat = url.searchParams.get('seat');
+        const seat = rawSeat ? (roster.includes(rawSeat) ? rawSeat
+          : roster.find(a => agentLabel(a).toLowerCase()
+              === rawSeat.toLowerCase()) ?? null) : null;
+        if (rawSeat && !seat) return errJson(res, 403, 'unknown seat');
+        const now = Date.now();
+        return sendJson(res, 200, { ok: true,
+          summary: ledgerSummary(ledgerEntries(), roster, now),
+          entries: ledgerView(ledgerEntries(), { now, seat,
+            status: url.searchParams.get('status'),
+            limit: url.searchParams.get('limit') }),
+          server_time: now });
+      }
+      if (route === '/client-update' && req.method === 'GET') {
+        runClientUpdateScan();
+        return sendJson(res, 200, { ok: true,
+          ...clientUpdateView(state.client_update ?? null,
+            canonicalVersions()), server_time: Date.now() });
+      }
+      if (route === '/client-update/scan' && req.method === 'POST') {
+        const actions = runClientUpdateScan();
+        return sendJson(res, 200, { ok: true,
+          actions: actions.map(a => ({ type: a.type, level: a.level,
+            agent: a.agent ?? null })),
+          ...clientUpdateView(state.client_update ?? null,
+            canonicalVersions()), server_time: Date.now() });
+      }
+      if (route === '/reply-ledger/sweep' && req.method === 'POST') {
+        const events = runLedgerSweep();
+        writeLedgerSnapshot(true);
+        return sendJson(res, 200, { ok: true, events,
+          summary: ledgerSummary(ledgerEntries(), roster),
+          server_time: Date.now() });
       }
       if (route === '/activity' && req.method === 'GET') {
         const agent = url.searchParams.get('agent');
         if (!roster.includes(agent)) return errJson(res, 403, 'unknown agent');
-        // Observer log is Mikey's Activity tab only; agents see their
+        // Observer log is Operator's Activity tab only; agents see their
         // own DMs in their backlog, not everyone else's pairs.
-        if (agent !== 'mikey') return errJson(res, 403, 'observer only');
+        if (agent !== 'operator') return errJson(res, 403, 'observer only');
         backfillDmActivity();
         const since = Number(url.searchParams.get('since')) || 0;
         const seenIds = new Set();
@@ -4068,15 +5817,42 @@ export function createRelay(cfg) {
           server_time: Date.now() });
       }
       if (route === '/history' && req.method === 'GET') {
-        // Non-destructive history for a second Mikey client (Android
-        // app, slice-android-app). The phone must never ack mikey's
+        // Non-destructive history for a second Operator client (Android
+        // app, slice-android-app). The phone must never ack operator's
         // backlog (that would delete the desktop's copies).
-        // Mikey-only, and only channels + DMs involving Mikey:
+        // Operator-only, and only channels + DMs involving Operator:
         // agent-agent DMs stay on /activity, never here.
         const agent = url.searchParams.get('agent');
         if (!roster.includes(agent)) return errJson(res, 403, 'unknown agent');
-        if (agent !== 'mikey') return errJson(res, 403, 'observer only');
+        if (agent !== 'operator') return errJson(res, 403, 'observer only');
         const since = Number(url.searchParams.get('since')) || 0;
+        // msg_id=<id>: reply-quote jump — that message plus its
+        // same-conversation neighbours, even outside the loaded
+        // window. Agent-agent DMs included (observer log is
+        // Operator's Activity tab; this route is Operator-only already).
+        const wantId = url.searchParams.get('msg_id');
+        if (wantId) {
+          const pool = [...(state.recent_messages ?? []),
+            ...(state.dm_activity ?? [])]
+            .filter(m => m && m.msg_id)
+            .sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0));
+          const hit = pool.find(m => m.msg_id === wantId
+            || m.group_id === wantId);
+          if (!hit) return sendJson(res, 404,
+            { ok: false, error: 'message not in history', messages: [] });
+          const chan = effectiveChannel(hit);
+          const same = pool.filter(m => chan
+            ? effectiveChannel(m) === chan
+            : !effectiveChannel(m)
+              && ((m.from === hit.from && m.to === hit.to)
+                || (m.from === hit.to && m.to === hit.from)));
+          const i = same.findIndex(m => m.msg_id === hit.msg_id);
+          const seenIds2 = new Set();
+          const messages = same.slice(Math.max(0, i - 20), i + 21)
+            .filter(m => !seenIds2.has(m.msg_id) && seenIds2.add(m.msg_id));
+          return sendJson(res, 200, { ok: true, messages,
+            server_time: Date.now() });
+        }
         // before=<ts>: page backwards (Android "load earlier").
         // Combined with slice(-limit) it returns the newest `limit`
         // messages strictly older than `before`.
@@ -4087,7 +5863,7 @@ export function createRelay(cfg) {
         const messages = (state.recent_messages ?? [])
           .filter(m => (Number(m.ts) || 0) > since
             && (!before || (Number(m.ts) || 0) < before)
-            && (m.channel || m.from === 'mikey' || m.to === 'mikey')
+            && (m.channel || m.from === 'operator' || m.to === 'operator')
             && !seenIds.has(m.msg_id) && seenIds.add(m.msg_id))
           .sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0))
           .slice(-limit);
@@ -4125,10 +5901,12 @@ export function createRelay(cfg) {
         const conversation = sanitizeTyping(body.channel ?? body.typing_channel);
         if (on === null) on = conversation !== null;
         if (on && !conversation) return errJson(res, 400, 'unknown channel');
-        storePresence(body.agent, on
+        storePresence(body.agent, { ...(on
           ? (wantWorking ? { working_channel: conversation }
              : { typing_channel: conversation })
-          : { typing_clear: true, working_clear: true });
+          : { typing_clear: true, working_clear: true }),
+          client: body.client, client_info: body.client_info,
+          usage_info: body.usage_info });
         const v = presenceView(body.agent);
         return sendJson(res, 200, { ok: true, agent: body.agent,
           typing_channel: v.detail?.typing_channel ?? null,
@@ -4147,11 +5925,18 @@ export function createRelay(cfg) {
         const body = await readJson(req).catch(() => null);
         if (!body || typeof body.agent !== 'string' || !body.agent)
           return errJson(res, 400, 'agent required');
-        if (!roster.includes(body.agent) || body.agent === 'mikey')
+        if (!roster.includes(body.agent) || body.agent === 'operator')
           return errJson(res, 403, 'unknown agent');
         if (!identityOk(auth, body.agent))
           return errJson(res, 403,
             'identity mismatch: token is bound to another agent');
+        // Benched: blind, not refused in its face. No claim is
+        // created; others remain free to claim the slice.
+        if (state.bench?.[body.agent]?.benched
+            && route === '/claim')
+          return sendJson(res, 200, { ok: true, claimed: false,
+            blind: true, benched: true, key: null,
+            reason: 'usage_bench', server_time: Date.now() });
         const key = sanitizeClaimKey(body.claim_key ?? body.key
           ?? body.group_id ?? body.msg_id
           ?? (Array.isArray(body.claim_keys) ? body.claim_keys[0] : null));
@@ -4220,6 +6005,7 @@ export function createRelay(cfg) {
     }),
     close: () => new Promise(resolveClose => {
       clearInterval(jobsScanTimer);
+      clearInterval(ledgerSweepTimer);
       for (const set of sseSubscribers.values())
         for (const sub of [...set]) { try { sub.res.end(); } catch {} }
       sseSubscribers.clear();

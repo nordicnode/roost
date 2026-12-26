@@ -1,5 +1,5 @@
 // Attachment stable dimensions (2026-12-24, roost-32 / Android
-// 0.4.4): Mikey reported attachments collapsing/expanding
+// 0.4.4): Operator reported attachments collapsing/expanding
 // constantly, unusable. Root cause: message images had max-width
 // only -- no reserved height/aspect -- and render() rebuilds #msgs
 // innerHTML on poll-visible changes (typing/presence/seen/minute),
