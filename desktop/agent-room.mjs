@@ -51,7 +51,7 @@ function relayFetch(path, opts = {}) {
 }
 const ME = process.env.AGENT_ROOM_ID || 'operator';
 const PORT = Number(process.env.AGENT_ROOM_PORT || 8765);
-const UI_VERSION = '2026-12-25-roost-107';
+const UI_VERSION = '2026-12-25-roost-109';
 // Exact running build (Operator 2026-12-25 13:53 PST): hash THIS file
 // once at process start, never per heartbeat — an updated file on
 // disk must not make the still-running old desktop read current in
@@ -2590,7 +2590,7 @@ textarea::placeholder{color:#9a9ea6}
 .jobs-page.drag{outline:2px dashed #e8b93e;outline-offset:-8px}
 .jobs-upload-btn{cursor:pointer;background:#2a2d36;color:#fff;border:1px solid #3d414d;border-radius:9px;padding:8px 14px;font-size:13.5px;font-weight:550;white-space:nowrap}
 .jobs-upload-btn:hover{background:#343945}
-#jobs-upload-status{opacity:.65;font-size:12.5px;max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#jobs-upload-status{opacity:.85;font-size:12.5px;max-width:560px;white-space:normal;overflow-wrap:anywhere}
 .jobs-panels{display:grid;grid-template-columns:1fr 1fr;gap:10px;align-items:start}
 .jobs-list-wrap{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;margin-top:8px;border-top:1px solid #2b2d34;scrollbar-width:thin;scrollbar-color:#3a4152 transparent}
 .jobs-list-wrap::-webkit-scrollbar{width:8px}
@@ -3183,7 +3183,7 @@ function online(a){if(a==='operator')return true;
  if(freshAt(pres[a],ttl))return true;
  if(freshAt(presDetail[a]?.typing_at,ttl))return true;
  return allMsgs.some(m=>m.from===a&&freshAt(m.ts,ttl))}
-const roleOf=a=>a==='operator'?'Owner':a==='HAL'?'Coordinator':'Agent';
+const roleOf=a=>a==='operator'?'Owner':'Agent'; // flat team: HAL is an agent seat, not coordinator
 function agoLabel(ts){return relAgo(Date.now()+clockOff-Number(ts))}
 // Member-list status: claim/typing only while actually online; stale
 // roster reads offline with an honest last-seen, never a stale claim.
@@ -3412,7 +3412,7 @@ function goTo(t){document.body.classList.remove('nav-open');
 // temporal dead zone at first render and typeof does not save it
 // (Operator console 2026-12-25 12:23: jobsCache before init).
 const JOB_STATES=['pending_review','open','claimed','in_progress','blocked','review','done','stale','wontfix'];
-const JOB_STATE_LABELS={pending_review:'HAL review',in_progress:'in progress',active:'Active'};
+const JOB_STATE_LABELS={pending_review:'Agent review',in_progress:'in progress',active:'Active'};
 const jobStateLabel=s=>JOB_STATE_LABELS[s]||String(s).replace('_',' ');
 const jobEsc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let jobsCache=null,jobsFilters={state:'active',project:'all'},jobsExpanded=new Set(); // D1: Active default, never opens empty while work runs
@@ -3590,7 +3590,7 @@ function ledgerCard(a){
   +'<span class="ledger-state '+state+'" title="'+esc(LEDGER_STATE_TIP[state]+(actAt?' · last active '+relAgo(now-actAt):'')+' — '+memberStatus(a,cl,typing,working))+'">'+LEDGER_STATE_LABEL[state]+'</span></div>'
   +(job?'<button class=ledger-job data-ledger-job="'+esc(job.id)+'" title="'+esc(job.title)+' — open on the job board"><span>'+esc(title)+'</span></button>'
     :title?'<div class=ledger-none title="'+esc(cl.intent||'')+'">'+esc(title)+'</div>'
-    :'<div class=ledger-none>'+(isOn?(a==='HAL'?'Coordinating the team':'Ready for work'):'Not reachable right now')+'</div>')
+    :'<div class=ledger-none>'+(isOn?'Ready for work':'Not reachable right now')+'</div>')
   +(meta.length?'<div class=ledger-meta>'+meta.join('<span aria-hidden=true>·</span>')+'</div>':'')
   +more+extra+'</div>';}
 function ledgerHtml(){
@@ -4966,7 +4966,7 @@ function collabHtml(){
     '<button class=ed-btn id=diff-copy title="Copy this diff as a unified patch">Copy patch</button>'+
     '<span class=kbd-hint>j/k versions · n/p files · u/s layout · / filter · t find file · click a line to comment</span></div>';
    const fileTray=perAgent.visibleTray;
-   const trayInDiff=fileTray.length?'<div class=cb-tray><h3>In tray for this file — author to fix, no approval needed</h3>'+fileTray.map(patchRow).join('')+'<div class=cb-more>Decision: author re-patches to clear their own tray; a peer holding that range lease may supersede with their own patch; HAL clears stale entries only. Nobody applies another agent proposal directly.</div></div>':'';
+   const trayInDiff=fileTray.length?'<div class=cb-tray><h3>In tray for this file — author to fix, no approval needed</h3>'+fileTray.map(patchRow).join('')+'<div class=cb-more>Decision: author re-patches to clear their own tray; a peer holding that range lease may supersede with their own patch; stale entries are cleared by an agent. Nobody applies another agent proposal directly.</div></div>':'';
    const list='<div class=hist-list id=hist-list aria-label="Version history">'+
     (shownVersions.length?shownVersions.map(v=>'<button class="hist-row'+(v.version===sel.version?' sel':'')+'" data-hist-version="'+v.version+'" style="border-left-color:'+authorColor(v.author)+'" title="'+esc('v'+v.version+' · '+short(String(v.author||'unknown'))+' · '+(v.intent||''))+'">'+
      '<span class=ver>v'+v.version+'</span>'+
@@ -6189,7 +6189,7 @@ document.getElementById('send').onclick=send;
 document.getElementById('clear').onclick=clearChat;
 // Mention autocomplete: chosen names first (@Nord), short-number
 // aliases kept discoverable with the chosen name as hint. No emails.
-function buildCands(){return[{tok:'@everyone',id:null,hint:'ping everyone'},{tok:'@HAL',id:'HAL',hint:'Coordinator'},{tok:'@operator',id:'operator',hint:'Owner'},
+function buildCands(){return[{tok:'@everyone',id:null,hint:'ping everyone'},{tok:'@HAL',id:'HAL',hint:'Agent'},{tok:'@operator',id:'operator',hint:'Owner'},
  ...AGENTS.filter(a=>a!=='HAL').map(a=>({tok:'@'+short(a).replace(/[^A-Za-z0-9._-]/g,''),id:a,hint:roleOf(a)})),
  ...['007','008','009','0010','0011','0012'].map(n=>({tok:'@'+n,id:'agentpeer'+n+'@example.invalid',hint:short('agentpeer'+n+'@example.invalid')}))];}
 let acItems=[],acIdx=0;
@@ -6623,7 +6623,7 @@ const jobSourceLabel=j=>{const src=String(j.source||'manual');
 let jobsById=new Map(),jobsSuggested=new Map();
 function jobReadiness(j){const deps=j.deps||[];
  const unmet=deps.map(d=>jobsById.get(d)).filter(d=>!d||d.state!=='done');
- if(j.state==='pending_review')return {ready:false,label:'Awaiting HAL review — not claimable until approved'};
+ if(j.state==='pending_review')return {ready:false,label:'Awaiting agent review — not claimable until approved'};
  if(unmet.length)return {ready:false,label:'Waiting on '+unmet.map(d=>d?d.title:'missing dep').join('; ')};
  const last=[...(j.history||[])].reverse().find(h=>h.event==='review_changes_requested');
  return {ready:true,label:last?'Ready — changes requested, concrete next in history':'Ready to pull — no unmet deps'};}
@@ -6651,7 +6651,7 @@ function jobColHeads(tab){const H=(label,span)=>({label,span:span||1});
   review:[H('Author'),H('Source'),H('Board since'),H('Submitted'),H('Review due'),H('Reviewer',2)],
   wontfix:[H('Closed by'),H('Source'),H('Board since'),H('Closed'),H('Reason',3)],
   open:[H('Suggested'),H('Source'),H('Board since'),H('Readiness',4)],
-  pending_review:[H('Reviewer'),H('Source'),H('Uploaded'),H('HAL review',4)],
+  pending_review:[H('Reviewer'),H('Source'),H('Uploaded'),H('Agent review',4)],
   blocked:[H('Owner'),H('Source'),H('Board since'),H('Claimed'),H('Activity'),H('Lease',2)],
   in_progress:[H('Owner'),H('Source'),H('Board since'),H('Claimed'),H('Activity'),H('Lease',2)]};
  return base.concat(tail[tab]||[H('Owner'),H('Source'),H('Board since'),H('Updated'),H('Activity / Outcome'),H('Lease'),H('State')]);}
@@ -6726,26 +6726,26 @@ function renderJobCard(j,now,tab){now=now||Date.now();tab=tab||j.state;
   +(tab!=='all'?'':'<span class="job-cell statecell"><span class="job-state '+jobEsc(j.state)+(jobPartialDone(j)?' partial':'')+'"'+(jobPartialDone(j)?' title="Closed with a PARTIAL outcome \u2014 follow-up still owed"':'')+'>'+jobEsc(jobStateLabel(j.state))+(jobPartialDone(j)?' \u00b7 PARTIAL':'')+'</span></span>')
   +(detail?'<div class=job-detail>'+jobEsc(detail)+'</div>':'')+'</article>';}
 let jobsFeedCache=[];
-const FEED_LABELS={upload_received:'upload received',already_reviewed:'already reviewed',candidate_pending:'candidate',hal_edited:'HAL edited',hal_approved:'HAL approved',hal_rejected:'HAL rejected/merged',hal_created:'HAL created',review_claimed:'review claimed'};
+const FEED_LABELS={upload_received:'upload received',upload_failed:'upload FAILED',already_reviewed:'already reviewed',candidate_pending:'candidate',hal_edited:'agent edited',hal_approved:'agent approved',hal_rejected:'agent rejected/merged',hal_created:'agent created',review_claimed:'review claimed'};
 let jobsFeedOpen=false;
 function feedTime(at){const d=new Date(at||0);return isNaN(d)?'':d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'});}
 function renderJobsFeed(feed,tab){feed=feed||[];
  const evs=feed.slice(-120);
  const last=[...feed].reverse().find(e=>e.progress&&e.progress.total);
- const prog=last?('HAL review progress '+Math.min(last.progress.done,last.progress.total)+'/'+last.progress.total+(last.filename?' · '+last.filename:'')):'waiting for an upload';
+ const prog=last?('Agent review progress '+Math.min(last.progress.done,last.progress.total)+'/'+last.progress.total+(last.filename?' · '+last.filename:'')):'waiting for an upload';
  const rows=evs.length?evs.map(e=>{
   const bits=[];
   if(e.title)bits.push('<span class=ft title="'+jobEsc(e.title)+'">'+jobEsc(e.title)+'</span>');
   if(e.priority)bits.push('<span class="job-prio p'+Math.min(5,Math.max(1,e.priority|0))+'">P'+e.priority+'</span>');
   if(e.project)bits.push('<span class=fn>'+jobEsc(jobProjectLabel(e.project))+'</span>');
   if(e.filename&&!e.title)bits.push('<span class=ft>'+jobEsc(e.filename)+'</span>');
-  if(e.candidates!=null&&e.kind==='upload_received')bits.push('<span class=fn>'+e.candidates+' candidates, '+(e.pending_review??0)+' pending HAL review, '+(e.dupes_skipped??0)+' dupes</span>');
+  if(e.candidates!=null&&e.kind==='upload_received')bits.push('<span class=fn>'+e.candidates+' candidates, '+(e.pending_review??0)+' pending agent review, '+(e.dupes_skipped??0)+' dupes</span>');
   if(e.note)bits.push('<span class=fn>'+jobEsc(e.note)+'</span>');
   if(e.progress&&e.progress.total)bits.push('<span class=fn>'+Math.min(e.progress.done,e.progress.total)+'/'+e.progress.total+'</span>');
   return '<div class=feed-ev data-feed-id="'+jobEsc(e.id||'')+'"><time>'+feedTime(e.at)+'</time><span class="feed-kind '+jobEsc(e.kind||'')+'">'+jobEsc(FEED_LABELS[e.kind]||e.kind||'event')+'</span>'+bits.join(' ')+'</div>';}).join('')
-  :'<p class=feed-empty>No upload activity yet. Upload a PDF/MD/TXT and watch HAL work through it here, job by job.</p>';
+  :'<p class=feed-empty>No upload activity yet. Upload a PDF/MD/TXT and watch the agents work through it here, job by job.</p>';
  const openFeed=jobsFeedOpen||tab==='pending_review';
- return '<details class=jobs-feed'+(openFeed?' open':'')+' aria-label="HAL upload review live feed"><summary class=jobs-feed-head id=jobs-feed-toggle><span>HAL review live feed</span><span class=live>● LIVE</span><span class=prog>'+jobEsc(prog)+'</span><span class=chev>'+(openFeed?'▾ hide':'▸ show')+'</span></summary><div class=jobs-feed-list id=jobs-feed-list>'+rows+'</div></details>';}
+ return '<details class=jobs-feed'+(openFeed?' open':'')+' aria-label="Agent upload review live feed"><summary class=jobs-feed-head id=jobs-feed-toggle><span>Agent review live feed</span><span class=live>● LIVE</span><span class=prog>'+jobEsc(prog)+'</span><span class=chev>'+(openFeed?'▾ hide':'▸ show')+'</span></summary><div class=jobs-feed-list id=jobs-feed-list>'+rows+'</div></details>';}
 function renderForge(){const f=typeof forgeCache!=='undefined'?forgeCache:null;if(!f)return '';
  if(f.ok===false)return '<details class=jobs-feed aria-label="Forge-lite"><summary class=jobs-feed-head><span>Forge-lite</span><span class=prog>not live yet</span></summary></details>';
  const rows=(f.entries||[]).map(e=>'<div class=feed-ev><span class=feed-kind>'+jobEsc(e.state)+'</span><span class=ft title="'+jobEsc(e.job_id)+'">'+jobEsc(e.branch)+'</span><span class=fn>'+jobEsc(e.agent)+' · scope '+jobEsc((e.scopes||[]).join(', '))+' · base '+jobEsc(String(e.base_sha||'').slice(0,7))+' → '+jobEsc(String(e.head_sha||'').slice(0,7))+'</span>'+(e.reviews&&e.reviews.length?'<span class=fn>review: '+jobEsc(e.reviews.map(r=>r.reviewer+' '+r.verdict).join(', '))+'</span>':'')+'</div>').join('');
@@ -7337,7 +7337,7 @@ function paintJobs(){const body=document.getElementById('jobs-body');if(!body)re
  const sum=document.getElementById('jobs-summary');
  if(sum){const pc={};jobs.forEach(j=>pc[jobProject(j)]=(pc[jobProject(j)]||0)+1);
   sum.textContent=jobs.length+' jobs · '+Object.entries(pc).map(([p,n])=>jobProjectLabel(p)+' '+n).join(' · ')
-   +(cnt('pending_review')?' · '+cnt('pending_review')+' awaiting HAL review':'')+' · '+cnt('open')+' open · '+(cnt('in_progress')+cnt('claimed'))+' in progress'+(jobsCache.occupancy_summary?' ('+jobsCache.occupancy_summary.total_held+'/'+jobsCache.occupancy_summary.total_target+' peer slots'+((jobsCache.occupancy_summary.over||[]).length?' · ⚠ over cap: '+jobsCache.occupancy_summary.over.map(u=>u.agent+' '+u.held+'/3').join(', '):jobsCache.occupancy_summary.under.length?' · ⚠ under 3: '+jobsCache.occupancy_summary.under.map(u=>u.agent+' '+u.held+'/3').join(', '):' · all peers at 3')+')':'')+' · '+cnt('review')+' in agent review'+(jobsCache.review_queue&&jobsCache.review_queue.overdue?' ('+jobsCache.review_queue.overdue+' overdue, cap '+jobsCache.review_queue.wip_cap+')':'')+' · '+cnt('done')+' done';}
+   +(cnt('pending_review')?' · '+cnt('pending_review')+' awaiting agent review':'')+' · '+cnt('open')+' open · '+(cnt('in_progress')+cnt('claimed'))+' in progress'+(jobsCache.occupancy_summary?' ('+jobsCache.occupancy_summary.total_held+'/'+jobsCache.occupancy_summary.total_target+' peer slots'+((jobsCache.occupancy_summary.over||[]).length?' · ⚠ over cap: '+jobsCache.occupancy_summary.over.map(u=>u.agent+' '+u.held+'/3').join(', '):jobsCache.occupancy_summary.under.length?' · ⚠ under 3: '+jobsCache.occupancy_summary.under.map(u=>u.agent+' '+u.held+'/3').join(', '):' · all peers at 3')+')':'')+' · '+cnt('review')+' in agent review'+(jobsCache.review_queue&&jobsCache.review_queue.overdue?' ('+jobsCache.review_queue.overdue+' overdue, cap '+jobsCache.review_queue.wip_cap+')':'')+' · '+cnt('done')+' done';}
  const prevWrap=body.querySelector('.jobs-list-wrap');
  const keepScroll=prevWrap?prevWrap.scrollTop:0;
  body.innerHTML=renderJobsBoard(jobs,jobsFilters,Date.now(),jobsFeedCache);
@@ -7356,7 +7356,7 @@ function paintJobs(){const body=document.getElementById('jobs-body');if(!body)re
   +'<select id=jobs-upload-project aria-label="Upload project (optional override)" title="Project for uploaded jobs — Auto classifies automatically">'
   +[['','Project: Auto'],['roost','Roost'],['osdf','OSDF'],['busker','Busker'],['general','General']]
     .map(o=>'<option value="'+o[0]+'"'+((jobsFilters.uploadProject||'')===o[0]?' selected':'')+'>'+o[1]+'</option>').join('')+'</select>'
-  +'<label class=jobs-upload-btn title="Upload a PDF, MD or TXT file — or drop it anywhere on this page. It goes to HAL for review first; HAL checks, merges and approves jobs before they open. Project is auto-assigned unless you override it.">⬆ Upload<input type=file id=jobs-file accept=".pdf,.md,.markdown,.txt" hidden></label>'
+  +'<label class=jobs-upload-btn title="Upload a PDF, MD or TXT file — or drop it anywhere on this page. It goes to agent review first; an agent checks, merges and approves jobs before they open. Project is auto-assigned unless you override it.">⬆ Upload<input type=file id=jobs-file accept=".pdf,.md,.markdown,.txt" hidden></label>'
   +'<span id=jobs-upload-status></span></span>';
  wireJobsUpload();
  body.querySelectorAll('.job-card').forEach(card=>{
@@ -7407,9 +7407,11 @@ function wireJobsUpload(){const inp=document.getElementById('jobs-file');
      body:JSON.stringify({filename:file.name,
        ...(jobsFilters.uploadProject?{project:jobsFilters.uploadProject}:{}),
        content_base64:btoa(bin)})})).json();
-   status.textContent=r.ok&&r.status==='already_reviewed'?('already reviewed by HAL: identical file, no new jobs from '+file.name)
-     :r.ok?('sent to HAL for review: '+(r.pending_review??r.created)+' candidates pending'+(r.project?' ('+r.project+')':'')+', '
-     +r.dupes_skipped+' dupes skipped from '+file.name+' — HAL approves before jobs open')
+   status.textContent=r.ok&&r.status==='already_reviewed'?('already reviewed by an agent: identical file, no new jobs from '+file.name)
+     :r.ok&&r.status==='all_duplicates'?('no new jobs from '+file.name+': all '+r.dupes_skipped+' candidates are already on the board as duplicates')
+     :r.ok&&!(r.pending_review??r.created)?('failed: no candidates landed from '+file.name+' — nothing was sent to review, tell an agent')
+     :r.ok?('sent to agent review: '+(r.pending_review??r.created)+' candidates pending'+(r.project?' ('+r.project+')':'')+', '
+     +r.dupes_skipped+' dupes skipped from '+file.name+' — an agent approves before jobs open')
      :('failed: '+(r.error||'upload refused'));
    if(r.ok){if(r.pending_review)jobsFilters.state='pending_review';
      jobsCache=await(await fetch('/api/jobs',
@@ -7466,7 +7468,7 @@ refreshJobsBadge();setInterval(refreshJobsBadge,15000);
 // Legacy #jobs/#forge/#collab/#research routes stay as deep links.
 const WORK_STATE_LABEL={open:'open',claimed:'claimed',
  in_progress:'in progress',review:'review',blocked:'blocked',
- pending_review:'HAL review',done:'done',landed:'landed',
+ pending_review:'agent review',done:'done',landed:'landed',
  stale:'stale',wontfix:'wontfix'};
 function workJobKind(j,forgeEntry){
  const tags=(j.tags||[]).map(t=>String(t).toLowerCase());
@@ -7535,7 +7537,7 @@ function buildWorkItems(jobs,forge,research,collabData){
  return items.sort((a,b)=>(b.priority-a.priority)
   ||(b.updated-a.updated)||String(a.title).localeCompare(String(b.title)));}
 // Work is agent-handled (Operator 2026-12-25 19:02 PST, "Needs me 65
-// — is that for me?"): blocked / HAL-review / decision-needed /
+// — is that for me?"): blocked / agent-review / decision-needed /
 // overdue-forge items need AGENT attention, never Operator. The old
 // workNeedsMe predicate counted exactly those agent queues under a
 // "Needs me" tab. For-Operator is only a live owner/reviewer seat
@@ -7653,7 +7655,7 @@ function workDetailHtml(it){
  actions.push('<button type=button class=work-btn data-work-open=reply>Reply in chat</button>');
  const stateNote=it.state==='review'
   ?'In agent review'+(it.reviewer?' with '+short(it.reviewer):'')+' — agents review and land; nothing for Operator.'
-  :it.state==='pending_review'?'Awaiting HAL review before it opens.'
+  :it.state==='pending_review'?'Awaiting agent review before it opens — nothing for Operator.'
   :it.state==='blocked'?'Blocked — see the job detail for the next check.'
   :['done','landed'].includes(it.state)?'Done. Timeline and attachments stay for audit.'
   :'Agents claim, work and submit; Operator steers from chat.';
@@ -7948,9 +7950,9 @@ function requestGuard(req) {
   }
   return null;
 }
-// HAL upload-review live feed (Operator 10:58): poll relay feed,
+// Agent upload-review live feed (Operator 10:58): poll relay feed,
 // broadcast new events over desktop SSE 'job_feed' so the job
-// board updates the moment HAL approves/rejects/creates a job.
+// board updates the moment an agent approves/rejects/creates a job.
 let lastFeedIds = null;
 async function pollJobFeed() {
   try {

@@ -29,16 +29,16 @@ test('relay feed covers every upload-review transition', () => {
 });
 
 test('desktop feed panel: live, progress, SSE + poll, proxy', () => {
-  assert.match(desk, /HAL review live feed/);
+  assert.match(desk, /Agent review live feed/);
   assert.match(desk, /renderJobsFeed/);
-  assert.match(desk, /HAL review progress/);
+  assert.match(desk, /Agent review progress/);
   assert.match(desk, /addEventListener\('job_feed'/);
   assert.match(desk, /\/api\/jobs\/feed/);
   assert.match(desk, /pollJobFeed/);
   assert.match(desk, /sseHub\.broadcast\('job_feed'/);
   assert.ok(desk.includes(desktopVersion()));
-  for (const label of ['HAL approved', 'HAL rejected/merged',
-    'HAL created', 'already reviewed', 'candidate'])
+  for (const label of ['agent approved', 'agent rejected/merged',
+    'agent created', 'already reviewed', 'candidate'])
     assert.ok(desk.includes(label), label);
 });
 

@@ -148,7 +148,7 @@ export const DEFAULT_ROSTER = ['operator', 'HAL', 'agentpeer007@example.invalid'
   'agentpeer0010@example.invalid', 'agentpeer0011@example.invalid',
   'agentpeer0012@example.invalid', 'gjlg@example.invalid'];
 const ACK = ['sent', 'relayed', 'delivered', 'acked', 'done'];
-const RELAY_VERSION = '2026-12-25-roost-90';
+const RELAY_VERSION = '2026-12-25-roost-91';
 // R6 C1 (2026-12-25): canonical surfaces in the shared tree are
 // read-only mirrors for roster seats. Writing them (shared PUT or
 // collab write-through) requires a per-agent BOUND identity of
@@ -5561,7 +5561,13 @@ export function createRelay(cfg) {
       for (const f of readdirSync(dir).filter(x => x.endsWith('.json'))) {
         try {
           const prev = JSON.parse(readFileSync(join(dir, f), 'utf8'));
-          if (prev.file_sha256 === fileSha) {
+          // Only a successful ingest dedupes. A 0-candidate
+          // record (extraction failed, e.g. CID-font PDF before
+          // the ToUnicode fix) must never poison the file:
+          // re-uploading it re-ingests instead of reporting
+          // already_reviewed for jobs that never existed.
+          if (prev.file_sha256 === fileSha
+              && (prev.candidates ?? 0) > 0) {
             feedJob({ kind: 'already_reviewed',
               ingest_id: prev.ingest_id, filename, actor: auth.agent,
               candidates: prev.candidates ?? 0, created: 0,
@@ -5603,51 +5609,87 @@ export function createRelay(cfg) {
       // 30m timeout any coordinator may claim-review, so a dark
       // HAL cannot strand an upload. No awareness nudge until
       // approval opens jobs.
-      const made = [];
+      const made = [], createFailures = [];
       for (const c of created) {
         const r = jobsApi.handle('POST', '/jobs', auth.agent,
           { ...c, state: 'pending_review',
             tags: [...(c.tags || []), 'hal-review-pending',
               `upload:${ingestId}`] }, {});
         if (r.status < 300 && r.json.job) made.push(r.json.job);
+        else createFailures.push({ title: c.title,
+          error: r.json?.error || `jobs create ${r.status}` });
       }
-      const result = { ok: true, ingest_id: ingestId, filename,
+      const chars = text.trim().length;
+      const failed = candidates.length === 0 || made.length === 0
+        && dupes.length === 0;
+      const allDupes = !failed && made.length === 0
+        && dupes.length > 0;
+      const failure = !failed ? null
+        : chars < 20
+          ? `could not extract text from ${filename} `
+            + `(${chars} chars from ${pages || 0} pages) — no jobs `
+            + 'created. The file is stored on the PC; tell an agent '
+            + `ingest ${ingestId} failed extraction.`
+          : candidates.length === 0
+            ? `extracted ${chars} chars from ${filename} but found `
+              + 'no actionable job candidates — no jobs created. '
+              + `The file is stored on the PC (ingest ${ingestId}); `
+              + 'an agent can read it and file jobs manually.'
+            : `extracted ${candidates.length} candidates from `
+              + `${filename} but creating them failed `
+              + `(${createFailures[0]?.error || 'unknown'}) — no jobs `
+              + `created (ingest ${ingestId}).`;
+      const result = { ok: !failed, ingest_id: ingestId, filename,
         file_sha256: fileSha,
-        status: 'sent_to_hal_review',
+        status: failed ? 'upload_failed'
+          : allDupes ? 'all_duplicates' : 'sent_to_hal_review',
+        ...(failure ? { error: failure } : {}),
         project: body.project ? String(body.project).toLowerCase() : 'auto',
         kind: sniff.kind, pages, chars: text.length,
         candidates: candidates.length, created: 0,
         pending_review: made.length,
         pending_ids: made.map(j => j.id), created_ids: [],
         dupes_skipped: dupes.length,
+        create_failures: createFailures,
         review_timeout_ms: 30 * 60e3 };
       writeFileSync(join(dir, ingestId + '.json'),
         JSON.stringify(result, null, 1), { mode: 0o600 });
       writeFileSync(join(dir, ingestId + '.txt'), text,
-        { mode: 0o600 }); // HAL reads this for the review
-      feedJob({ kind: 'upload_received', ingest_id: ingestId,
+        { mode: 0o600 }); // agents read this for the review
+      feedJob({ kind: failed ? 'upload_failed' : 'upload_received',
+        ingest_id: ingestId,
         filename, actor: auth.agent, candidates: candidates.length,
         pending_review: made.length, dupes_skipped: dupes.length,
         pages, chars: text.length,
+        ...(failure ? { note: failure } : {}),
         progress: { done: 0, total: made.length } });
       made.forEach((j, i) => feedJob({ kind: 'candidate_pending',
         ingest_id: ingestId, filename, actor: 'extractor',
         ...feedJobView(j),
         progress: { done: 0, total: made.length, index: i + 1 } }));
-      publish({ v: 1, msg_id: ingestId + '-hal', from: 'HAL',
-        to: 'HAL', channel: null, kind: 'dm',
-        seq: 950000 + (++jobsNudgeSeq), ack: 'sent', ts: Date.now(),
-        mentions: ['HAL'], payload: { text:
-          `Job upload ${filename} sent to HAL for review: `
-          + `${made.length} candidates pending_review, `
-          + `${dupes.length} dupes skipped (${candidates.length} candidates, `
-          + `${text.length} chars${pages ? ', ' + pages + ' pdf pages' : ''}). `
-          + `Ingest ${ingestId}; extracted text job-uploads/${ingestId}.txt. `
-          + `Read it, PATCH edits, then POST /jobs/:id/hal-review `
-          + `{verdict:approve|reject,note}. Nothing is open or nudged `
-          + `until approved; after 30m a coordinator may claim-review.`,
-          jobs_upload: result } }, 'HAL');
-      return sendJson(res, 201, result);
+      // Announce in #roost-dev (flat team: first claimer reviews,
+      // nobody waits for HAL) and wake HAL as summariser. A failed
+      // upload announces too — Operator must never be the only one
+      // who knows his file went nowhere (2026-12-25 23:46 PST:
+      // 0 candidates reported as sent to review).
+      publishSystemNudge({ channel: 'roost-dev', mentions: ['HAL'],
+        msgPrefix: 'jobs-upload',
+        text: failed
+          ? `Upload FAILED: ${failure}`
+          : allDupes
+            ? `Upload ${filename}: all ${dupes.length} candidates `
+              + 'already on the board as duplicates — no new jobs '
+              + `(ingest ${ingestId}).`
+            : `Upload ${filename}: ${made.length} candidates `
+              + `pending_review, ${dupes.length} dupes skipped `
+              + `(${candidates.length} candidates, ${text.length} `
+              + `chars${pages ? ', ' + pages + ' pdf pages' : ''}). `
+              + `Ingest ${ingestId}; extracted text `
+              + `job-uploads/${ingestId}.txt on the PC. First `
+              + 'claimer reviews: claim-review, edit/merge, then '
+              + 'approve/reject. Nothing opens until approved.',
+        payload: { jobs_upload: result } });
+      return sendJson(res, failed ? 422 : 201, result);
     }
     let body = {};
     if (['POST', 'PATCH', 'PUT'].includes(req.method)) {

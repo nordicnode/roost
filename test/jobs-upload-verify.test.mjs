@@ -40,12 +40,12 @@ test('sniff caps: oversize, binary text, pdf magic mismatch', () => {
   assert.equal(sniffUpload('a.md', Buffer.from('# hi')).ok, true);
 });
 
-test('android upload wording is HAL-review, not jobs created', () => {
+test('android upload wording is agent-review, not jobs created', () => {
   const html = fs.readFileSync(new URL(
     '../android/assets/index.html', import.meta.url), 'utf8');
-  assert.ok(html.includes('sent to HAL for review'));
-  assert.ok(html.includes('HAL approves before jobs open'));
-  assert.ok(html.includes('already reviewed by HAL'));
+  assert.ok(html.includes('sent to agent review'));
+  assert.ok(html.includes('an agent approves before jobs open'));
+  assert.ok(html.includes('already reviewed by an agent'));
   assert.ok(!html.includes("r.created + ' jobs created'"));
 });
 

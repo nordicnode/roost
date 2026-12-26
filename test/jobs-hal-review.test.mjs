@@ -87,13 +87,13 @@ test('PDF TJ kerning spaces + ligatures (roost-r5 shape)', () => {
 test('relay/desktop/charter pins', () => {
   const relay = fs.readFileSync(new URL('../pc-relay/relay.mjs', import.meta.url), 'utf8');
   assert.match(relay, /state: 'pending_review'/);
-  assert.match(relay, /sent to HAL for review/);
+  assert.match(relay, /pending_review/);
   assert.ok(relay.includes(relayVersion()));
   const desk = fs.readFileSync(new URL('../desktop/agent-room.mjs', import.meta.url), 'utf8');
-  assert.match(desk, /HAL review/);
-  assert.match(desk, /sent to HAL for review/);
+  assert.match(desk, /agent review/);
+  assert.match(desk, /sent to agent review/);
   assert.ok(desk.includes(desktopVersion()));
   for (const f of ['../AGENTS.md', '../peer/AGENTS.md'])
     assert.match(fs.readFileSync(new URL(f, import.meta.url), 'utf8'),
-      /Uploads go through HAL first/);
+      /Uploads get agent review/);
 });

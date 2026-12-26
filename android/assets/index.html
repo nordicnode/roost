@@ -2886,13 +2886,19 @@ async function uploadJobsFile(file) {
       body: JSON.stringify({ filename: file.name,
         content_base64: btoa(bin) }) });
     jobsUploadStatus = r.ok && r.status === 'already_reviewed'
-      ? 'already reviewed by HAL: identical file, no new jobs from '
+      ? 'already reviewed by an agent: identical file, no new jobs from '
         + file.name
+      : r.ok && r.status === 'all_duplicates'
+      ? 'no new jobs from ' + file.name + ': all ' + r.dupes_skipped
+        + ' candidates are already on the board as duplicates'
+      : r.ok && !(r.pending_review ?? 0)
+      ? 'failed: no candidates landed from ' + file.name
+        + ' — nothing was sent to review, tell an agent'
       : r.ok
-      ? 'sent to HAL for review: ' + (r.pending_review ?? 0)
+      ? 'sent to agent review: ' + (r.pending_review ?? 0)
         + ' candidates pending, ' + r.dupes_skipped
         + ' dupes skipped from ' + file.name
-        + ' — HAL approves before jobs open'
+        + ' — an agent approves before jobs open'
       : 'failed: ' + (r.error || 'upload refused');
     if (r.ok) await pollJobs();
   } catch (e) { jobsUploadStatus = 'failed: ' + (e.message || e); }
