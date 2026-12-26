@@ -998,6 +998,7 @@ export function createRelay(cfg) {
       out.address_confidence = e.address_confidence;
     if (typeof e.claim_free === 'boolean') out.claim_free = e.claim_free;
     if (e.wake_action) out.wake_action = e.wake_action;
+    if (e.do_not_reply) out.do_not_reply = true;
     const fm = fileMetaOf(e);
     if (fm) { out.file = fm; out.has_file = true; }
     out.payload = payload;
@@ -1395,6 +1396,19 @@ export function createRelay(cfg) {
       e.parent = parent ? trimCtx(parent) : null;
       return e;
     };
+    // System notices (2026-12-25 root fix): automation is not a
+    // replyable recipient. Stamping these 'dm' made every seat
+    // copy claim_free wake_action:'reply', reply 403'd unknown
+    // recipient, and workers posted fallback acks in #roost-dev.
+    // Mechanical notice: addressed seat acts via job/forge verbs.
+    if (e.from === AUTOMATION_SENDER) {
+      const men = mentionsOf(e);
+      return done(channel
+        ? (men.everyone ? 'room'
+          : men.mentions.length === 1 ? men.mentions[0]
+          : men.mentions.length ? men.mentions : 'room')
+        : (e.to ?? null), 'system-notice');
+    }
     if (!channel) return done(e.to ?? null, 'dm');
     if (/^NAME\s*:/i.test(text)) return done(null, 'name-announce');
     const men = mentionsOf(e);
@@ -2962,7 +2976,10 @@ export function createRelay(cfg) {
       const reason = String(e.address_reason || '');
       const addressed = Array.isArray(e.addressed_to)
         ? e.addressed_to : e.addressed_to ? [e.addressed_to] : [];
-      if (reason === 'everyone-each') {
+      if (reason === 'system-notice') {
+        c.claim_free = false; c.wake_action = 'observe';
+        c.do_not_reply = true;
+      } else if (reason === 'everyone-each') {
         c.addressed_to = t; c.claim_free = true; c.wake_action = 'reply';
       } else if (reason === 'everyone-claim-first'
           || reason === 'room-operator' || reason === 'recent-speaker') {

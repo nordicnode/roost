@@ -195,7 +195,12 @@ function gitDirtyTracked(cleanDir) {
 // Nothing is written here; callers decide dry-run/write/check.
 export function buildPlan({ sourceDir, cleanDir, epoch = null }) {
   const allowlist = gitLsFiles(cleanDir);
-  const paths = [...new Set([...allowlist, SELF_PATH])].sort();
+  // The parity manifest itself is excluded: once committed it joins
+  // the allowlist, and a manifest cannot carry its own hash — its
+  // entry would hash the previous manifest bytes, so every --write
+  // would invalidate the next --check (epoch-13 sync, 2026-12-25).
+  const paths = [...new Set([...allowlist, SELF_PATH])]
+    .filter(path => path !== MANIFEST_PATH).sort();
   const files = {};
   const outputs = new Map(); // path -> Buffer (scrubbed bytes)
   const missing = [];

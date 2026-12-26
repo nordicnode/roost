@@ -2439,10 +2439,21 @@ export function createJobsApi({
         agent: a.agent, kind: 'auto_assigned', job_id: j.id,
         text: `Job auto-assigned to you: ${j.id} — ${String(j.title).slice(0, 100)} (score ${a.score}: ${a.reasons.join(', ')}). First diff due ${new Date(j.enforcement.first_diff_due_at).toISOString()}, submit due ${new Date(j.enforcement.submit_due_at).toISOString()}. Code: job-claim already held — forge-claim with --scopes via job-claim/job-pull verbs or push a diff; no-diff claims expire and reassign.` });
     }
-    for (const id of plan.triage)
-      escalations.push({ key: `triage:${id}`, agent: 'HAL',
+    // Flattened team (2026-12-25): triage goes to the job's own
+    // author/last claimer, not HAL by default. HAL only when no
+    // roster author exists (seeded/external jobs).
+    for (const id of plan.triage) {
+      const j = find(id);
+      const hist = [...(j?.history || [])].reverse();
+      const owner = [j?.source,
+        hist.find(h => h.event === 'created')?.by,
+        hist.find(h => ['claimed', 'auto_assigned',
+          'enforcement_released'].includes(h.event))?.by]
+        .find(a => a && a !== 'operator' && rosterSet.has(a)) || 'HAL';
+      escalations.push({ key: `triage:${id}`, agent: owner,
         kind: 'needs_triage', job_id: id,
         text: `Job enforcement triage: ${id} expired ${ENFORCEMENT_POLICY.maxAutoExpiries}x without clearing; auto-assign stopped. Split, re-scope, wontfix, or assign manually with a plan.` });
+    }
     // Binding overrides were logged on each job by claimJob; name
     // them in actions/escalations too, and surface bound work
     // waiting on its agent instead of silently starving it.
@@ -2450,12 +2461,12 @@ export function createJobsApi({
       actions.push({ type: 'binding_override', job_id: o.job_id,
         agent: o.agent, bound_agent: o.bound_agent, reason: o.reason });
       escalations.push({ key: `binding-override:${o.job_id}:${o.agent}`,
-        agent: 'HAL', kind: o.reason, job_id: o.job_id,
+        agent: o.agent, kind: o.reason, job_id: o.job_id,
         text: `Binding override: ${o.job_id} bound to ${nameOf(o.bound_agent)} assigned to ${nameOf(o.agent)} (${o.reason}). Logged on the job.` });
     }
     for (const w of plan.bound_waiting || [])
       escalations.push({ key: `bound-waiting:${w.job_id}:${w.agent}`,
-        agent: 'HAL', kind: 'bound_waiting', job_id: w.job_id,
+        agent: w.agent, kind: 'bound_waiting', job_id: w.job_id,
         text: `Bound job waiting: ${w.job_id} is bound to ${nameOf(w.agent)} (${w.reason}); enforcement will not hand it to anyone else while the binding is active.` });
     // Review + landing + movement breaches.
     for (const j of overdueReviews)
@@ -2464,7 +2475,11 @@ export function createJobsApi({
         text: `Review SLA breach: ${j.id} due ${new Date(j.due).toISOString()}. Verdict now or it reassigns.` });
     for (const q of landingQueue(forgeEntries, t))
       if (q.breach)
-        escalations.push({ key: `landing:${q.job_id}`, agent: 'HAL',
+        escalations.push({ key: `landing:${q.job_id}`,
+          // Forge entries carry display names; map back to roster
+          // id so the notice reaches the author, not HAL.
+          agent: [...rosterSet].find(a => a === q.agent
+            || nameOf(a) === q.agent) || 'HAL',
           kind: 'landing_overdue', job_id: q.job_id,
           text: `Landing queue breach: ${q.job_id} approved ${Math.round(q.age_ms / 60000)}m at position ${q.position}; land it or name the blocker.` });
     const movement = movementWatchdog(jobs, t);

@@ -1638,9 +1638,6 @@ exit 0
             + `${new Date(e.diff_deadline).toISOString()} (${Math.round(DL.diff_ms / 60000)}m window). `
             + 'Empty branch released and job reopened for reassignment. '
             + 'Claim only what you will diff inside the deadline.');
-          esc('HAL', 'forge_diff_expired', e,
-            `Forge deadline: ${e.job_id} expired from ${e.agent} `
-            + '(empty branch, no diff). Job reopened/reassigning.');
           if (!dryRun) {
             expireEntry(e, { by, reason: 'diff_deadline_expired' });
             touched.set(e.job_id, view(e));
@@ -1655,8 +1652,6 @@ exit 0
             `Forge deadline: ${e.job_id} is past its diff deadline `
             + `(${why}). Submit now or release — work is preserved, `
             + 'not deleted, but the job is named overdue.');
-          esc('HAL', 'forge_diff_overdue', e,
-            `Forge deadline: ${e.job_id} (${e.agent}) diff-overdue: ${why}.`);
           if (!dryRun) {
             if (e.overdue_escalated_for !== e.diff_deadline) {
               e.overdue_escalated_for = e.diff_deadline;
@@ -1693,10 +1688,6 @@ exit 0
             + `${new Date(t + DL.review_ms).toISOString()}.`
             : '. Verdict now.')
           + ` forge-diff ${e.job_id} then forge-review ${e.job_id} approve|changes.`);
-        esc('HAL', 'forge_review_overdue', e,
-          `Forge review deadline: ${e.job_id} overdue`
-          + (suggested ? `, rotated ${from || '(none)'} -> ${suggested}.`
-            : ', no reviewer pool to rotate to.'));
         if (!dryRun) {
           if (e.review_escalated_for !== prevDeadline) {
             e.review_escalated_for = prevDeadline;
@@ -1727,10 +1718,6 @@ exit 0
             land_deadline: e.land_deadline });
           touched.set(e.job_id, view(e));
           if (!['landed', 'queued'].includes(e.state)) {
-            esc('HAL', 'forge_land_overdue', e,
-              `Forge land deadline: ${e.job_id} (${e.agent}) auto-land `
-              + `attempt failed (${lr.json?.error || lr.status}); `
-              + `state ${e.state}. Land it or name the blocker.`);
             esc(e.agent, 'forge_land_overdue', e,
               `Forge land deadline: ${e.job_id} approved but not landed `
               + `(${lr.json?.error || lr.status}). Rebase/resubmit if `
@@ -1741,8 +1728,8 @@ exit 0
               : 'land_overdue', job_id: e.job_id, agent: e.agent,
             land_deadline: e.land_deadline,
             last_land_attempt_at: e.last_land_attempt_at || null });
-          esc('HAL', 'forge_land_overdue', e,
-            `Forge land deadline: ${e.job_id} (${e.agent}) approved `
+          esc(e.agent, 'forge_land_overdue', e,
+            `Forge land deadline: ${e.job_id} approved `
             + `past land deadline ${new Date(e.land_deadline).toISOString()}; `
             + 'land it or name the blocker.');
         }

@@ -2366,6 +2366,23 @@ function inferAddressing(m, me, recent = []) {
     priority: wake_action === 'observe' ? 'normal' : 'priority',
   });
   if (!m || m.from === me) return done(null, 'own', 'observe');
+  // System notices (2026-12-25 root fix): relay automation
+  // (jobs-enf/forge-deadline/client-update) is not a replyable
+  // recipient — reply to a system DM 403'd unknown recipient and
+  // workers posted fallback acks in #roost-dev. Mechanical notice:
+  // the addressed seat sees it at priority and acts via job/forge
+  // verbs, never a chat reply. Beats any relay stamp (old relays
+  // stamped these 'dm' claim-free reply).
+  if (m.from === 'system') {
+    const men = mentionsOf(m);
+    const addressed = channel
+      ? (men.everyone ? 'room'
+        : men.mentions.length === 1 ? men.mentions[0]
+        : men.mentions.length ? men.mentions : 'room')
+      : (m.to ?? null);
+    const r = done(addressed, 'system-notice', 'observe');
+    return { ...r, priority: r.addressed_me ? 'priority' : 'normal' };
+  }
   // Relay-stamped addressing wins over local inference (Ten/Muse:
   // resolve server-side reply-to > @mention/name > DM peer, stamp
   // addressed_to + basis + confidence; wake only the addressed).
@@ -2912,7 +2929,7 @@ function wakeLine(m) {
     to: channel ? null : m.to ?? null,
     channel, mentions: men.mentions, mention_everyone: men.everyone,
     mentioned_me: !!m._mention || (a.addressed_me && String(a.address_reason).startsWith('reply-to')),
-    priority: m._mention || (a.addressed_me && String(a.address_reason).startsWith('reply-to')) ? 'mention' : a.wake_action !== 'observe' ? 'priority' : 'normal',
+    priority: m._mention || (a.addressed_me && String(a.address_reason).startsWith('reply-to')) ? 'mention' : (a.wake_action !== 'observe' || (a.address_reason === 'system-notice' && a.addressed_me)) ? 'priority' : 'normal',
     reply_to: replyToOf(m), reply_to_from: m.reply_to_from ?? null,
     addressed_to: a.addressed_to,
     addressed_me: a.addressed_me,
@@ -2924,7 +2941,7 @@ function wakeLine(m) {
     // daemon does NOT machine claim/type for it, the worker replies
     // direct (no send --claim), send gate handled lease is local.
     // claim-first/observe/multi/null-addressed: false.
-    claim_free: typeof m.claim_free === 'boolean' && a.addressed_me ? m.claim_free : claimFreeFor(a),
+    claim_free: a.wake_action === 'reply' && typeof m.claim_free === 'boolean' && a.addressed_me ? m.claim_free : claimFreeFor(a),
     ...responderStamp(),
     // Charter digest (Muse/HAL splice): reply/claim-first wakes
     // carry operative rules + version hash (~300B) so worker need
@@ -4797,6 +4814,13 @@ async function reply(id, text, force = false, routeOpts = {}, stable = null, cla
   const route = resolveSendRoute({ ...routeOpts, replyTo: id, replyMessage: m });
   if (!route.ok) return route;
   const ch = effectiveChannel(m);
+  // System notices are not replyable (2026-12-25 root fix): no
+  // channel + sender 'system' used to sendDirect('system') and
+  // 403 unknown recipient. Act via job/forge verbs; if a human
+  // needs telling, post in #roost-dev tagging the owner.
+  if (m.from === 'system' && !ch)
+    return { ok: false, system_notice: true,
+      error: 'system notice is not replyable: act on it via job/forge verbs, or post in #roost-dev tagging the owner/reviewer' };
   const claim_ids = [id, m.msg_id, m.group_id].filter(Boolean);
   return ch ? publishChannel(ch, text, m.msg_id || id, claim_ids, force, stable, claim_token, routeOpts.allow_stats) : publish(m.from, text, m.msg_id || id, claim_ids, force, stable, claim_token, routeOpts.allow_stats);
 }

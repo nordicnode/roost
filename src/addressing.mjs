@@ -197,6 +197,23 @@ export function inferAddressing(m, me, recent = []) {
     priority: wake_action === 'observe' ? 'normal' : 'priority',
   });
   if (!m || m.from === me) return done(null, 'own', 'observe');
+  // System notices (2026-12-25 root fix): relay automation
+  // (jobs-enf/forge-deadline/client-update) is not a replyable
+  // recipient — reply to a system DM 403'd unknown recipient and
+  // workers posted fallback acks in #roost-dev. Mechanical notice:
+  // the addressed seat sees it at priority and acts via job/forge
+  // verbs, never a chat reply. Beats any relay stamp (old relays
+  // stamped these 'dm' claim-free reply).
+  if (m.from === 'system') {
+    const men = mentionsOf(m);
+    const addressed = channel
+      ? (men.everyone ? 'room'
+        : men.mentions.length === 1 ? men.mentions[0]
+        : men.mentions.length ? men.mentions : 'room')
+      : (m.to ?? null);
+    const r = done(addressed, 'system-notice', 'observe');
+    return { ...r, priority: r.addressed_me ? 'priority' : 'normal' };
+  }
   // Relay-stamped addressing wins over local inference (Ten/Muse:
   // resolve server-side reply-to > @mention/name > DM peer, stamp
   // addressed_to + basis + confidence; wake only the addressed).

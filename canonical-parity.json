@@ -2,7 +2,7 @@
   "schema": 1,
   "kind": "roost-canonical-parity",
   "transform_version": 1,
-  "canonical_epoch": 11,
+  "canonical_epoch": 13,
   "epoch_placeholder": false,
   "manifest_path": "canonical-parity.json",
   "allowlist": "git ls-files of the clean repo, plus tools/github-sync.mjs",
@@ -46,10 +46,10 @@
       "source_missing": true
     },
     "AGENTS.md": {
-      "canonical_sha256": "5e4726b111181bffd0c44f7c46d7911282160c290d65c0b1f5ee5684afb60d88",
-      "canonical_bytes": 83918,
-      "github_sha256": "66f7044dcd1639455ab689d5d622f2e292a83b45a6a2202854f1ecefdfb24755",
-      "github_bytes": 84292,
+      "canonical_sha256": "a0e0813c72619d2461c162da941a78ccec6ae08c54ef039765cc3c71f7b4f68b",
+      "canonical_bytes": 85524,
+      "github_sha256": "c2347f1d181365de4bfe69777dcaeebf020ca81efde6a7fe8536107618af9bda",
+      "github_bytes": 85907,
       "scrubbed": true
     },
     "README.md": {
@@ -438,10 +438,10 @@
       "scrubbed": false
     },
     "hal-listener.mjs": {
-      "canonical_sha256": "5c93758efc07a5354e2816279735ed7bf4af93fa7bc7d3af8711d4a6eae37ec8",
-      "canonical_bytes": 353221,
-      "github_sha256": "8ed4c3d4ba3cd0df9241bd9ede0fe94752cbeb3486c450f0a0506b20352a3220",
-      "github_bytes": 353684,
+      "canonical_sha256": "766fa7c1524e63a9a4bbf8a21c7fd6f3cd962ded6d29a0811bf170b858c4f6ba",
+      "canonical_bytes": 354632,
+      "github_sha256": "6df3e4906db12b6a702c722b0ec6bade1ed60e9eb51f32640241ece0d345ca6a",
+      "github_bytes": 355095,
       "scrubbed": true
     },
     "hal-supervisor.mjs": {
@@ -494,10 +494,10 @@
       "scrubbed": true
     },
     "pc-relay/forge-lite.mjs": {
-      "canonical_sha256": "32dfb19e76666e610399a50459a999a7200b89aef279e65b39711c22579a58c4",
-      "canonical_bytes": 94269,
-      "github_sha256": "fc517f380c4f98d799945e15a873a41d1e3b0fbf4b15b6c7bbf8ce969d222f84",
-      "github_bytes": 94326,
+      "canonical_sha256": "b60bb80b41f33d07e53bc4207489ceb0d0096cf2a06f942f4d1a6f032d890998",
+      "canonical_bytes": 93468,
+      "github_sha256": "049251b13c05881b58d4fa998f74ee5ad4fef49532b55eefd0ea7466bb1cd29c",
+      "github_bytes": 93525,
       "scrubbed": true
     },
     "pc-relay/github-jobs-sync.mjs": {
@@ -538,10 +538,10 @@
       "scrubbed": true
     },
     "pc-relay/jobs-api.mjs": {
-      "canonical_sha256": "7fc5e0be7f79bcff3a7255ad030563c5a6eb0c411b22015cfd1dffd8e807535a",
-      "canonical_bytes": 147756,
-      "github_sha256": "6597900b6aabde54acaded315c9cf304a0d5d6197b60aecf779461f6a4333289",
-      "github_bytes": 147976,
+      "canonical_sha256": "523e2a4f383f0b2139c8e696797c7b992fd07281ed287bafa6b8ffc459e08f4d",
+      "canonical_bytes": 148508,
+      "github_sha256": "fa603de7064c3caa911f930f49fb3eec7412fbb73291972196d9664ccbd745eb",
+      "github_bytes": 148731,
       "scrubbed": true
     },
     "pc-relay/jobs-api.test.mjs": {
@@ -587,10 +587,10 @@
       "scrubbed": false
     },
     "pc-relay/relay.mjs": {
-      "canonical_sha256": "8ca5fac78d5a71c84d6682ca52e5b0c538bc64b159b848e66c562fda9f0f062c",
-      "canonical_bytes": 365995,
-      "github_sha256": "361996c92671237a6f0e0ec7f295aeed7f9bb54cc645cab73a51430bbfba76c0",
-      "github_bytes": 366674,
+      "canonical_sha256": "a0b45a39a2f00a1cd1e8a68563d59ad01ecb3d8b168b7f9ad3542874f6fe68d0",
+      "canonical_bytes": 366800,
+      "github_sha256": "99702287801a1cb91b46b3c003f1a563b0e0cd832535542d6425393f361e86b0",
+      "github_bytes": 367479,
       "scrubbed": true
     },
     "pc-relay/reply-ledger.mjs": {
@@ -622,10 +622,10 @@
       "scrubbed": true
     },
     "peer/AGENTS.md": {
-      "canonical_sha256": "5e4726b111181bffd0c44f7c46d7911282160c290d65c0b1f5ee5684afb60d88",
-      "canonical_bytes": 83918,
-      "github_sha256": "66f7044dcd1639455ab689d5d622f2e292a83b45a6a2202854f1ecefdfb24755",
-      "github_bytes": 84292,
+      "canonical_sha256": "a0e0813c72619d2461c162da941a78ccec6ae08c54ef039765cc3c71f7b4f68b",
+      "canonical_bytes": 85524,
+      "github_sha256": "c2347f1d181365de4bfe69777dcaeebf020ca81efde6a7fe8536107618af9bda",
+      "github_bytes": 85907,
       "scrubbed": true
     },
     "peer/ISSUES.md": {
@@ -650,10 +650,10 @@
       "scrubbed": true
     },
     "peer/agent-peer.mjs": {
-      "canonical_sha256": "7e93e1e6b32b4b8396ee008f9d8989073c445fd7f5597d6c8c2bf013a260ea65",
-      "canonical_bytes": 364116,
-      "github_sha256": "9d2223530d0524e8c403a549d63795379e60841bd8f5220b80771fe01854fd2f",
-      "github_bytes": 364615,
+      "canonical_sha256": "62e4fe860aeeac50fcda76e654d260df62c9f579da448a5e1e3e9a203e606443",
+      "canonical_bytes": 365490,
+      "github_sha256": "534d59235a4349f5a8178935c64a4e54950f5c7ab75c0154f2ce98d558b5348d",
+      "github_bytes": 365989,
       "scrubbed": true
     },
     "peer/hook-detector.mjs": {
@@ -685,10 +685,10 @@
       "scrubbed": true
     },
     "src/addressing.mjs": {
-      "canonical_sha256": "2ca59ac52d6a47eab0a1e6d6d51fdcb2e1ec1efa39aaa2e914188273e9b1bcfd",
-      "canonical_bytes": 18369,
-      "github_sha256": "b8823ebf5018946811f9253fda7155ace7537b7aa8e09161ee4b55115cdadafb",
-      "github_bytes": 18435,
+      "canonical_sha256": "516dd90ae85c75441138d49117a0f82ee4da55df124e7144b1f5959022e043e9",
+      "canonical_bytes": 19193,
+      "github_sha256": "7452069814258798c26697caed36cc32087bc0a67c5bee0402f2334a291eaf06",
+      "github_bytes": 19259,
       "scrubbed": true
     },
     "src/ask-ledger-conformance-fixture.json": {
@@ -776,10 +776,10 @@
       "scrubbed": false
     },
     "src/hosted-client.mjs": {
-      "canonical_sha256": "fe1a15d755b5c09639044d6a11c47d198a3cb49add89506df8d5686d90110836",
-      "canonical_bytes": 136837,
-      "github_sha256": "9d92cf474706ccd52bf7378185aff70641880f95a22e38e284a88272887e2d48",
-      "github_bytes": 137055,
+      "canonical_sha256": "04fd4da9931b1f5e528449bc826ad0b00cb611e981d29ab114c92bacb0b46c5f",
+      "canonical_bytes": 137661,
+      "github_sha256": "2c1dcf1824e07177943f781879266a771d364543453b6c8a914eef0f4be1d27b",
+      "github_bytes": 137879,
       "scrubbed": true
     },
     "src/identity.mjs": {
@@ -2211,10 +2211,10 @@
       "scrubbed": true
     },
     "tools/github-sync.mjs": {
-      "canonical_sha256": "65291961728c13a1355d0fe690011c7e2f14d446823c4cf527b5d908f7718176",
-      "canonical_bytes": 22100,
-      "github_sha256": "65291961728c13a1355d0fe690011c7e2f14d446823c4cf527b5d908f7718176",
-      "github_bytes": 22100,
+      "canonical_sha256": "c20cdfcc63620f1e40a7e44486f950ad98d30ec5363f80fe87f08d6414e73683",
+      "canonical_bytes": 22418,
+      "github_sha256": "c20cdfcc63620f1e40a7e44486f950ad98d30ec5363f80fe87f08d6414e73683",
+      "github_bytes": 22418,
       "scrubbed": false
     },
     "tools/landing-gate-run.mjs": {
@@ -2293,6 +2293,6 @@
     "algorithm": "Ed25519",
     "key_id": null,
     "signature": null,
-    "signed_payload_sha256": "967fbb8d5d102ce5ff8b47c622b417fecbf6c11ee0b79ceed6f12d8aa1464840"
+    "signed_payload_sha256": "9a8475165f85905f366c6941fd8840479534322f692e0e3f2e27ab085c84efdb"
   }
 }
