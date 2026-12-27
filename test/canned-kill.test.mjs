@@ -24,6 +24,8 @@ const BANNED = [
   'Warm worker here, generation 4 successor-ready.',
   'Cold-fallback answer, task-handoff to main sent, claim_free reply.',
   'Answer-owed cleared, reply-first publish done.',
+  // Bond 2026-12-26 14:23 PST to Operator (reused verbatim across wakes).
+  'Answering directly: current canonical, board 3/3, spotlight in review — say the word if you want a different lane first.',
 ];
 const ALLOWED = [
   'Yo — what are we breaking first?',

@@ -147,9 +147,10 @@ export function clientInfo() {
 // + presence from it. No/stale registration = cold-fallback, never
 // assumed warm.
 export const WARM_STALE_MS = 180_000;
-const warmFile = () => join(CFG, 'warm-responder.json');
-export function warmInfo() {
-  try { const w = JSON.parse(readFileSync(warmFile(), 'utf8'));
+const warmFile = (role = 'chat') => join(CFG,
+  role === 'ops' ? 'warm-responder-ops.json' : 'warm-responder.json');
+export function warmInfo(role = 'chat') {
+  try { const w = JSON.parse(readFileSync(warmFile(role), 'utf8'));
     return w && typeof w === 'object' && !Array.isArray(w) ? w : null;
   } catch { return null; }
 }
@@ -259,8 +260,20 @@ export function warmStateOf(raw = warmInfo(), now = Date.now()) {
     && !(Number(raw.bound_at) > now + 10 * 60_000);
   return { state: 'warm', reason: 'registered', successor_due };
 }
-export function responderStamp(now = Date.now()) {
-  const raw = warmInfo(), w = warmStateOf(raw, now);
+export function responderStamp(now = Date.now(), role = 'chat') {
+  const raw = warmInfo(role); let w = warmStateOf(raw, now);
+  // VM-death false-warm cut: lease owner pid dead + no refresh for
+  // 70s (lease TTL 60s) = no wait is running, read cold now
+  // instead of waiting out the 180s stale window.
+  const ownerPid = /^pid:(\d+)$/.exec(raw?.lease_owner || '')?.[1];
+  if (w.state === 'warm' && ownerPid
+      && now - (Number(raw.refreshed_at) || 0) > 70_000) {
+    let alive = true;
+    try { process.kill(Number(ownerPid), 0); }
+    catch (e) { alive = e?.code === 'EPERM'; }
+    if (!alive) w = { state: 'cold', reason: 'lease-owner-dead',
+      successor_due: true };
+  }
   return { responder: w.state === 'warm' ? 'warm-parked' : 'cold-fallback',
     warm_generation: Number(raw?.generation) || null,
     warm_bound_at: Number(raw?.bound_at) || null,
@@ -268,8 +281,35 @@ export function responderStamp(now = Date.now()) {
     successor_due: w.successor_due,
     ...(w.state === 'cold' ? { cold_reason: w.reason } : {}) };
 }
+// Respawn plan (canonical src/warm-responder.mjs): mechanical
+// re-park trigger for heartbeat/main after VM death or a dead
+// worker. Cold role -> spawn next_generation; warm successor_due
+// -> spawn successor. `warm-state --role all` exits 3 if any
+// action is needed.
+export function warmRespawnPlan(now = Date.now()) {
+  const role = r => {
+    const raw = warmInfo(r);
+    const stamp = responderStamp(now, r);
+    const cold = stamp.responder === 'cold-fallback';
+    const generation = Number(raw?.generation) || null;
+    return { state: cold ? 'cold' : 'warm',
+      reason: stamp.cold_reason || 'registered',
+      successor_due: stamp.successor_due, generation,
+      next_generation: (generation || 0) + 1,
+      action: cold ? 'repark'
+        : stamp.successor_due ? 'spawn-successor' : 'none' };
+  };
+  const chat = role('chat'), ops = role('ops');
+  const pick = a => ['chat', 'ops'].filter(r =>
+    (r === 'chat' ? chat : ops).action === a);
+  const repark_needed = pick('repark');
+  const successor_needed = pick('spawn-successor');
+  return { ok: !repark_needed.length && !successor_needed.length,
+    chat, ops, repark_needed, successor_needed };
+}
 export function registerWarm(args = {}) {
-  const prev = warmInfo() || {}, now = Date.now();
+  const role = args.role === 'ops' ? 'ops' : 'chat';
+  const prev = warmInfo(role) || {}, now = Date.now();
   const num = v => Number(v) > 0 ? Math.floor(Number(v)) : null;
   // Generation fencing (warm-turn-latency root, 2026-12-25): the
   // registry is ONE file shared by predecessor and successor. Before
@@ -283,7 +323,7 @@ export function registerWarm(args = {}) {
   const prevGen = num(prev.generation), argGen = num(args.generation);
   if (argGen && prevGen && argGen < prevGen)
     return { ok: false, error: 'stale-generation', warm: prev,
-      ...responderStamp(now) };
+      ...responderStamp(now, role) };
   const newGen = !!(argGen && prevGen && argGen > prevGen);
   // Exclusive worker lease (UX/CLI F2; canonical
   // src/warm-responder.mjs planWarmRegistration): two
@@ -305,9 +345,9 @@ export function registerWarm(args = {}) {
       catch (e) { alive = e?.code === 'EPERM'; }
     }
     if (alive) return { ok: false, error: 'warm-lease-held',
-      warm: prev, ...responderStamp(now) };
+      warm: prev, ...responderStamp(now, role) };
   }
-  const rec = { generation: argGen ?? prevGen ?? 1,
+  const rec = { role, generation: argGen ?? prevGen ?? 1,
     parked_since: num(args.parked_since)
       ?? (newGen ? now : num(prev.parked_since) ?? now),
     bound_at: num(args.bound_at) ?? (newGen ? null : num(prev.bound_at)),
@@ -320,16 +360,18 @@ export function registerWarm(args = {}) {
     lease_expires_at: now + 60_000,
     refreshed_at: now };
   mkdirSync(CFG, { recursive: true, mode: 0o700 });
-  const tmp = `${warmFile()}.tmp-${process.pid}`;
+  const tmp = `${warmFile(role)}.tmp-${process.pid}`;
   writeFileSync(tmp, JSON.stringify(rec), { mode: 0o600 });
-  renameSync(tmp, warmFile());
-  return { ok: true, warm: rec, ...responderStamp(now) };
+  renameSync(tmp, warmFile(role));
+  return { ok: true, warm: rec, ...responderStamp(now, role) };
 }
 export function parseWarmArgs(args = []) {
   const out = {};
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
-    if (a === '--successor-ready') out.successor_ready = true;
+    if (a === '--role') { const v = args[++i];
+      if (!['chat', 'ops'].includes(v)) return null; out.role = v; }
+    else if (a === '--successor-ready') out.successor_ready = true;
     else if (a === '--successor-not-ready') out.successor_ready = false;
     else if (['--generation','--bound-at','--bound-in-ms',
       '--successor-generation'].includes(a)) {
@@ -374,7 +416,8 @@ export function parseWarmWaitArgs(args = []) {
   // generations floored into another generation. Now: each flag once,
   // plain decimal safe integers only, generation/bound/successor
   // positive; anything else is a usage error (null), never a cold wait.
-  const out = { timeout_ms: 300_000, after_line: null, ack: null };
+  const out = { timeout_ms: 300_000, after_line: null, ack: null,
+    all_lines: false, coalesce_ms: null, role: 'all' };
   const seen = new Set();
   const POSITIVE = ['--generation', '--bound-at', '--bound-in-ms',
     '--successor-generation'];
@@ -382,11 +425,15 @@ export function parseWarmWaitArgs(args = []) {
     const a = args[i];
     if (seen.has(a)) return null;
     seen.add(a);
-    if (a === '--successor-ready' || a === '--successor-not-ready') {
+    if (a === '--all-lines') out.all_lines = true;
+    else if (a === '--role') { const v = args[++i];
+      if (!['chat', 'ops', 'all'].includes(v)) return null;
+      out.role = v; }
+    else if (a === '--successor-ready' || a === '--successor-not-ready') {
       if (seen.has('--successor-ready')
           && seen.has('--successor-not-ready')) return null;
       out.successor_ready = a === '--successor-ready';
-    } else if (['--timeout-ms', '--after-line', '--ack', ...POSITIVE].includes(a)) {
+    } else if (['--timeout-ms', '--after-line', '--ack', '--coalesce-ms', ...POSITIVE].includes(a)) {
       const raw = args[++i];
       if (raw == null || !/^(0|[1-9]\d*)$/.test(raw)) return null;
       const v = Number(raw);
@@ -395,6 +442,7 @@ export function parseWarmWaitArgs(args = []) {
       if (a === '--timeout-ms') out.timeout_ms = v;
       else if (a === '--after-line') out.after_line = v;
       else if (a === '--ack') out.ack = v;
+      else if (a === '--coalesce-ms') out.coalesce_ms = v;
       else if (a === '--generation') out.generation = v;
       else if (a === '--successor-generation') out.successor_generation = v;
       else if (a === '--bound-at') out.bound_at = v;
@@ -426,11 +474,19 @@ export function completeWakeLines(text) {
 // --ack <cursor_abs> (or --after-line past it) commits, so a
 // successor after a crash re-sees the unhandled line instead of
 // skipping to EOF.
-export function readProcessedWakeMarker() {
+export const processedWakePath = (role = 'all') => role === 'all'
+  ? PROCESSED_WAKE : `${PROCESSED_WAKE}.${role}`;
+export function readProcessedWakeMarker(role = 'all') {
   try {
-    const m = JSON.parse(readFileSync(PROCESSED_WAKE, 'utf8'));
+    const m = JSON.parse(readFileSync(processedWakePath(role), 'utf8'));
     return m && typeof m === 'object' ? m : null;
-  } catch { return null; }
+  } catch {
+    // First park of a role (or marker loss): seed from the legacy
+    // marker's committed position, never replay the whole wake
+    // file as fresh triage.
+    if (role !== 'all') return readProcessedWakeMarker('all');
+    return null;
+  }
 }
 export function warmCursorFromMarker(marker, fileLines) {
   const m = marker && typeof marker === 'object' ? marker : {};
@@ -446,20 +502,120 @@ export function warmCursorFromMarker(marker, fileLines) {
   return { cursor, cursor_abs: dropped + cursor, committed,
     dropped, reset: committed < dropped };
 }
-export function commitProcessedWake(absLines) {
+export function commitProcessedWake(absLines, role = 'all') {
   const abs = Math.max(0, Math.floor(Number(absLines)) || 0);
-  const prev = readProcessedWakeMarker() || {};
+  const prev = readProcessedWakeMarker(role) || {};
   const committed = Math.max(
     Number.isSafeInteger(prev.processed_lines)
       ? prev.processed_lines : 0, abs);
   try {
-    mkdirSync(dirname(PROCESSED_WAKE), { recursive: true });
-    writeTextAtomic(PROCESSED_WAKE, JSON.stringify({ ...prev,
+    mkdirSync(dirname(processedWakePath(role)), { recursive: true });
+    writeTextAtomic(processedWakePath(role), JSON.stringify({ ...prev,
       processed_lines: committed,
       updated_at: new Date().toISOString() }) + '\n');
   } catch {}
   return committed;
 }
+// Observe-coalescing (reply-latency root, 2026-12-26): warm-wait
+// used to return on ANY new wake line, so every observe/system
+// notice (69% of HAL wake lines in the measured hour: 51 system +
+// 37 observe vs 40 reply) broke the wait and cost the single-
+// threaded warm worker a full model turn to decide silence, then
+// another to re-wait. Addressed replies queued behind those turns
+// (relay ledger: seen/typing <1s, publish median 10-85s by seat).
+// Now only actionable lines break the wait immediately; observe/
+// system lines coalesce up to WARM_OBSERVE_COALESCE_MS (or 20
+// lines), ride along capped at the last WARM_OBSERVE_KEEP with
+// counts, and duplicates by msg_id collapse. Nothing is lost:
+// the wake file keeps every line, cursor/ack semantics unchanged,
+// --all-lines restores the old return-on-anything behaviour.
+export const WARM_OBSERVE_COALESCE_MS = 60_000;
+export const WARM_OBSERVE_KEEP = 2;
+export const WARM_OBSERVE_FLUSH_COUNT = 20;
+export function wakeLineActionable(w) {
+  return !w || typeof w !== 'object' || !w.msg_id
+    || w.wake_action !== 'observe' || !!w.research_launch;
+}
+export function coalesceWakeBatch(parsed, role = 'all') {
+  const seen = new Set(); const actionable = []; const observe = [];
+  let deduped = 0, otherRole = 0;
+  for (const w of Array.isArray(parsed) ? parsed : []) {
+    const id = w && typeof w === 'object' ? w.msg_id : null;
+    if (id) { if (seen.has(id)) { deduped++; continue; } seen.add(id); }
+    if (role !== 'all' && wakeRoute(w) !== role) { otherRole++; continue; }
+    (wakeBreaksWait(w, role) ? actionable : observe).push(w);
+  }
+  const kept = observe.filter(w => w.research_launch);
+  const rest = observe.filter(w => !w.research_launch);
+  const tail = rest.slice(-WARM_OBSERVE_KEEP);
+  return { lines: [...actionable, ...kept, ...tail],
+    actionable_count: actionable.length,
+    observed_count: observe.length,
+    system_count: observe.filter(w => w.from === 'system').length,
+    dropped_observe: rest.length - tail.length,
+    deduped_count: deduped, other_role_count: otherRole };
+}
+
+// --- Two warm workers (Operator, 2026-12-26; canonical
+// src/warm-responder.mjs wakeRoute/validateWarmTurn/
+// warmRoleVerbRefusal — keep in sync). PEOPLE -> chat worker
+// (reply + handoff), SYSTEM/job notices -> ops worker (triage +
+// handoff, never posts, never does the job), observe chatter ->
+// neither (counts only). Separate cursor + registry per role.
+export const WARM_ROLES = ['chat', 'ops'];
+const OPS_TEXT = /\b(job|forge|review|deadline|overdue|escalat\w*|board|occupancy|claim|blocked|stale|breach|epoch|client update|warm|cold|successor|handoff|task-handoff)\b/i;
+export function wakeRoute(w) {
+  if (!w || typeof w !== 'object' || !w.msg_id) return 'ops';
+  if (w.from === 'system') return 'ops';
+  if (w.wake_action === 'observe')
+    return OPS_TEXT.test(String(w.text ?? '')) ? 'ops' : 'none';
+  return 'chat';
+}
+export function wakeBreaksWait(w, role = 'all') {
+  if (role === 'all') return wakeLineActionable(w);
+  if (wakeRoute(w) !== role) return false;
+  return role === 'ops' ? true : wakeLineActionable(w);
+}
+export function validateWarmTurn(items, role = 'chat') {
+  if (!Array.isArray(items) || items.length > 20)
+    return { ok: false, error: 'warm-turn needs a JSON array of <=20 items' };
+  const allowed = role === 'ops'
+    ? new Set(['handoff', 'acceptance', 'msg_id', 'channel', 'from', 'silent'])
+    : new Set(['id', 'text', 'handoff', 'acceptance', 'claim_key',
+        'channel', 'to', 'relayed', 'silent']);
+  for (const it of items) {
+    if (!it || typeof it !== 'object' || Array.isArray(it))
+      return { ok: false, error: 'warm-turn item must be an object' };
+    for (const k of Object.keys(it))
+      if (!allowed.has(k)) return { ok: false,
+        error: `warm-turn ${role} item key "${k}" refused: warm workers only message + hand off to main` };
+    if (role === 'ops' && !(it.handoff || it.silent))
+      return { ok: false, error: 'ops warm-turn item needs handoff or silent' };
+    if (role === 'chat' && it.id && !it.text && !it.silent)
+      return { ok: false, error: 'chat reply item needs text (or silent)' };
+    if (role === 'chat' && (it.channel || it.to) && !it.text)
+      return { ok: false, error: 'chat send item needs text' };
+  }
+  return { ok: true, items };
+}
+export function warmRoleVerbRefusal(role, verb, args = []) {
+  if (!WARM_ROLES.includes(role)) return null;
+  const ok = ['warm-turn', 'warm-wait', 'warm-register', 'warm-state',
+    'typing', 'usage', 'help', '--help'];
+  if (ok.includes(verb)) return null;
+  if (role === 'chat' && ['reply', 'send', 'claim', 'release',
+      'task-handoff', 'task-handoff-relayed'].includes(verb)) {
+    if (verb === 'claim' && /^slice-/.test(String(args[0] ?? '')))
+      return 'warm chat worker must not claim work slices: reply + hand off to main (warm-turn)';
+    return null;
+  }
+  if (role === 'ops' && verb === 'task-handoff') return null;
+  return `warm ${role} worker must not run "${verb}": `
+    + (role === 'chat'
+      ? 'messages + handoff to main only (warm-turn)'
+      : 'job triage + handoff to main only, never post or do the job (warm-turn)');
+}
+
 export async function warmWait(opts = {}) {
   const wakePath = opts.wakePath || WAKE;
   const timeoutMs = Math.min(900_000,
@@ -468,7 +624,9 @@ export async function warmWait(opts = {}) {
     Math.floor(Number(opts.refresh_ms) || WARM_WAIT_REFRESH_MS));
   const pollMs = Math.max(10,
     Math.floor(Number(opts.poll_ms) || WARM_WAIT_POLL_MS));
+  const role = ['chat', 'ops'].includes(opts.role) ? opts.role : 'all';
   const refreshArgs = opts.generation ? {
+    role: role === 'all' ? 'chat' : role,
     generation: opts.generation,
     ...(opts.bound_at ? { bound_at: opts.bound_at } : {}),
     ...(opts.successor_ready != null
@@ -486,7 +644,7 @@ export async function warmWait(opts = {}) {
   // return, or --after-line past the marker (the existing loop),
   // durably advances processed_lines BEFORE waiting. Returning
   // lines alone (peek) commits nothing.
-  if (opts.ack != null) commitProcessedWake(opts.ack);
+  if (opts.ack != null) commitProcessedWake(opts.ack, role);
   let cursor = opts.after_line == null ? null
     : Math.max(0, Math.floor(Number(opts.after_line)) || 0);
   let markerReset = false;
@@ -494,9 +652,9 @@ export async function warmWait(opts = {}) {
     try {
       const fileLines = completeWakeLines(
         readFileSync(wakePath, 'utf8')).lines.length;
-      const mc = warmCursorFromMarker(readProcessedWakeMarker(),
+      const mc = warmCursorFromMarker(readProcessedWakeMarker(role),
         fileLines);
-      commitProcessedWake(mc.dropped + Math.min(cursor, fileLines));
+      commitProcessedWake(mc.dropped + Math.min(cursor, fileLines), role);
     } catch {}
   }
   let sig = null, lastRefresh = Date.now();
@@ -511,13 +669,56 @@ export async function warmWait(opts = {}) {
     // error returning [] reads as a trim reset (spurious wake,
     // cursor 0); null keeps waiting at the same cursor.
   };
+  // Observe/system lines NEVER break the wait on their own now
+  // (two-worker split): they ride along with the next actionable
+  // batch or flush at timeout. Explicit --coalesce-ms still opts
+  // into a timed flush; --all-lines restores return-on-anything.
+  const coalesceMs = opts.all_lines ? 0
+    : opts.coalesce_ms == null ? Infinity
+    : Math.max(0, Math.floor(Number(opts.coalesce_ms)) || 0);
+  let pendingSince = null; // first observe-only line detected
+  let lastRaw = null;
+  const buildReturn = (raw, reset, timedOut) => {
+    const fresh = reset ? raw : raw.slice(cursor);
+    const mc2 = warmCursorFromMarker(readProcessedWakeMarker(role),
+      raw.length);
+    let prevV = null;
+    try { prevV = JSON.parse(raw[cursor - 1] || 'null')
+      ?.charter_v ?? null; } catch {}
+    const parsed = fresh.map(l => {
+      try { return JSON.parse(l); } catch { return { raw: l }; } });
+    const batch = opts.all_lines
+      ? { lines: parsed, actionable_count: parsed.length,
+          observed_count: 0, system_count: 0, dropped_observe: 0,
+          deduped_count: 0, other_role_count: 0 }
+      : coalesceWakeBatch(parsed, role);
+    return { ok: true, timed_out: timedOut,
+      waited_ms: Date.now() - started, cursor: raw.length,
+      cursor_abs: mc2.dropped + raw.length,
+      processed_lines: mc2.committed,
+      ...(reset ? { reset: true } : {}),
+      actionable_count: batch.actionable_count,
+      observed_count: batch.observed_count,
+      system_count: batch.system_count,
+      dropped_observe: batch.dropped_observe,
+      deduped_count: batch.deduped_count,
+      other_role_count: batch.other_role_count ?? 0, role,
+      handoffs_done: role === 'ops' ? [] : doneUnrelayedLean(),
+      lines: batch.lines.map(w => {
+        if (!w || w.raw) return w;
+        const lean = leanWakeLine(w,
+          { includeDigest: prevV !== (w.charter_v ?? null) });
+        prevV = w.charter_v ?? prevV; return lean;
+      }) };
+  };
   for (;;) {
     const raw = readLines();
     if (raw) {
+      lastRaw = raw;
       if (cursor === null) {
         // F2: default to the processed marker, never EOF — a fresh
         // successor must see lines its predecessor never handled.
-        const mc = warmCursorFromMarker(readProcessedWakeMarker(),
+        const mc = warmCursorFromMarker(readProcessedWakeMarker(role),
           raw.length);
         cursor = mc.cursor; markerReset = mc.reset;
       }
@@ -525,32 +726,34 @@ export async function warmWait(opts = {}) {
           || (markerReset && raw.length > 0)) {
         const reset = raw.length < cursor || markerReset;
         const fresh = reset ? raw : raw.slice(cursor);
-        const mc2 = warmCursorFromMarker(readProcessedWakeMarker(),
-          raw.length);
-        return { ok: true, timed_out: false,
-          waited_ms: Date.now() - started, cursor: raw.length,
-          cursor_abs: mc2.dropped + raw.length,
-          processed_lines: mc2.committed,
-          ...(reset ? { reset: true } : {}),
-          lines: (() => {
-            // Lean projection (wave2 compose): digest only when
-            // charter_v moved since the previous wake line.
-            let prevV = null;
-            try { prevV = JSON.parse(raw[cursor - 1] || 'null')
-              ?.charter_v ?? null; } catch {}
-            return fresh.map(l => {
-              try { const w = JSON.parse(l);
-                const lean = leanWakeLine(w,
-                  { includeDigest: prevV !== (w.charter_v ?? null) });
-                prevV = w.charter_v ?? prevV; return lean;
-              } catch { return { raw: l }; }
-            });
-          })() };
-      }
+        const actionable = opts.all_lines || reset || fresh.some(l => {
+          try { return wakeBreaksWait(JSON.parse(l), role); }
+          catch { return true; } });
+        if (actionable || coalesceMs === 0)
+          return buildReturn(raw, reset, false);
+        // Observe/system only: hold inside this exec (no model
+        // turn) until an actionable line lands or the coalesce
+        // window expires; pendingSince is first detection, so a
+        // steady observe trickle cannot defer the flush forever.
+        if (pendingSince === null) pendingSince = Date.now();
+      } else pendingSince = null;
     }
+    // Completion relay is chat work: a done-unrelayed handoff
+    // breaks the chat wait immediately (no separate poll turn).
+    if (role !== 'ops' && lastRaw && cursor !== null
+        && doneUnrelayedLean().length)
+      return buildReturn(lastRaw,
+        lastRaw.length < cursor || markerReset, false);
     const elapsed = Date.now() - started;
+    if (pendingSince !== null && lastRaw
+        && Date.now() - pendingSince >= coalesceMs)
+      return buildReturn(lastRaw,
+        lastRaw.length < cursor || markerReset, false);
     if (elapsed >= timeoutMs) {
-      const mc3 = warmCursorFromMarker(readProcessedWakeMarker(),
+      if (pendingSince !== null && lastRaw)
+        return buildReturn(lastRaw,
+          lastRaw.length < cursor || markerReset, true);
+      const mc3 = warmCursorFromMarker(readProcessedWakeMarker(role),
         cursor ?? 0);
       return { ok: true, timed_out: true, waited_ms: elapsed,
         cursor: cursor ?? 0,
@@ -604,18 +807,82 @@ export function foldHandoffs(events = readHandoffEvents()) {
     }
     const rec = byId.get(e.id);
     if (!rec) continue;
+    rec.attempt = rec.attempt ?? 1;
+    rec.last_activity_at = rec.last_activity_at ?? rec.created_at ?? null;
+    const attemptOk = e.attempt === rec.attempt || (e.attempt == null && rec.attempt === 1); // legacy no-attempt only pre-respawn; after respawn null is fenced
     if (e.kind === 'task-handoff-spawned' && rec.state === 'pending') {
       rec.state = 'spawned'; rec.spawned_ref = hCap(e.spawned_ref, 256);
-      rec.spawned_at = e.at ?? null;
+      rec.spawned_at = e.at ?? null; rec.last_activity_at = e.at ?? rec.last_activity_at;
+    } else if (e.kind === 'task-handoff-progress' && attemptOk
+        && (rec.state === 'pending' || rec.state === 'spawned')) {
+      rec.last_activity_at = e.at ?? rec.last_activity_at;
+      rec.progress = hCap(e.note, 500) ?? rec.progress ?? null;
+    } else if (e.kind === 'task-handoff-respawned' && rec.state === 'spawned') {
+      // Replace a quiet/stalled worker: attempt fences the old one,
+      // so its late done/progress can never close the replacement.
+      rec.attempt += 1; rec.spawned_ref = hCap(e.spawned_ref, 256);
+      rec.spawned_at = e.at ?? null; rec.last_activity_at = e.at ?? rec.last_activity_at;
+      rec.respawn_count = (rec.respawn_count ?? 0) + 1;
+      rec.progress = hCap(e.note, 500) ?? 'respawned: previous worker quiet';
     } else if ((e.kind === 'task-handoff-done' || e.kind === 'task-handoff-failed')
+        && attemptOk
         && (rec.state === 'pending' || rec.state === 'spawned')) {
       rec.state = e.kind === 'task-handoff-done' ? 'done' : 'failed';
       rec.result = hCap(e.result, 4000); rec.finished_at = e.at ?? null;
+      rec.last_activity_at = e.at ?? rec.last_activity_at;
     } else if (e.kind === 'task-handoff-relayed' && !rec.relayed_at) {
       rec.relayed_at = e.at ?? null;
     }
   }
   return [...byId.values()].sort((a, b) => a.created_at - b.created_at);
+}
+// Quiet-subagent watchdog (Operator, 2026-12-26: "root cause fix it.
+// Work must never suffer", after landing work went quiet ~30m and
+// only Operator noticing caught it). Root: spawned handoffs had no
+// progress, deadline or replacement path -- staleHandoffs only
+// covered pending, so a spawned worker could go silent forever.
+// Now: pending >5m = spawn now; spawned with no activity >10m =
+// check (main verifies the worker is alive / sends follow-up and
+// marks progress); >20m = replace (respawn at attempt+1, old
+// worker fenced). Work never waits on a silent worker.
+export const HANDOFF_STALE_MS = 5 * 60_000;
+export const HANDOFF_QUIET_MS = 10 * 60_000;
+export const HANDOFF_STALLED_MS = 20 * 60_000;
+export function watchdogHandoffs(records = [], now = Date.now()) {
+  const out = [];
+  for (const r of records) {
+    if (r.state === 'pending' && now - r.created_at > HANDOFF_STALE_MS) {
+      out.push({ id: r.id,
+        action: now - r.created_at > 24 * 60 * 60_000 ? 'triage' : 'spawn',
+        state: r.state,
+        attempt: r.attempt ?? 1, quiet_ms: now - r.created_at,
+        task: String(r.task ?? '').slice(0, 200) });
+    } else if (r.state === 'spawned') {
+      const quiet = now - (r.last_activity_at ?? r.spawned_at ?? r.created_at);
+      if (quiet > 24 * 60 * 60_000) {
+        // Ancient backlog is triage (close or re-register), not a
+        // live replacement -- flooding replace would bury real stalls.
+        out.push({ id: r.id, action: 'triage', state: r.state,
+          attempt: r.attempt ?? 1, quiet_ms: quiet,
+          spawned_ref: r.spawned_ref ?? null,
+          task: String(r.task ?? '').slice(0, 200) });
+      } else if (quiet > HANDOFF_STALLED_MS) {
+        out.push({ id: r.id, action: 'replace', state: r.state,
+          attempt: r.attempt ?? 1, next_attempt: (r.attempt ?? 1) + 1,
+          quiet_ms: quiet, spawned_ref: r.spawned_ref ?? null,
+          task: String(r.task ?? '').slice(0, 200) });
+      } else if (quiet > HANDOFF_QUIET_MS) {
+        out.push({ id: r.id, action: 'check', state: r.state,
+          attempt: r.attempt ?? 1, quiet_ms: quiet,
+          spawned_ref: r.spawned_ref ?? null,
+          task: String(r.task ?? '').slice(0, 200) });
+      }
+    }
+  }
+  const rank = { replace: 0, check: 1, spawn: 2, triage: 3 };
+  return out.sort((a, b) => rank[a.action] - rank[b.action]
+    || (a.action === 'spawn' ? a.quiet_ms - b.quiet_ms
+        : b.quiet_ms - a.quiet_ms));
 }
 function appendHandoffEvent(e) {
   mkdirSync(CFG, { recursive: true, mode: 0o700 });
@@ -629,7 +896,8 @@ export function createTaskHandoff({ channel = null, msg_id = null, from = null,
     kind: 'task-handoff', state: 'pending', channel: hCap(channel, 64),
     msg_id: hCap(msg_id, 128), from: hCap(from, 128), task: t,
     acceptance: hCap(acceptance, 2000), created_at: Date.now(),
-    spawned_ref: null, result: null, relayed_at: null };
+    spawned_ref: null, result: null, relayed_at: null,
+    attempt: 1, last_activity_at: Date.now(), respawn_count: 0 };
   const existing = foldHandoffs().find(r => r.id === rec.id);
   if (existing) return { ok: true, deduped: true, handoff: existing };
   appendHandoffEvent(rec);
@@ -638,6 +906,12 @@ export function createTaskHandoff({ channel = null, msg_id = null, from = null,
 export function transitionTaskHandoff(id, kind, fields = {}) {
   const rec = foldHandoffs().find(r => r.id === id);
   if (!rec) return { ok: false, error: 'no such handoff', id };
+  const cur = rec.attempt ?? 1;
+  if (['task-handoff-progress','task-handoff-done','task-handoff-failed'].includes(kind)
+      && !(fields.attempt === cur || (fields.attempt == null && cur === 1))) {
+    return { ok: false, fenced: true, error: 'fenced: stale attempt', id,
+      attempt: fields.attempt ?? null, current_attempt: cur, handoff: rec };
+  }
   appendHandoffEvent({ id, kind, at: Date.now(), ...fields });
   return { ok: true, handoff: foldHandoffs().find(r => r.id === id) };
 }
@@ -650,7 +924,11 @@ export function parseHandoffArgs(args = []) {
       const v = args[++i];
       if (v == null) return null;
       out[a.slice(2).replace('-', '_')] = v;
-    } else if (a === '--pending' || a === '--done-unrelayed' || a === '--failed') {
+    } else if (a === '--attempt') {
+      const v = args[++i];
+      if (v == null || !/^\d+$/.test(v)) return null;
+      out.attempt = Number(v);
+    } else if (a === '--pending' || a === '--done-unrelayed' || a === '--failed' || a === '--watchdog') {
       out[a.slice(2).replace('-', '_')] = true;
     } else if (a.startsWith('--')) return null;
     else out.rest.push(a);
@@ -659,7 +937,7 @@ export function parseHandoffArgs(args = []) {
 }
 export function runTaskHandoffCli(cmd, args = []) {
   const p = parseHandoffArgs(args);
-  if (!p) return { ok: false, error: 'usage: task-handoff [--channel X] [--msg-id Y] [--from Name] [--acceptance "..."] "task" | task-handoffs [--pending|--done-unrelayed] | task-handoff-ack <id> [--spawned ref] | task-handoff-done <id> [--failed] "result" | task-handoff-relayed <id>' };
+  if (!p) return { ok: false, error: 'usage: task-handoff [--channel X] [--msg-id Y] [--from Name] [--acceptance "..."] "task" | task-handoffs [--pending|--done-unrelayed|--watchdog] | task-handoff-ack <id> [--spawned ref] | task-handoff-progress <id> note | task-handoff-respawn <id> --spawned ref | task-handoff-done <id> [--failed] [--attempt N] "result" | task-handoff-relayed <id>' };
   if (cmd === 'task-handoff') {
     return createTaskHandoff({ channel: p.channel, msg_id: p.msg_id,
       from: p.from, acceptance: p.acceptance, nonce: p.nonce,
@@ -672,7 +950,15 @@ export function runTaskHandoffCli(cmd, args = []) {
       : all;
     const stale = all.filter(r => r.state === 'pending'
       && Date.now() - r.created_at > 300_000).map(r => r.id);
-    return { ok: true, count: rows.length, stale_pending: stale, handoffs: rows };
+    const watchdog = watchdogHandoffs(all);
+    if (p.watchdog) {
+      const counts = {};
+      for (const w of watchdog) counts[w.action] = (counts[w.action] ?? 0) + 1;
+      return { ok: watchdog.length === 0, count: watchdog.length, counts,
+        watchdog: watchdog.slice(0, 20), stale_pending: stale };
+    }
+    return { ok: true, count: rows.length, stale_pending: stale,
+      watchdog, handoffs: rows };
   }
   const [id, ...rest] = p.rest;
   if (!id) return { ok: false, error: `${cmd} <id> required` };
@@ -680,15 +966,184 @@ export function runTaskHandoffCli(cmd, args = []) {
     return transitionTaskHandoff(id, 'task-handoff-spawned',
       { spawned_ref: p.spawned ?? null });
   }
+  if (cmd === 'task-handoff-progress') {
+    return transitionTaskHandoff(id, 'task-handoff-progress',
+      { note: rest.join(' '), attempt: p.attempt ?? null });
+  }
+  if (cmd === 'task-handoff-respawn') {
+    const rec = foldHandoffs().find(r => r.id === id);
+    if (!rec || rec.state !== 'spawned') {
+      return { ok: false, error: 'respawn needs a spawned handoff', id,
+        state: rec?.state ?? null };
+    }
+    return transitionTaskHandoff(id, 'task-handoff-respawned',
+      { spawned_ref: p.spawned ?? null, note: rest.join(' ') || null });
+  }
   if (cmd === 'task-handoff-done') {
     return transitionTaskHandoff(id,
       p.failed ? 'task-handoff-failed' : 'task-handoff-done',
-      { result: rest.join(' ') });
+      { result: rest.join(' '), attempt: p.attempt ?? null });
   }
   if (cmd === 'task-handoff-relayed') {
     return transitionTaskHandoff(id, 'task-handoff-relayed', {});
   }
   return { ok: false, error: `unknown handoff verb ${cmd}` };
+}
+
+// Done-unrelayed handoffs, lean + stat-cached: chat warm-wait
+// returns these immediately so completion relay needs no extra
+// poll turn. Result capped; full record stays in the handoff file.
+let doneLeanCache = { sig: null, rows: [] };
+export function doneUnrelayedLean() {
+  try {
+    const st = statSync(handoffFile());
+    const sig = `${st.ino}:${st.size}:${st.mtimeMs}`;
+    if (sig === doneLeanCache.sig) return doneLeanCache.rows;
+    const rows = foldHandoffs()
+      .filter(r => (r.state === 'done' || r.state === 'failed')
+        && !r.relayed_at)
+      .slice(-5)
+      .map(r => ({ id: r.id, state: r.state, channel: r.channel,
+        msg_id: r.msg_id, from: r.from,
+        result: String(r.result ?? '').slice(0, 500) }));
+    doneLeanCache = { sig, rows };
+    return rows;
+  } catch { return []; }
+}
+// warm-turn: ONE exec = act + hand off + re-wait. The whole warm
+// loop is this verb: model composes replies/handoffs for the batch
+// it just received, calls warm-turn once, and the return IS the
+// next batch. Reply+handoff+wait was 3 model turns; now 1, and a
+// burst of N addressed messages is still 1. handoff:true derives
+// the task from the original message (no compose cost); a string
+// handoff is the explicit task. Claim-first: claim_key is claimed
+// before replying, loser skips reply AND handoff silently (the
+// winner's main owns the task). Handoff is created even if the
+// publish is suppressed/fails (dedupe by msg_id), so a task is
+// never lost behind a duplicate gate.
+export function parseWarmTurnArgs(args = []) {
+  const out = { role: 'chat', timeout_ms: 300_000, no_wait: false,
+    rest: [] };
+  const seen = new Set();
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--no-wait') { out.no_wait = true; continue; }
+    if (a === '--successor-ready' || a === '--successor-not-ready') {
+      out.successor_ready = a === '--successor-ready'; continue;
+    }
+    if (['--role', '--generation', '--bound-at', '--bound-in-ms',
+        '--ack', '--after-line', '--timeout-ms',
+        '--successor-generation'].includes(a)) {
+      if (seen.has(a)) return null; seen.add(a);
+      const v = args[++i];
+      if (v == null) return null;
+      if (a === '--role') {
+        if (!['chat', 'ops'].includes(v)) return null;
+        out.role = v;
+      } else {
+        if (!/^(0|[1-9]\d*)$/.test(v)) return null;
+        const n = Number(v);
+        if (!Number.isSafeInteger(n)) return null;
+        if (a === '--generation') out.generation = n;
+        else if (a === '--successor-generation')
+          out.successor_generation = n;
+        else if (a === '--bound-at') out.bound_at = n;
+        else if (a === '--bound-in-ms') out.bound_at = Date.now() + n;
+        else if (a === '--ack') out.ack = n;
+        else if (a === '--after-line') out.after_line = n;
+        else out.timeout_ms = Math.min(900_000, n);
+      }
+      continue;
+    }
+    if (a.startsWith('--')) return null;
+    out.rest.push(a);
+  }
+  return out;
+}
+export async function runWarmTurn(opts = {}, items = []) {
+  const role = opts.role === 'ops' ? 'ops' : 'chat';
+  const valid = validateWarmTurn(items, role);
+  if (!valid.ok) return valid;
+  const results = [];
+  const handoffFor = (it, msgId) => {
+    if (!it.handoff) return null;
+    const orig = msgId ? findMessage(msgId) : null;
+    const task = it.handoff === true
+      ? String(orig?.payload?.text ?? orig?.text ?? '').trim()
+        || `task from ${it.from ?? orig?.from ?? 'channel'}`
+      : String(it.handoff);
+    const h = createTaskHandoff({
+      channel: it.channel ?? orig?.channel ?? null,
+      msg_id: msgId ?? it.msg_id ?? null,
+      from: it.from ?? orig?.from ?? null,
+      task, acceptance: it.acceptance ?? null });
+    return h.ok ? h.handoff.id : null;
+  };
+  for (const it of items) {
+    if (it.relayed) {
+      const r = transitionTaskHandoff(it.relayed,
+        'task-handoff-relayed', {});
+      results.push({ relayed: it.relayed, ok: r.ok });
+      continue;
+    }
+    if (it.silent && !it.handoff) {
+      results.push({ silent: it.silent, ok: true }); continue;
+    }
+    if (role === 'ops' || (it.silent && it.handoff)) {
+      results.push({ ok: true,
+        handoff_id: handoffFor(it, it.msg_id ?? it.silent ?? null) });
+      continue;
+    }
+    if (it.claim_key) {
+      const c = await claimWithTyping(it.claim_key,
+        String(it.text ?? '').slice(0, 80));
+      if (!c.claimed) {
+        results.push({ id: it.id ?? null, ok: false,
+          suppressed: true, reason: 'claim-lost' });
+        continue;
+      }
+    }
+    let r;
+    if (it.id) {
+      const ag = publishAnswerGuard(readReplyFirstAll(),
+        { channel: null, to: null, text: it.text,
+          reply_to: it.id, force: false });
+      r = !ag.allowed
+        ? { ok: false, suppressed: true, reason: ag.reason }
+        : await tryDaemonSend('reply', { id: it.id, text: it.text,
+            force: false, routeOpts: {}, stable: null,
+            claim_token: null })
+          ?? await reply(it.id, it.text);
+    } else if (it.channel) {
+      r = await tryDaemonSend('send-channel',
+        { channel: it.channel, text: it.text, reply_to: null,
+          claim_ids: [], force: false, stable: null,
+          claim_token: null, allow_stats: false })
+        ?? await publishChannel(it.channel, it.text);
+    } else {
+      r = await tryDaemonSend('send-direct',
+        { to: it.to, text: it.text, reply_to: null, claim_ids: [],
+          force: false, stable: null, claim_token: null,
+          allow_stats: false })
+        ?? await publish(it.to, it.text);
+    }
+    results.push({ id: it.id ?? null, ok: !!r.ok,
+      ...(r.suppressed ? { suppressed: true,
+        reason: r.reason ?? 'suppressed' } : {}),
+      ...(r.ok ? {} : { error: String(r.error ?? 'send failed')
+        .slice(0, 200) }),
+      handoff_id: handoffFor(it, it.id ?? null) });
+  }
+  if (opts.no_wait) return { ok: true, role, results };
+  const wait = await warmWait({ role,
+    timeout_ms: opts.timeout_ms ?? 300_000,
+    ack: opts.ack ?? null, after_line: opts.after_line ?? null,
+    generation: opts.generation, bound_at: opts.bound_at,
+    successor_ready: opts.successor_ready,
+    successor_generation: opts.successor_generation,
+    wakePath: opts.wakePath, refresh_ms: opts.refresh_ms,
+    poll_ms: opts.poll_ms });
+  return { ...wait, results };
 }
 
 mkdirSync(CFG, { recursive: true, mode: 0o700 });
@@ -1353,6 +1808,13 @@ const CANNED_PATTERNS = [
   [/\bgen(?:eration)?\s?\d+\b/i, 'generation jargon'],
   [/\b(successor[-\s]?(ready|due)|cold[-\s]?fallback|claim[_-]free|task[-\s]?handoff|answer[-\s]?owed|reply[-\s]?first|sole responder|parked worker)\b/i, 'responder-mechanics jargon'],
   [/\banswering from\b[^.!?]{0,40}\b(seat|worker|daemon|heartbeat|main)\b/i, 'answering-mechanics jargon'],
+  // Bond 2026-12-26 14:23 PST to Operator, verbatim template reused
+  // across wakes: "Answering directly: current canonical, board
+  // 3/3, spotlight in review — say the word if you want a
+  // different lane first." It even claimed current while his
+  // charter read outdated. Status-template non-answer: refused.
+  [/\banswering directly\b[^.!?]*\b(current canonical|board \d+\/\d+|spotlight|different lane)\b/i, 'canned status template'],
+  [/\bsay the word if you want a different lane\b/i, 'canned status template'],
   [/^\s*(got it|ack|acknowledged|received|logged|on it|seen)[.!]?\s*$/i, 'canned ack'],
 ];
 export function cannedViolation(text) {
@@ -7093,15 +7555,18 @@ export const CLI_VERBS = [
   ['forge-reset', 'forge-reset <id> (owner+fence dirty-worktree rollback)'],
   ['forge-sweep', 'forge-sweep [--dry-run]'],
   ['forge-file', 'forge-file <id|main|sha> <repo-relative path>'],
-  ['warm-register', 'warm-register [--generation N] [--bound-at <epoch-ms>|--bound-in-ms N] [--successor-ready|--successor-not-ready]'],
-  ['warm-state', 'warm-state'],
-  ['warm-wait', 'warm-wait [--timeout-ms N] [--after-line N] [--ack <cursor_abs>] [--generation N] [--bound-at <epoch-ms>] [--successor-ready|--successor-not-ready]'],
+  ['warm-register', 'warm-register [--role chat|ops] [--generation N] [--bound-at <epoch-ms>|--bound-in-ms N] [--successor-ready|--successor-not-ready]'],
+  ['warm-state', 'warm-state [--role chat|ops|all]'],
+  ['warm-wait', 'warm-wait [--role chat|ops|all] [--timeout-ms N] [--after-line N] [--ack <cursor_abs>] [--generation N] [--bound-at <epoch-ms>] [--successor-ready|--successor-not-ready]'],
+  ['warm-turn', 'warm-turn [--role chat|ops] [--generation N] [--bound-at <epoch-ms>] [--ack <cursor_abs>] [--timeout-ms N] [--no-wait] \'<json items>\' (act+handoff+re-wait in one exec; return is next batch)'],
   ['usage', 'usage'],
   ['usage-refresh', 'usage-refresh'],
   ['task-handoff', 'task-handoff [--channel X] [--msg-id Y] "task"'],
-  ['task-handoffs', 'task-handoffs [--pending|--done-unrelayed]'],
+  ['task-handoffs', 'task-handoffs [--pending|--done-unrelayed|--watchdog]'],
   ['task-handoff-ack', 'task-handoff-ack <id> [--spawned ref]'],
   ['task-handoff-done', 'task-handoff-done <id> [--failed] "result"'],
+  ['task-handoff-progress', 'task-handoff-progress <id> "note"'],
+  ['task-handoff-respawn', 'task-handoff-respawn <id> --spawned ref'],
   ['task-handoff-relayed', 'task-handoff-relayed <id>'],
   ['health', 'health'],
   ['help', 'help (prints this usage, exit 2)'],
@@ -7120,6 +7585,13 @@ export function unknownVerbResult(cmd) {
 // fires. As main, anything outside CLI_VERBS is a usage error.
 const [cmd, ...args] = IS_MAIN ? process.argv.slice(2) : [null];
 const CLI_VERB_SET = new Set(CLI_VERBS.map(([v]) => v));
+const warmRoleRefusal = IS_MAIN ? warmRoleVerbRefusal(
+  process.env.ROOST_WARM_ROLE, cmd, args) : null;
+if (warmRoleRefusal) {
+  console.log(JSON.stringify({ ok: false, suppressed: true,
+    reason: 'warm-role-guard', error: warmRoleRefusal }));
+  process.exit(3);
+}
 const lookupRefusal = ['claims', 'health', 'warm-state', 'warm-wait',
     'work', ...FORGE_CMDS].includes(cmd) || (cmd && cmd.startsWith('job-'))
   ? replyFirstLookupRefusal(cmd) : null;
@@ -7269,8 +7741,26 @@ if (IS_MAIN && !CLI_VERB_SET.has(cmd)) {
   }
   const r = await jobVerb(verb, id, noteParts.join(' '), extra);
   console.log(JSON.stringify(r)); if (!r.ok) process.exit(2);
+} else if (cmd === 'warm-turn') {
+  const parsed = parseWarmTurnArgs(args);
+  let items = null;
+  try { items = parsed ? JSON.parse(parsed.rest.join(' ') || '[]') : null; }
+  catch { items = null; }
+  if (!parsed || !Array.isArray(items)) {
+    console.log(JSON.stringify({ ok: false, error: "usage: warm-turn [--role chat|ops] [--generation N] [--bound-at <epoch-ms>] [--ack <cursor_abs>] [--timeout-ms N] [--no-wait] '<json items>'" }));
+    process.exit(2);
+  }
+  const r = await runWarmTurn(parsed, items);
+  console.log(JSON.stringify(r)); if (!r.ok) process.exitCode = 3;
 } else if (cmd === 'warm-register' || cmd === 'warm-state' || cmd === 'warm-wait') {
-  if (cmd === 'warm-state') console.log(JSON.stringify({ ok: true, warm: warmInfo(), ...responderStamp() }));
+  if (cmd === 'warm-state') { const ri = args.indexOf('--role');
+    if (ri >= 0 && args[ri + 1] === 'all') {
+      const plan = warmRespawnPlan();
+      console.log(JSON.stringify({ role: 'all', ...plan }));
+      if (!plan.ok) process.exitCode = 3;
+    } else {
+    const role = ri >= 0 && args[ri + 1] === 'ops' ? 'ops' : 'chat';
+    console.log(JSON.stringify({ ok: true, role, warm: warmInfo(role), ...responderStamp(Date.now(), role) })); } }
   else if (cmd === 'warm-wait') { const parsed = parseWarmWaitArgs(args);
     if (!parsed) { console.log(JSON.stringify({ ok: false, error: 'usage: warm-wait [--timeout-ms N] [--after-line N] [--ack <cursor_abs>] [--generation N] [--bound-at <epoch-ms>] [--successor-ready|--successor-not-ready]' })); process.exit(2); }
     const r = await warmWait(parsed);

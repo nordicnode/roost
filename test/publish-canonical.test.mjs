@@ -169,9 +169,17 @@ test('daemon publish promotes pending charter and bumps epoch once', () => {
   assert.equal(plan.promote_charter, true);
 });
 
-test('--release closes batch: charter promotes, epoch bumps', () => {
-  const plan = planRelease({ changedPaths: ['AGENTS.md', 'peer/AGENTS.md'],
+test('--release closes batch after window; inside window it defers', () => {
+  // Ten outdated 2026-12-26: epochs closed with --release faster
+  // than the 15m fold SLA, so a seat always read Outdated.
+  // --release marks a deliberate batch close; only --urgent
+  // bypasses the coalesce window.
+  const inside = planRelease({ changedPaths: ['AGENTS.md', 'peer/AGENTS.md'],
     prevManifest: PREV, localCharter: '0414699b', nowMs: T_2358,
+    release: true });
+  assert.equal(inside.action, 'defer-coalesce');
+  const plan = planRelease({ changedPaths: ['AGENTS.md', 'peer/AGENTS.md'],
+    prevManifest: PREV, localCharter: '0414699b', nowMs: T_AFTER,
     release: true });
   assert.equal(plan.action, 'publish');
   assert.equal(plan.epoch, 8);

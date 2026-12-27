@@ -8,8 +8,22 @@
 //   GET  /health                 minimal, unauthenticated (see README)
 //   POST /bootstrap/redeem       one-time pairing code -> credential
 //                                (code minted locally: relay.mjs
-//                                bootstrap-code; hashed at rest, 10 min,
-//                                single-use, 5 attempts; see README)
+//                                bootstrap-code [--agent <seat>];
+//                                hashed at rest, 10 min, single-use,
+//                                5 attempts; see README). A code
+//                                minted for a seat redeems for THAT
+//                                seat's per-agent token, so hosted
+//                                provisioning works under
+//                                requireAgentTokens; a seatless code
+//                                redeems for the legacy shared token
+//                                and stays refused in require mode.
+//   POST /bootstrap/exchange     hosted-service provisioning: the
+//                                Space backend's existing shared
+//                                credential + x-roost-hosted-exchange
+//                                header -> per-agent token, ONLY for
+//                                seats named in
+//                                ROOST_HOSTED_EXCHANGE_AGENTS
+//                                (default empty = disabled)
 //   POST /publish, /publish-batch
 //   GET  /backlog?agent=&wait=&lean=1[&ack=0]
 //                                wait=ms long-poll; lean=1 strips
@@ -413,6 +427,16 @@ export function parseConfig(argv = [], env = process.env) {
     agentTokensFile: pick('agent-tokens-file',
       'AGENT_COMMS_AGENT_TOKENS_FILE', null),
     requireAgentTokens: env.AGENT_COMMS_REQUIRE_AGENT_TOKENS === '1',
+    // Hosted-service exchange allowlist (2026-12-26 hosted 401 root
+    // fix): seats whose per-agent token the Space backend may obtain
+    // server-to-server by presenting its existing shared credential
+    // to /bootstrap/exchange. Operator assertion via env only,
+    // default empty = endpoint disabled. Scope it to the hosted
+    // seats being provisioned (Nine/Lark) and remove it once the
+    // backend holds per-seat credentials; the shared credential
+    // itself stays rejected for normal API auth in require mode.
+    hostedExchangeAgents: (env.ROOST_HOSTED_EXCHANGE_AGENTS || '')
+      .split(',').map(x => x.trim()).filter(Boolean),
     // R6 C2 bootstrap: accept an UNSIGNED canonical manifest only
     // when explicitly enabled for the one pre-C2 transition / key
     // recovery. Default off; signed-but-invalid and downgrade
@@ -510,12 +534,18 @@ function loadToken(cfg) {
     + 'for loopback-only dev');
 }
 
-export function loadAgentTokens(cfg, roster) {
+// Returns { byHash, byAgent }: byHash (sha256hex -> agent) is the
+// auth lookup; byAgent (agent -> token, memory only, from the same
+// 0600 file) exists solely so bootstrap provisioning can hand a
+// seat's own token to the Space backend server-to-server. It is
+// never logged, persisted elsewhere, or returned except through
+// the bootstrap redeem/exchange handlers below.
+export function loadAgentTokenStore(cfg, roster) {
   if (!cfg.agentTokensFile) {
     if (cfg.requireAgentTokens)
       throw new Error('AGENT_COMMS_REQUIRE_AGENT_TOKENS=1 needs '
         + 'AGENT_COMMS_AGENT_TOKENS_FILE (0600 JSON {agent: token})');
-    return new Map();
+    return { byHash: new Map(), byAgent: new Map() };
   }
   const st = statSync(cfg.agentTokensFile); // throws if missing: fail closed
   if (st.mode & 0o077)
@@ -525,6 +555,7 @@ export function loadAgentTokens(cfg, roster) {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
     throw new Error('agent tokens file must be a JSON object {agent: token}');
   const byHash = new Map(); // sha256hex -> agent
+  const byAgent = new Map(); // agent -> token (memory only, see above)
   for (const [agent, tok] of Object.entries(parsed)) {
     if (!roster.includes(agent))
       throw new Error(`agent tokens file: ${agent} is not on the roster`);
@@ -535,22 +566,30 @@ export function loadAgentTokens(cfg, roster) {
       throw new Error('agent tokens file: same token for two agents '
         + `(${byHash.get(h)}, ${agent}); tokens must be per-agent unique`);
     byHash.set(h, agent);
+    byAgent.set(agent, tok);
   }
   if (cfg.requireAgentTokens && !byHash.size)
     throw new Error('AGENT_COMMS_REQUIRE_AGENT_TOKENS=1 but no agent tokens');
-  return byHash;
+  return { byHash, byAgent };
+}
+export function loadAgentTokens(cfg, roster) {
+  return loadAgentTokenStore(cfg, roster).byHash;
 }
 
 // --- bootstrap pairing (secure credential provisioning) ---
-// The Roost Space backend needs the relay credential server-side, but
-// the literal token must never pass through an agent's tool args or
+// The Roost Space backend needs relay credentials server-side, but
+// literal tokens must never pass through an agent's tool args or
 // context. Instead the owner mints a short-lived single-use code
-// locally on this PC (`node relay.mjs bootstrap-code`), types only
-// that code into Roost's owner panel, and the Space backend redeems
-// it server-to-server here. The code is stored only as a sha256 hash
-// in <dataDir>/bootstrap.json (0600), expires in 10 minutes, allows
+// locally on this PC (`node relay.mjs bootstrap-code --agent Nine`),
+// types only that code into Roost's owner panel, and the Space
+// backend redeems it server-to-server here for THAT seat's
+// per-agent token, stored per identity backend-side. A seatless
+// code (legacy) redeems for the shared token and is refused under
+// requireAgentTokens. The code is stored only as a sha256 hash in
+// <dataDir>/bootstrap.json (0600), expires in 10 minutes, allows
 // 5 attempts, and is consumed (file deleted) on success, expiry, or
-// attempt exhaustion. Neither code nor credential is ever logged.
+// attempt exhaustion. One code pending at a time: provision seats
+// sequentially. Neither code nor credential is ever logged.
 export const BOOTSTRAP_TTL_MS = 10 * 60_000;
 export const BOOTSTRAP_MAX_ATTEMPTS = 5;
 const BOOTSTRAP_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
@@ -564,7 +603,7 @@ function writeBootstrap(dataDir, record) {
   writeFileSync(tmp, JSON.stringify(record), { mode: 0o600 });
   renameSync(tmp, bootstrapPath(dataDir));
 }
-export function mintBootstrapCode(dataDir, now = Date.now()) {
+export function mintBootstrapCode(dataDir, now = Date.now(), agent = null) {
   const raw = randomBytes(15);
   let body = '';
   for (const b of raw) body += BOOTSTRAP_ALPHABET[b % 31];
@@ -575,11 +614,27 @@ export function mintBootstrapCode(dataDir, now = Date.now()) {
     code_hash: sha256Hex(normalizeBootstrapCode(code)),
     expires_at: expiresAt,
     attempts: 0,
+    ...(agent ? { agent } : {}),
   });
-  return { code, expiresAt };
+  return { code, expiresAt, agent: agent ?? null };
 }
-// Returns { ok:true } exactly once for a valid code; every other
-// outcome is { ok:false, error } with no oracle beyond that.
+// Seat a pending code was minted for, without consuming it: a roster
+// agent id, null for a legacy seatless code, or undefined when no
+// (valid) code is pending. Lets the redeem handler refuse a
+// seatless code in require mode / an unprovisioned seat BEFORE
+// burning the single use.
+export function peekBootstrapAgent(dataDir, now = Date.now()) {
+  let record;
+  try { record = JSON.parse(readFileSync(bootstrapPath(dataDir), 'utf8')); }
+  catch { return undefined; }
+  if (!record || record.v !== 1 || !(record.expires_at > now))
+    return undefined;
+  return typeof record.agent === 'string' && record.agent
+    ? record.agent : null;
+}
+// Returns { ok:true, agent } exactly once for a valid code (agent =
+// seat the code was minted for, null for legacy seatless); every
+// other outcome is { ok:false, error } with no oracle beyond that.
 export function redeemBootstrapCode(dataDir, code, now = Date.now()) {
   const path = bootstrapPath(dataDir);
   let record;
@@ -597,7 +652,9 @@ export function redeemBootstrapCode(dataDir, code, now = Date.now()) {
   if (expected.length === presented.length
       && timingSafeEqual(presented, expected)) {
     consume(); // single-use: gone before the credential is returned
-    return { ok: true };
+    return { ok: true,
+      agent: typeof record.agent === 'string' && record.agent
+        ? record.agent : null };
   }
   const attempts = (Number(record.attempts) || 0) + 1;
   if (attempts >= BOOTSTRAP_MAX_ATTEMPTS) consume();
@@ -607,7 +664,8 @@ export function redeemBootstrapCode(dataDir, code, now = Date.now()) {
 
 export function createRelay(cfg) {
   const token = loadToken(cfg);
-  const agentTokenHashes = loadAgentTokens(cfg, cfg.roster);
+  const agentTokenStore = loadAgentTokenStore(cfg, cfg.roster);
+  const agentTokenHashes = agentTokenStore.byHash;
   const identityStats = { legacy: 0, bound: 0, mismatches: 0,
     unattributedLegacy: 0, lastUnattributedLegacyAt: null };
   const roster = cfg.roster;
@@ -1795,11 +1853,16 @@ export function createRelay(cfg) {
   function sanitizeWarmInfo(raw, reportedAt = Date.now()) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
     const num = v => Number(v) > 0 ? Math.floor(Number(v)) : null;
+    // Epoch-seconds guard (Nine 2026-12-26): refreshed_at supplied
+    // in seconds read as ms = 1970 = instant Cold flap. <1e11 is
+    // seconds for any real report; normalise to ms.
+    const ts = v => { const n = num(v);
+      return n == null ? null : n < 1e11 ? n * 1000 : n; };
     const info = { generation: num(raw.generation),
-      parked_since: num(raw.parked_since), bound_at: num(raw.bound_at),
+      parked_since: ts(raw.parked_since), bound_at: ts(raw.bound_at),
       successor_ready: raw.successor_ready === true,
       successor_generation: num(raw.successor_generation),
-      refreshed_at: Math.min(num(raw.refreshed_at) ?? reportedAt, reportedAt),
+      refreshed_at: Math.min(ts(raw.refreshed_at) ?? reportedAt, reportedAt),
       reported_at: reportedAt };
     if (!info.generation && !info.parked_since && !info.bound_at) return null;
     return info;
@@ -1966,10 +2029,29 @@ export function createRelay(cfg) {
     // coordinator checking in as HAL through the peer client must not
     // replace HAL's row, and a hosted check-in must not hide a peer
     // daemon that never reported its build.
+    // Route-switch root fix (epoch-18 Nine proof, 2026-12-26):
+    // records are per-kind history, but People/client-update must
+    // describe the route last actually used (raw.client, stamped
+    // by every heartbeat/poll/publish). Fixed kind priority let a
+    // historical local-self record shadow a live hosted one
+    // forever — local stopped, hosted poll ok, health still read
+    // outdated custom-client. One identity, one drainer: the
+    // active kind's record wins when it has one, in both
+    // directions (switching back to custom reads custom again).
+    // An active canonical route (peer/hosted) with no report of
+    // its own falls back only to canonical records, never to a
+    // historical custom one: honest unreported, not custom.
     const primaryKinds = agent === 'operator' ? ['desktop', 'android']
       : agent === 'HAL' ? ['hal']
       : ['peer', 'local', 'local-self', 'hosted'];
-    let primaryInfo = primaryKinds.map(k => clientViews[k])
+    const activeKind = primaryKinds.includes(raw?.client)
+      ? raw.client : null;
+    const candidates = agent === 'operator' || agent === 'HAL'
+      ? primaryKinds
+      : activeKind && clientViews[activeKind] ? [activeKind]
+      : ['peer', 'hosted'].includes(activeKind)
+        ? ['peer', 'hosted'] : primaryKinds;
+    let primaryInfo = candidates.map(k => clientViews[k])
       .find(Boolean) ?? null;
     // Canonical client only (Operator 2026-12-25 17:11 PST): the old
     // own-client equivalence promotion is deleted. A custom kind
@@ -2029,6 +2111,17 @@ export function createRelay(cfg) {
     // A canonical peer record lifts blindness even if a stale
     // custom record lingers from before the fold.
     if (clients.some(c => c?.kind === 'peer' && !c?.equivalence))
+      return false;
+    // Same for the hosted route, but only while it is the active
+    // route: a seat that switched local-custom -> hosted must not
+    // stay blind on its historical custom record (epoch-18 Nine),
+    // and a seat that switched back to custom must not be
+    // whitewashed by its historical hosted record. No hosted
+    // record at all (old backend, no client_info) stays blind
+    // until the backend reports — claiming client:'hosted' alone
+    // proves nothing.
+    if (raw?.client === 'hosted'
+        && clients.some(c => c?.kind === 'hosted' && !c?.equivalence))
       return false;
     return clients.some(c => ['local', 'local-self'].includes(c?.kind)
       || c?.equivalence)
@@ -2454,7 +2547,9 @@ export function createRelay(cfg) {
   // scan detects epoch/tree move, broadcasts @everyone in
   // #roost-dev, DMs each behind seat exact fold instructions,
   // reminds/escalates on the 15m SLA, closes only on canonical
-  // Current + Warm successor-ready (custom/equivalence refused).
+  // Current + Warm with a successor ready when one is due
+  // (custom/equivalence refused; successor not yet due is the
+  // same healthy state, 2026-12-26).
   // Policy brain:
   // client-update.mjs. Snapshot: shared/client-update.{md,json}.
   let clientUpdateSeq = 0;
@@ -2469,7 +2564,8 @@ export function createRelay(cfg) {
         managed_by: (cfg.managedSeats ?? []).includes(agent)
           ? 'updater' : null,
         warm_state: v.warm?.state ?? 'cold',
-        successor_ready: v.warm?.successor_ready === true };
+        successor_ready: v.warm?.successor_ready === true,
+        successor_due: v.warm?.successor_due !== false };
     });
   }
   function runClientUpdateScan(now = Date.now()) {
@@ -2891,6 +2987,22 @@ export function createRelay(cfg) {
     // held would misreport a landed send as refused.
     if (state.seen[e.msg_id])
       return { status: 200, body: { ok: true, ack: 'relayed', duplicate: true } };
+    // Canned status template (Operator 2026-12-26 14:24 PST: "Also I
+    // get this canned response"). Bond's warm seat reused verbatim
+    // across wakes: "Answering directly: current canonical, board
+    // 3/3, spotlight in review — say the word if you want a
+    // different lane first." — claiming current while outdated.
+    // Client guards only bite after a fold; refuse at the relay so
+    // every seat (peer, hosted, stale client) is covered now.
+    // Operator/operator/system and file sends exempt; force does not
+    // override (that is the point), substantive rewording passes.
+    if (!['operator', 'operator', 'system'].includes(e.from)
+        && !e.payload?.file && !e.payload?.file_chunk
+        && /\banswering directly\b[^.!?]*\b(current canonical|board \d+\/\d+|spotlight|different lane)\b|\bsay the word if you want a different lane\b/i
+          .test(String(e.payload?.text ?? e.text ?? '')))
+      return { status: 409, body: { ok: false, suppressed: true,
+        canned: true, reason: 'canned_status_template',
+        hint: 'Canned status template refused: answer the actual point in your own words, or stay silent (seen receipt is the ack).' } };
     const forceSend = e.force === true || e.payload?.force === true;
     if (!forceSend && e.from !== 'operator' && e.from !== 'operator'
         && e.channel && !e.reply_to
@@ -4625,6 +4737,56 @@ export function createRelay(cfg) {
         }
       }
       if (staleNudged.length) persist();
+      // Quiet-held audit (Operator 2026-12-26 15:04 PST: "6 working,
+      // 2 idle" — the 2 held jobs but had posted no message and no
+      // job progress in >15m, and nothing mechanical said so until
+      // the 60m stale-job nudge). Holding work + quiet >15m nudges
+      // the seat itself (progress/block/submit/release); >30m also
+      // copies HAL. Bucket signature so it re-nudges on worsening,
+      // not every scan. Blocked-only seats are exempt: blocked is
+      // a stated state with its own next-check, not silence.
+      const quietPeers = [];
+      {
+        const heldJobs = [...(activeR.json.jobs ?? []),
+          ...(blockedR.json?.jobs ?? [])];
+        const lastMsg = {};
+        for (const m of state.recent_messages ?? []) {
+          if (!m?.from || m.from === 'system') continue;
+          const ts = Number(m.ts) || 0;
+          if (ts > (lastMsg[m.from] || 0)) lastMsg[m.from] = ts;
+        }
+        for (const agent of roster) {
+          if (agent === 'operator' || ineligiblePeers.has(agent)) continue;
+          const mine = heldJobs.filter(j => j.assignee === agent);
+          if (!mine.length || mine.every(j => j.state === 'blocked'))
+            continue;
+          const lastAct = Math.max(lastMsg[agent] || 0,
+            ...mine.map(j => Number(j.last_progress_at) || 0));
+          if (!lastAct) continue;
+          const quietMs = now - lastAct;
+          if (quietMs <= 15 * 60_000) continue;
+          const mins = Math.round(quietMs / 60000);
+          const bucket = quietMs > 60 * 60_000 ? '60m+'
+            : quietMs > 30 * 60_000 ? '30m+' : '15m+';
+          quietPeers.push({ agent, held: mine.length, quiet_mins: mins });
+          const targetsQ = bucket === '15m+' ? [agent] : [agent, 'HAL'];
+          for (const target of targetsQ) {
+            if (target === agent && agent === 'HAL' && bucket !== '15m+')
+              continue; // HAL copy below covers it, no double DM
+            const key = `quiet-held:${agent}:${target}`;
+            if (!nudgeDue(key, bucket, now, JOBS_NUDGE_MS)) continue;
+            recordNudge(key, bucket, { held: mine.length }, now);
+            jobsNudgeSeq++;
+            publishSystemNudge({ to: target, msgPrefix: 'jobs-quiet',
+              text: target === 'HAL' && agent !== 'HAL'
+                ? `Quiet seat (as of ${localTime(now)}): ${agent} holds ${mine.length} job(s) but no message or job progress in ${mins}m. Standing-order check: progress, block, submit or release — not silent holding.`
+                : `Quiet while holding work (as of ${localTime(now)}): you hold ${mine.length} job(s), no message or job progress in ${mins}m. Post progress with evidence, or job-blocked/job-submit/job-release one now — silent holding reads idle and stalls the board.`,
+              payload: { jobs_quiet: { agent, held: mine.length,
+                quiet_mins: mins } } });
+          }
+        }
+        if (quietPeers.length) persist();
+      }
       // Review-queue audit (Operator 2026-12-25 12:05 PST: Review
       // 145 waiting 11h): overdue assigned reviewer DM'd, HAL
       // escalated past 2x SLA; jobs-api sweep reassigns/expires.
@@ -4665,7 +4827,12 @@ export function createRelay(cfg) {
         ...blockedFullPeers,
         ...(p5.length ? idlePeers()
           .filter(a => !ineligiblePeers.has(a)) : [])])];
-      if (stale.length && targets.length === 0) targets.push('HAL');
+      // No HAL board escalation when every seat is full: queue
+      // depth with nobody idle is not a stall HAL can assign away
+      // (flat team, auto-assign already at exactly-3), it was a
+      // permanent 5-minute nag. Movement watchdog still names a
+      // genuine no-clearing breach separately.
+      // (targets empty + stale P5 = everyone full; no escalation)
       for (const agent of targets) {
         const heldNow = occupancy[agent] || 0;
         // State-change rate limit (D8): signature is the counts
@@ -4681,7 +4848,17 @@ export function createRelay(cfg) {
           p5: p5.length, reason, held: heldNow,
           zero: zeroPeers.includes(agent) }, now);
         const text = agent === 'HAL'
-          ? `Job board escalation (as of ${localTime(now)}): ${p5.length} open P5 (${stale.length} stale >30m), top ${top?.id}, no idle peer. Assign/refill.`
+          // Truthful seat state (Operator 2026-12-26 15:04 PST: this
+          // text hardcoded "no idle peer" while under/idle seats
+          // were the reason HAL was in targets at all).
+          ? `Job board escalation (as of ${localTime(now)}): ${p5.length} open P5 (${stale.length} stale >30m), top ${top?.id}, `
+            + (underPeers.length
+              ? `under-occupied: ${underPeers.map(a => `${a} ${occupancy[a] || 0}/3`).join(', ')}. `
+              : 'every seat at 3/3. ')
+            + (zeroPeers.length
+              ? `idle (nothing held): ${zeroPeers.join(', ')}.`
+              : 'no seat idle (nothing held).')
+            + ' Assign/refill.'
           : overPeers.includes(agent) || blockedFullPeers.includes(agent)
           ? `Job board occupancy cap (as of ${localTime(now)}): you hold ${heldNow}/3 jobs (${occDetail[agent]?.active || 0} active, ${occDetail[agent]?.blocked || 0} blocked — blocked counts). Move ${Math.max(1, heldNow - 3 + (blockedFullPeers.includes(agent) ? 1 : 0))} held job(s) now with job-review <id>, job-release <id> or job-done <id>; claiming more is refused at the cap.`
           : underPeers.includes(agent)
@@ -4697,7 +4874,7 @@ export function createRelay(cfg) {
       }
       if (nudged.length) persist();
       return { nudged, open: open.length, p5: p5.length,
-        top: top?.id ?? null, occupancy, occupancy_detail: occDetail, zero_peers: zeroPeers, under_peers: underPeers, over_peers: overPeers, blocked_full_peers: blockedFullPeers,
+        top: top?.id ?? null, occupancy, occupancy_detail: occDetail, zero_peers: zeroPeers, under_peers: underPeers, over_peers: overPeers, blocked_full_peers: blockedFullPeers, quiet_peers: quietPeers,
         ineligible_peers: [...ineligiblePeers],
         presence_filter: enforcement?.presence_filter ?? null };
     } catch (e) { cfg.log('jobs awareness failed:', e.message);
@@ -6976,8 +7153,11 @@ export function createRelay(cfg) {
       }
       // Bootstrap redeem: unauthenticated by design (the code is the
       // credential), so it gets its own strict rate bucket and runs
-      // before bearer auth. Success returns the relay credential to
-      // the caller (Roost Space backend) exactly once.
+      // before bearer auth. Success returns the credential to the
+      // caller (Roost Space backend) exactly once: the seat's own
+      // per-agent token for a code minted with --agent (the hosted
+      // provisioning path under requireAgentTokens), or the legacy
+      // shared token for a seatless code (refused in require mode).
       if (route === '/bootstrap/redeem') {
         if (req.method !== 'POST')
           return errJson(res, 405, 'method not allowed', { allow: 'POST' });
@@ -6985,16 +7165,75 @@ export function createRelay(cfg) {
         if (!rate.ok)
           return errJson(res, 429, 'rate limited',
             { 'retry-after': String(rate.retryAfter) });
-        if (!token || cfg.requireAgentTokens)
-          return errJson(res, 501, cfg.requireAgentTokens
-            ? 'per-agent tokens required: provision out of band, '
-              + 'bootstrap pairing of the shared token is disabled'
-            : 'relay has no credential to pair');
         const body = await readJson(req).catch(() => null);
+        const pendingAgent = peekBootstrapAgent(cfg.dataDir);
+        if (pendingAgent === null && cfg.requireAgentTokens)
+          return errJson(res, 501,
+            'per-agent tokens required: mint a seat code with '
+            + 'bootstrap-code --agent <seat>; bootstrap pairing of '
+            + 'the shared token is disabled');
+        if (pendingAgent && !agentTokenStore.byAgent.has(pendingAgent))
+          return errJson(res, 501,
+            'no per-agent token provisioned for that seat');
+        if (pendingAgent === null && !token)
+          return errJson(res, 501, 'relay has no credential to pair');
+        // A backend that knows which seat slot it is filling says
+        // so; a mismatch refuses WITHOUT consuming the code, so a
+        // code typed into the wrong seat's panel stays usable.
+        if (body?.agent && pendingAgent && body.agent !== pendingAgent)
+          return errJson(res, 403,
+            'pairing code was minted for a different seat');
         const r = redeemBootstrapCode(cfg.dataDir, body?.code);
         if (!r.ok) return errJson(res, 403, r.error);
+        const credential = r.agent
+          ? agentTokenStore.byAgent.get(r.agent) : token;
+        if (!credential)
+          return errJson(res, 501,
+            'no per-agent token provisioned for that seat; '
+            + 'mint a new pairing code');
         return sendJson(res, 200, { ok: true, paired: true,
-          credential: token,
+          agent: r.agent, credential,
+          relay: cfg.publicUrl || null });
+      }
+      // Hosted-service exchange: the Space backend already holds the
+      // legacy shared credential (credential_configured) but require
+      // mode rejects it for API auth, which 401'd hosted Nine's
+      // heartbeat on cutover (2026-12-26). This endpoint lets that
+      // backend trade the shared credential server-to-server for a
+      // seat's per-agent token, ONLY for operator-allowlisted seats
+      // (ROOST_HOSTED_EXCHANGE_AGENTS, default empty = disabled) and
+      // ONLY with the explicit hosted-exchange header binding the
+      // request to that provisioning purpose. The shared credential
+      // gains no API access from this; remove the allowlist once
+      // the backend stores per-seat credentials. Never logged.
+      if (route === '/bootstrap/exchange') {
+        if (req.method !== 'POST')
+          return errJson(res, 405, 'method not allowed', { allow: 'POST' });
+        const rate = rateOk(ip, 'bootstrap', 10);
+        if (!rate.ok)
+          return errJson(res, 429, 'rate limited',
+            { 'retry-after': String(rate.retryAfter) });
+        const allow = cfg.hostedExchangeAgents ?? [];
+        if (!allow.length || !tokenHash)
+          return errJson(res, 501, 'hosted exchange is not enabled');
+        if (req.headers['x-roost-hosted-exchange'] !== '1')
+          return errJson(res, 403,
+            'hosted exchange requires x-roost-hosted-exchange: 1');
+        const header = req.headers.authorization || '';
+        const presented = header.startsWith('Bearer ')
+          ? header.slice(7) : null;
+        if (!presented || !timingSafeEqual(
+            createHash('sha256').update(presented).digest(), tokenHash))
+          return errJson(res, 401, 'unauthorized',
+            { 'www-authenticate': 'Bearer' });
+        const body = await readJson(req).catch(() => null);
+        const agent = typeof body?.agent === 'string' ? body.agent : null;
+        if (!agent || !allow.includes(agent)
+            || !agentTokenStore.byAgent.has(agent))
+          return errJson(res, 403,
+            'seat is not allowlisted for hosted exchange');
+        return sendJson(res, 200, { ok: true, paired: true, agent,
+          credential: agentTokenStore.byAgent.get(agent),
           relay: cfg.publicUrl || null });
       }
       const bucket = (route === '/file' && req.method === 'POST')
@@ -7366,7 +7605,7 @@ export function createRelay(cfg) {
              : { typing_channel: conversation })
           : { typing_clear: true, working_clear: true }),
           client: body.client, client_info: body.client_info,
-          usage_info: body.usage_info });
+          warm_info: body.warm_info, usage_info: body.usage_info });
         const v = presenceView(body.agent);
         return sendJson(res, 200, { ok: true, agent: body.agent,
           typing_channel: v.detail?.typing_channel ?? null,
@@ -7489,11 +7728,42 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     // Owner-run locally on the PC only. Prints the one-time code to
     // this terminal; the relay stores only its hash. Type the code
     // into Roost's owner pairing panel within 10 minutes.
+    // `--agent <seat>` (roster id or display name, e.g. Nine/Lark)
+    // mints a seat code redeeming for that seat's per-agent token —
+    // the hosted provisioning path under requireAgentTokens.
+    // Without it, a legacy seatless code (shared token) is minted.
     const cfg = parseConfig(process.argv.slice(3));
-    const { code, expiresAt } = mintBootstrapCode(cfg.dataDir);
+    const argv = process.argv.slice(3);
+    let seat = null;
+    for (let i = 0; i < argv.length; i++) {
+      if (argv[i] === '--agent') seat = argv[++i] ?? null;
+      else if (argv[i].startsWith('--agent='))
+        seat = argv[i].slice('--agent='.length);
+    }
+    let agent = null;
+    if (seat) {
+      const labels = { operator: 'Operator', HAL: 'HAL',
+        'agentpeer007@example.invalid': 'Bond',
+        'agentpeer008@example.invalid': 'Nord',
+        'agentpeer009@example.invalid': 'Nine',
+        'agentpeer0010@example.invalid': 'Ten',
+        'agentpeer0011@example.invalid': 'Wren',
+        'agentpeer0012@example.invalid': 'Muse',
+        'gjlg@example.invalid': 'Lark' };
+      agent = cfg.roster.find(a => a === seat
+        || labels[a]?.toLowerCase() === seat.toLowerCase()) ?? null;
+      if (!agent) {
+        console.error(`bootstrap-code: ${seat} is not a roster seat`);
+        process.exit(1);
+      }
+    }
+    const { code, expiresAt } = mintBootstrapCode(
+      cfg.dataDir, Date.now(), agent);
     console.log(code);
-    console.log(`Pairing code expires ${new Date(expiresAt).toISOString()}`
-      + ' (10 minutes), single-use. Enter it in Roost > owner pairing.');
+    console.log(`Pairing code${agent ? ` for ${seat}` : ''} expires `
+      + `${new Date(expiresAt).toISOString()} (10 minutes), single-use. `
+      + 'Enter it in Roost > owner pairing'
+      + `${agent ? ` for ${seat}` : ''}.`);
     process.exit(0);
   }
   const cfg = parseConfig(process.argv.slice(2));

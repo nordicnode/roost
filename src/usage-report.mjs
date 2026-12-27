@@ -111,16 +111,18 @@ export function parseSubscriptionStatus(text, now = Date.now()) {
 export function sanitizeUsageInfo(raw, reportedAt = Date.now()) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const num = v => Number(v) > 0 ? Math.floor(Number(v)) : null;
+  const ts = v => { const n = num(v); // epoch-seconds guard, see relay sanitizeWarmInfo
+    return n == null ? null : n < 1e11 ? n * 1000 : n; };
   const info = {
     weekly_used_pct: pct(raw.weekly_used_pct),
     weekly_remaining_pct: pct(raw.weekly_remaining_pct),
-    weekly_reset_at: num(raw.weekly_reset_at),
+    weekly_reset_at: ts(raw.weekly_reset_at),
     weekly_reset_text: cleanText(raw.weekly_reset_text),
     bonus_used_pct: pct(raw.bonus_used_pct),
     bonus_remaining_pct: pct(raw.bonus_remaining_pct),
     bonus_tokens_left: num(raw.bonus_tokens_left)
       ?? (Number(raw.bonus_tokens_left) === 0 ? 0 : null),
-    checked_at: Math.min(num(raw.checked_at) ?? reportedAt, reportedAt),
+    checked_at: Math.min(ts(raw.checked_at) ?? reportedAt, reportedAt),
     reported_at: reportedAt,
     source: raw.source === 'subscription-status'
       ? 'subscription-status' : 'self-report',

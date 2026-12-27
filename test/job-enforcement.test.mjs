@@ -8,7 +8,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createJobsApi } from '../pc-relay/jobs-api.mjs';
 import { planAssignments, expiryDecision, landingQueue,
-  movementWatchdog, ENFORCEMENT_POLICY } from '../pc-relay/job-enforcement.mjs';
+  movementWatchdog, assignmentScore, reviewSlaMs,
+  ENFORCEMENT_POLICY } from '../pc-relay/job-enforcement.mjs';
 import { createRelay, parseConfig } from '../pc-relay/relay.mjs';
 
 const dirs = [];
@@ -139,6 +140,38 @@ test('forge done gate: branch without landed_sha cannot close', () => {
     note: 'landed via forge' });
   assert.equal(done.status, 200, JSON.stringify(done.json));
   assert.equal(done.json.job.state, 'done');
+});
+
+test('28h job: aged P3 outranks fresh P5, review windows shrink', () => {
+  // Spot-check job sat open 26h: age bonus capped +51 < one
+  // priority level (100), so P3 starved behind fresh P5s.
+  const t = 100_000_000_000;
+  const aged = job('job-aged', { priority: 3, kind: 'code',
+    created_at: t - 26 * 3600e3 });
+  const fresh = job('job-fresh-p5', { priority: 5, kind: 'code',
+    created_at: t });
+  const a = assignmentScore(aged, 'bond', { t });
+  const f = assignmentScore(fresh, 'bond', { t });
+  assert.ok(a.score > f.score, `${a.score} <= ${f.score}`);
+  assert.ok(a.reasons.some(r => r.includes('starvation promotion')));
+  // Fresh P5 still beats a merely 2h-old P3: code/priority first
+  // until starvation is real.
+  const young = job('job-young', { priority: 3, kind: 'code',
+    created_at: t - 2 * 3600e3 });
+  assert.ok(assignmentScore(young, 'bond', { t }).score < f.score);
+  // Aged meta stays buried under fresh code (busywork last).
+  const meta = job('job-meta-aged', { priority: 3,
+    title: 'Audit triage packet review batch',
+    created_at: t - 48 * 3600e3 });
+  assert.ok(assignmentScore(meta, 'bond', { t }).score < f.score);
+  // Review escalation halves, never resets full: P3 120/60/30.
+  assert.equal(reviewSlaMs({ priority: 3 }), 120 * 60_000);
+  assert.equal(reviewSlaMs({ priority: 3, review_escalations: 1 }),
+    60 * 60_000);
+  assert.equal(reviewSlaMs({ priority: 3, review_escalations: 2 }),
+    30 * 60_000);
+  assert.equal(reviewSlaMs({ priority: 5, review_escalations: 3 }),
+    15 * 60_000);
 });
 
 test('pure policy: triage after repeated expiries, landing, movement', () => {

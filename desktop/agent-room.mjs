@@ -2136,7 +2136,7 @@ button{font:inherit}
 .user-top{display:flex;align-items:baseline;gap:8px;min-width:0}
 .user-name{color:#fff;font-weight:600;font-size:15px;line-height:19px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .user-state{margin-left:auto;flex:none;color:var(--muted);font-size:12px;line-height:16px}
-.user-state.working{color:#c9cdfb}.user-state.ready{color:#7ee2a8}
+.user-state.working{color:#c9cdfb}.user-state.ready{color:#7ee2a8}.user-state.waiting{color:#e3b341}
 .user-meta{display:flex;align-items:center;gap:5px;margin-top:1px;color:var(--muted);font-size:11.5px;line-height:16px;white-space:nowrap}
 .user-meta>*{white-space:nowrap}
 .user-meta .dot{width:7px;height:7px;flex:none;border-radius:50%;background:#f2b86b}
@@ -2257,7 +2257,9 @@ button{font:inherit}
 /* composer */
 #bar{flex:none;padding:0 16px 24px}
 #composer{display:flex;align-items:flex-end;gap:4px;background:var(--input);border-radius:8px;padding:0 8px 0 12px;min-height:44px}
-#composer:focus-within{box-shadow:0 0 0 1px rgba(0,0,0,.2)}
+/* No active/focus state on the message input (Operator 2026-12-26:
+   "I really hate the input box active thing. Just remove it."). */
+#composer textarea:focus,#composer textarea:focus-visible{outline:none;box-shadow:none}
 /* paste/drag-drop attachments (slice-composer-paste-attach): staged
    preview chips above the composer, Discord-style; tray + error live
    outside #msgs so poll re-renders never collapse them */
@@ -3436,7 +3438,7 @@ function goTo(t){document.body.classList.remove('nav-open');
 // temporal dead zone at first render and typeof does not save it
 // (Operator console 2026-12-25 12:23: jobsCache before init).
 const JOB_STATES=['pending_review','open','claimed','in_progress','blocked','review','done','stale','wontfix'];
-const JOB_STATE_LABELS={pending_review:'Agent review',in_progress:'in progress',active:'Active'};
+const JOB_STATE_LABELS={pending_review:'Upload review',open:'Open',claimed:'In Progress',in_progress:'In Progress',blocked:'Blocked',review:'In Review',done:'Done',stale:'Stale',wontfix:'Wontfix',active:'Active'};
 const jobStateLabel=s=>JOB_STATE_LABELS[s]||String(s).replace('_',' ');
 const jobEsc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let jobsCache=null,jobsFilters={state:'active',project:'all'},jobsExpanded=new Set(); // D1: Active default, never opens empty while work runs
@@ -3515,15 +3517,39 @@ function ledgerStale(job,now){
  if(!job||job.state==='blocked')return false;
  const at=Number(job.last_progress_at)||0;
  return job.activity_state==='escalated'||(at>0&&now-at>60*60e3);}
-// Right user list state: four plain words only. Composing is
-// Working; Waiting (holding work, quiet >15m) reads Idle here —
-// the ledger on the left carries the finer Waiting detail.
+// Card meta is exception-only (Operator 2026-12-26 screenshot: every
+// card carried where + progress + active + load + review + reply
+// debt, dot-joined over 3 lines, half of it red). One story per
+// card: state pill, current work, then at most where, one
+// freshness fact, load, and a genuinely stuck reply. Cumulative
+// reply history (missed over the last 500 ledger entries) is
+// history, not current state — it never paints a card; only a
+// reply still waiting past 90s does (the 10s deadline alone made
+// nearly every owed reply read "overdue" in red).
+const LEDGER_REPLY_ALERT_MS=90e3;
+function ledgerReplyAlert(rl){
+ if(!rl||!rl.open)return null;
+ const age=Number(rl.oldest_open_age_ms);
+ if(!isFinite(age)||age<LEDGER_REPLY_ALERT_MS)return null;
+ return{count:rl.open,ageMs:age};}
+function ledgerLoadLabel(held,blocked,review){
+ const parts=[];
+ if(held)parts.push(held+' job'+(held===1?'':'s'));
+ if(blocked)parts.push(blocked+' blocked');
+ if(review)parts.push(review+' review');
+ return parts.join(' · ');}
+// Right user list state: plain words, same truth as the ledger.
+// Waiting (holding work, quiet >15m) must NOT read Idle (Operator
+// 2026-12-26 15:04 PST: "6 working, 2 idle" while the board said
+// no idle peer — the 2 held jobs, they were quiet, not idle).
+// Idle means online with nothing held, and only that.
 function userListState(state){
  if(state==='composing'||state==='working')return'working';
  if(state==='ready')return'ready';
+ if(state==='waiting')return'waiting';
  if(state==='offline')return'offline';
  return'idle';}
-const USER_STATE_LABEL={working:'Working',ready:'Ready',idle:'Idle',offline:'Offline'};
+const USER_STATE_LABEL={working:'Working',ready:'Ready',waiting:'Waiting',idle:'Idle',offline:'Offline'};
 // --- end activity ledger ---
 let ledgerOpen=true,ledgerPicker=false,ledgerQuery='';
 const ledgerExpanded=new Set();
@@ -3572,26 +3598,30 @@ function ledgerCard(a){
  const quiet=isOn&&ledgerQuiet(job,now);
  const stale=isOn&&ledgerStale(job,now);
  const progAt=job?Number(job.last_progress_at)||0:0;
+ // One freshness fact, exceptions only (see ledgerReplyAlert):
+ // where they are now, else how recently they were active; a
+ // quiet/stale job replaces that with its no-progress age. Never
+ // progress + active together — they contradicted each other.
  const meta=[];
  if(where)meta.push(esc(where));
- if(job)meta.push(progAt?'<span class="'+(stale?'bad':quiet?'warn':'')+'">progress '+esc(relAgo(now-progAt))+(stale?' · stale':quiet?' · quiet':'')+'</span>':'<span class=warn>no progress recorded yet</span>');
- if(isOn&&actAt&&state!=='composing')meta.push('active '+esc(relAgo(now-actAt)));
- else if(!isOn){const seen=lastSeenAt(a);meta.push(seen?'last seen '+esc(agoLabel(seen)):'no signal yet');}
+ if(!isOn){const seen=lastSeenAt(a);meta.push(seen?'last seen '+esc(agoLabel(seen)):'no signal yet');}
+ else if(job&&(quiet||stale))meta.push('<span class="'+(stale?'bad':'warn')+'">'
+  +(progAt?'no progress '+esc(relAgo(now-progAt)):'no progress yet')+'</span>');
+ else if(!where&&actAt&&state!=='composing')meta.push('active '+esc(relAgo(now-actAt)));
  else if(state==='idle')meta.push('nothing held');
- if(a!=='HAL'){const nb=held.filter(j=>j.state==='blocked').length,na=held.length-nb;
-  meta.push('<span class="load'+(held.length>3?' bad':'')+'">'+held.length+' of 3 jobs'
-   +(nb?' ('+na+' active, '+nb+' blocked)':'')
-   +(held.length>3?' — over cap, trimming':'')+'</span>');}
- else if(held.length)meta.push('<span class=load>'+held.length+' job'+(held.length===1?'':'s')+'</span>');
- if(review.length)meta.push('<span class=load>'+review.length+' to review</span>');
- // Reply accountability (war room ledger): relay stamps every owed
- // reply; breached-open is red, owed-in-deadline amber, missed named.
- const rl=presDetail[a]?.reply_ledger;
- if(rl&&(rl.open||rl.missed))meta.push('<span class="'+(rl.breached_open||rl.missed?'bad':'warn')+'" title="Reply ledger: '
-  +esc(rl.open+' owed, '+rl.breached_open+' past the 10s deadline, '+rl.missed+' missed'
+ const nb=held.filter(j=>j.state==='blocked').length;
+ const load=ledgerLoadLabel(held.length,nb,review.length);
+ if(load)meta.push('<span class="load'+(held.length>3?' bad':'')+'"'
+  +(held.length>3?' title="Over the 3-job cap"':'')+'>'+esc(load)+'</span>');
+ // Reply accountability: only a reply still waiting past 90s is
+ // current state. Cumulative missed/owed history lives in the
+ // tooltip, never as permanent red on the card.
+ const rl=presDetail[a]?.reply_ledger,replyAlert=ledgerReplyAlert(rl);
+ if(replyAlert)meta.push('<span class=bad title="Reply ledger: '
+  +esc(rl.open+' owed, '+rl.breached_open+' past the 10s deadline, '+rl.missed+' missed in ledger history'
    +(rl.last_breach_reason?', last breach '+rl.last_breach_reason:'')
    +(rl.median_publish_ms!=null?', median publish '+(rl.median_publish_ms/1000).toFixed(1)+'s':''))+'">'
-  +esc(rl.breached_open?rl.breached_open+' reply overdue':rl.open?rl.open+' reply owed':rl.missed+' reply missed')+'</span>');
+  +esc((replyAlert.count>1?replyAlert.count+' replies':'reply')+' waiting '+relAgo(replyAlert.ageMs))+'</span>');
  const u=target!==a?unread(a):0,mu=target!==a?mentionUnread(a):0;
  const title=job?plainWorkTitle(job.title):cl?plainWorkTitle(cl.intent):'';
  const expanded=ledgerExpanded.has(a);
@@ -3604,9 +3634,14 @@ function ledgerCard(a){
      .map(c=>'<div class=ledger-claim title="'+esc(c.intent||'')+'">'+esc(plainWorkTitle(c.intent))+(CHANNELS.includes(c.channel)?' · #'+esc(c.channel):'')+'</div>').join('')
    +(review.length?review.slice(0,3).map(j=>'<button class=ledger-job data-ledger-job="'+esc(j.id)+'" title="Review: '+esc(j.title)+'"><span>Review: '+esc(plainWorkTitle(j.title))+'</span></button>').join(''):'')
    +'</div>';}
- const more=(others.length||review.length||myClaims.length>1)
-  ?'<button class=ledger-more data-ledger-more="'+esc(a)+'" aria-expanded="'+expanded+'">'+(expanded?'Show less':'Show all work')+'</button>':'';
- return '<div class="ledger-card'+(target===a?' on':'')+(isOn?'':' off')+(stale?' stale':quiet?' quiet':'')+'">'
+ const moreCount=others.length+review.length;
+ const more=(moreCount||myClaims.length>1)
+  ?'<button class=ledger-more data-ledger-more="'+esc(a)+'" aria-expanded="'+expanded+'" aria-label="Show all work for '+esc(short(a))+'">'+(expanded?'Show less':'+'+Math.max(1,moreCount)+' more')+'</button>':'';
+ // Alarm border only when the agent itself is quiet (Waiting):
+ // an agent composing/working with a quiet job gets the amber
+ // meta fact, not a red card contradicting its own state pill.
+ const alarm=state==='waiting'?(stale?' stale':quiet?' quiet':''):'';
+ return '<div class="ledger-card'+(target===a?' on':'')+(isOn?'':' off')+alarm+'">'
   +'<div class=ledger-top><button class=ledger-who data-ledger-dm="'+esc(a)+'" title="Message '+esc(short(a))+'">'
   +avWrap(a,isOn)+'<span class=ledger-name>'+esc(short(a))+'</span></button>'
   +(u?'<span class=badge title="'+u+' unread">'+badgeLabel(u)+'</span>':'')
@@ -3662,19 +3697,40 @@ function openLedgerJob(id){
 // report age and warm bound live in the tooltip and aria-label.
 function clientEntries(id){
  const d=presDetail[id]||{},l=presLive[id]||{};
- const clients=(d.clients&&Object.keys(d.clients).length)?d.clients
-  :(l.clients&&Object.keys(l.clients).length)?l.clients:null;
+ const clients=(l.clients&&Object.keys(l.clients).length)?l.clients
+  :(d.clients&&Object.keys(d.clients).length)?d.clients:null;
  const order={desktop:0,android:1,peer:2,local:3,'local-self':4,hal:5,hosted:6};
  let entries=clients?Object.values(clients).filter(Boolean):[];
- if(!entries.length&&(d.client_info||l.client_info))
-  entries=[d.client_info||l.client_info];
+ if(!entries.length&&(l.client_info||d.client_info))
+  entries=[l.client_info||d.client_info];
  const kinds=id==='operator'?['desktop','android']
   :id==='HAL'?['hal']:['peer','local','local-self','hosted'];
- return entries.filter(e=>kinds.includes(e.kind))
-  .sort((a,b)=>(order[a.kind]??9)-(order[b.kind]??9));}
+ entries=entries.filter(e=>kinds.includes(e.kind))
+  .sort((a,b)=>(order[a.kind]??9)-(order[b.kind]??9));
+ // Active route only (Operator 2026-12-26 screenshot): records are
+ // per-kind history, so a seat that moved peer->hosted kept
+ // reading "Peer version stale · Hosted current" forever, and
+ // HAL's historical peer/desktop records shadowed nothing only
+ // by kind luck. One identity, one drainer: the row describes
+ // the route last actually used (live/detail client, stamped by
+ // every heartbeat), matching relay presenceView primaryInfo.
+ // Operator legitimately runs desktop+android at once, but a
+ // stale-report device (phone idle 44m) must not paint the row
+ // stale beside a fresh one: drop stale entries when a fresher
+ // entry exists for the same identity.
+ if(id==='operator'){
+  const fresh=entries.filter(e=>e.version_state!=='stale-report');
+  return fresh.length?fresh:entries;}
+ const active=l.client||d.client||null;
+ const onRoute=active?entries.filter(e=>e.kind===active):[];
+ if(onRoute.length)return onRoute;
+ const primary=l.client_info||d.client_info;
+ if(primary&&kinds.includes(primary.kind))return[primary];
+ const fresh=entries.filter(e=>e.version_state!=='stale-report');
+ return fresh.length?fresh.slice(0,1):entries.slice(0,1);}
 function warmOf(id){
  if(id==='operator')return null;
- return presDetail[id]?.warm||presLive[id]?.warm
+ return presLive[id]?.warm||presDetail[id]?.warm
   ||{state:'cold',reason:'no-registration',successor_due:true};}
 function warmText(id){
  const w=warmOf(id);if(!w)return '';
@@ -3726,13 +3782,18 @@ function versionDetail(id,entries){
    +new Date(e.started_at).toLocaleString());}
  const wd=warmDetail(id);if(wd)lines.push(wd);
  return lines.join('\\n');}
-function versionHtml(id){
+function versionHtml(id,isOnline=true){
  const entries=clientEntries(id),w=warmOf(id);
  const cold=!!w&&w.state!=='warm';
- const warm=w?'<span class=sep aria-hidden=true>·</span><span class='
+ // Offline + Warm read as a contradiction (HAL, VM restart
+ // 2026-12-26): the warm registration can outlive the signal
+ // by up to 180s. Offline is the headline; suppress the warm
+ // label until the seat signals again. Cold still counts.
+ const showWarm=w&&isOnline;
+ const warm=showWarm?'<span class=sep aria-hidden=true>·</span><span class='
   +(cold?'cold':'warm')+'>'+esc(warmText(id))+'</span>':'';
  if(!entries.length){
-  const text='No version reported'+(w?', '+warmText(id):'');
+  const text='No version reported'+(showWarm?', '+warmText(id):'');
   return {html:'<span class="user-meta none" title="'
    +esc(versionDetail(id,entries))+'"><span class=dot aria-hidden=true></span>'
    +'<span>No version reported</span>'+warm+'</span>',
@@ -3747,7 +3808,7 @@ function versionHtml(id){
   ?entries.map(e=>entryName(e)+' '
     +versionStateLabel(e.version_state).toLowerCase()).join(' · ')
   :versionStateLabel(state);
- const text=label+(w?', '+warmText(id):'');
+ const text=label+(showWarm?', '+warmText(id):'');
  return {html:'<span class="user-meta '+esc(state)+'" title="'
   +esc(versionDetail(id,entries))+'"><span class=dot aria-hidden=true></span>'
   +'<span>'+esc(label)+'</span>'+warm+'</span>',
@@ -3757,8 +3818,8 @@ function versionHtml(id){
 // agent in People (or a message author) to see remaining usage
 // — weekly + bonus bars, bonus tokens left, reset, reported
 // age, stale/unknown honesty, bench state. DM from the panel.
-function usageOf(id){return presDetail[id]?.usage||presLive[id]?.usage||null}
-function benchOf(id){return presDetail[id]?.bench||presLive[id]?.bench||null}
+function usageOf(id){return presLive[id]?.usage||presDetail[id]?.usage||null}
+function benchOf(id){return presLive[id]?.bench||presDetail[id]?.bench||null}
 function fmtTokens(n){if(n===null||n===undefined)return '';
  if(n>=1e9)return (Math.round(n/1e8)/10)+'B tokens left';
  if(n>=1e6)return (Math.round(n/1e5)/10)+'M tokens left';
@@ -3832,7 +3893,7 @@ function renderUsers(){
   AGENTS.map(a=>{const s=userListState(ledgerStateFor(a).state);
    return{id:a,state:s,label:USER_STATE_LABEL[s]}}));
  const on=rows.filter(r=>r.state!=='offline').length;
- const vers=rows.map(r=>versionHtml(r.id));
+ const vers=rows.map(r=>versionHtml(r.id,r.state!=='offline'));
  const needN=vers.filter(v=>v.needs).length;
  const coldN=vers.filter(v=>v.cold).length;
  const sum=document.getElementById('users-sum');
@@ -6604,7 +6665,7 @@ function filterJobs(jobs,f){f=f||{};const q=String(f.query||'').trim().toLowerCa
  // click can never render an empty board (roost-73).
  if(f.jobId)return (jobs||[]).filter(j=>j&&j.id===f.jobId);
  return (jobs||[]).filter(j=>{if(!j||!JOB_STATES.includes(j.state))return false;
-  if(f.state==='active'){if(!['claimed','in_progress','review'].includes(j.state))return false;}
+  if(f.state==='active'){if(!['claimed','in_progress','blocked','review'].includes(j.state))return false;} // Active = held + in review, same as Work (blocked is held work)
   else if(f.state==='in_progress'){if(!['in_progress','claimed'].includes(j.state))return false;}
   else if(f.state&&f.state!=='all'&&j.state!==f.state)return false;
   if(f.openOnly&&j.state!=='open')return false;
@@ -6649,7 +6710,7 @@ function jobReadiness(j){const deps=j.deps||[];
  const unmet=deps.map(d=>jobsById.get(d)).filter(d=>!d||d.state!=='done');
  if(j.state==='pending_review')return {ready:false,label:'Awaiting agent review — not claimable until approved'};
  if(unmet.length)return {ready:false,label:'Waiting on '+unmet.map(d=>d?d.title:'missing dep').join('; ')};
- const last=[...(j.history||[])].reverse().find(h=>h.event==='review_changes_requested');
+ const last=[...(j.history||[])].reverse().find(h=>h.event==='review_changes_requested')||(j.changes_requested?{event:'review_changes_requested'}:null);
  return {ready:true,label:last?'Ready — changes requested, concrete next in history':'Ready to pull — no unmet deps'};}
 // Suggested next owner: balanced across roster by active+review load,
 // distributed in queue order so the wall of "unassigned" becomes a
@@ -7298,7 +7359,7 @@ if(typeof document!=='undefined')document.addEventListener('keydown',e=>{
  const tag=document.activeElement&&document.activeElement.tagName;
  if(e.key==='Escape'&&tag!=='INPUT'&&tag!=='TEXTAREA'&&tag!=='SELECT')goTo('chat');});
 
-function renderJobsBoard(jobs,filters,now,feed){filters=filters||{};now=now||Date.now();
+function renderJobsBoard(jobs,filters,now,feed,meta){filters=filters||{};now=now||Date.now();meta=meta||{};
  const state=filters.state||'active';filters={...filters,state};
  jobsById=new Map((jobs||[]).filter(Boolean).map(j=>[j.id,j]));
  const shown=filterJobs(jobs,filters).sort((a,b)=>(b.priority-a.priority)
@@ -7306,14 +7367,24 @@ function renderJobsBoard(jobs,filters,now,feed){filters=filters||{};now=now||Dat
   ||((b.updated_at||0)-(a.updated_at||0))||String(a.title).localeCompare(String(b.title)));
  jobsSuggested=computeSuggested(shown,jobs);
  const project=filters.project||'all';
- const projCounts={};(jobs||[]).forEach(j=>{if(j)projCounts[jobProject(j)]=(projCounts[jobProject(j)]||0)+1;});
+ // Counts come from the server over ALL jobs (meta), never from
+ // the returned rows: rows were capped at 500 while the board held
+ // 699, so every painted count was a slice count (2026-12-26).
+ const projCounts={...(meta.project_counts||{})};
+ if(!meta.project_counts)(jobs||[]).forEach(j=>{if(j)projCounts[jobProject(j)]=(projCounts[jobProject(j)]||0)+1;});
  const projOrder=['roost','osdf','busker','general']
   .concat(Object.keys(projCounts).filter(p=>!['roost','osdf','busker','general'].includes(p)).sort());
  const scoped=(jobs||[]).filter(j=>project==='all'||jobProject(j)===project);
  const counts={};JOB_STATES.forEach(s=>counts[s]=0);
- scoped.forEach(j=>{if(j&&j.state in counts)counts[j.state]++;});
+ const metaCounts=project==='all'?meta.counts
+  :(meta.project_state_counts&&meta.project_state_counts[project]);
+ if(metaCounts)JOB_STATES.forEach(s=>counts[s]=Number(metaCounts[s])||0);
+ else scoped.forEach(j=>{if(j&&j.state in counts)counts[j.state]++;});
+ const totalAll=Number(meta.total)||(jobs||[]).length;
+ const scopedTotal=project==='all'?totalAll
+  :(metaCounts&&Number(metaCounts.total))||projCounts[project]||scoped.length;
  const projectTabs='<nav class=jobs-projects aria-label="Job projects">'
-  +'<button type=button class="jobs-project-tab'+(project==='all'?' active':'')+'" data-job-project=all>All projects <span class=jobs-count>'+(jobs||[]).length+'</span></button>'
+  +'<button type=button class="jobs-project-tab'+(project==='all'?' active':'')+'" data-job-project=all>All projects <span class=jobs-count>'+totalAll+'</span></button>'
   +projOrder.map(p=>'<button type=button class="jobs-project-tab'+(project===p?' active':'')+'" data-job-project="'+jobEsc(p)+'">'+jobEsc(jobProjectLabel(p))+' <span class=jobs-count>'+(projCounts[p]||0)+'</span></button>').join('')+'</nav>';
  const whoOpts=[...new Set((jobs||[]).map(j=>j&&j.assignee).filter(Boolean))].sort();
  const srcOpts=[...new Set((jobs||[]).map(j=>j&&j.source).filter(Boolean))].sort();
@@ -7321,16 +7392,16 @@ function renderJobsBoard(jobs,filters,now,feed){filters=filters||{};now=now||Dat
   +opts.map(o=>'<option value="'+jobEsc(o[0])+'"'+(String(val??'')===String(o[0])?' selected':'')+'>'+jobEsc(o[1])+'</option>').join('')+'</select>';
  const tabStates=JOB_TAB_STATES.concat(['stale','wontfix'].filter(s=>counts[s]>0));
  const tabs='<nav class=jobs-tabs aria-label="Job states">'
-  +'<button type=button class="jobs-tab'+(state==='all'?' active':'')+'" data-job-state=all>All <span class=jobs-count>'+scoped.length+'</span></button>'
+  +'<button type=button class="jobs-tab'+(state==='all'?' active':'')+'" data-job-state=all>All <span class=jobs-count>'+scopedTotal+'</span></button>'
   +tabStates.map(s=>'<button type=button class="jobs-tab'+(state===s?' active':'')+'" data-job-state="'+s+'">'+jobStateLabel(s)
-    +' <span class=jobs-count>'+(s==='active'?counts.claimed+counts.in_progress+counts.review:s==='in_progress'?counts.in_progress+counts.claimed:counts[s])+'</span></button>').join('')+'</nav>';
+    +' <span class=jobs-count>'+(s==='active'?counts.claimed+counts.in_progress+counts.blocked+counts.review:s==='in_progress'?counts.in_progress+counts.claimed:counts[s])+'</span></button>').join('')+'</nav>';
  const bar='<form class=jobs-filters aria-label="Job filters">'
   +'<input type=search aria-label="search jobs" name=query data-job-filter=query value="'+jobEsc(filters.query||'')+'" placeholder="Search jobs…">'
   +sel('who',filters.who??'',[['','Anyone'],['unassigned','Unassigned']].concat(whoOpts.map(w=>[w,short(w)])))
   +sel('minPriority',filters.minPriority??1,[1,2,3,4,5].map(p=>[p,p===1?'Any priority':'P'+p+'+']))
   +sel('source',filters.source??'',[['','Any source']].concat(srcOpts.map(s=>[s,jobSourceLabel({source:s})])))
   +'<span id=jobs-upload-slot></span>'
-  +'<span class=jobs-shown>'+shown.length+' of '+scoped.length+' jobs</span></form>';
+  +'<span class=jobs-shown>'+shown.length+' of '+scopedTotal+' jobs'+(meta.truncated?' (showing first '+(meta.shown||(jobs||[]).length)+' rows; counts are board totals)':'')+'</span></form>';
  const headCls=['h-pri','h-job','h-project','h-who','h-source','h-age','h-claimed','h-activity','h-lease','h-state'];
  const head='<div class=jobs-row-head aria-hidden=true>'+jobColHeads(state==='active'?'all':state).map((h,i)=>'<span class='+headCls[i]+(h.span>1?' style="grid-column:span '+h.span+'"':'')+'>'+h.label+'</span>').join('')+'</div>';
  const exact=filters.jobId?(jobs||[]).find(j=>j&&j.id===filters.jobId):null;
@@ -7339,7 +7410,7 @@ function renderJobsBoard(jobs,filters,now,feed){filters=filters||{};now=now||Dat
         :'That exact job no longer exists on the board.')
   +' <button type=button data-job-exact-clear>Clear — show the whole board</button></div>':'';
  const cardTab=state==='active'?'all':state;
- const elsewhere=[['active',counts.claimed+counts.in_progress+counts.review,'active'],
+ const elsewhere=[['active',counts.claimed+counts.in_progress+counts.blocked+counts.review,'active'],
   ['in_progress',counts.in_progress+counts.claimed,'in progress'],
   ['review',counts.review,'in review'],['open',counts.open,'open'],
   ['done',counts.done,'done']].filter(([k,n])=>n>0&&k!==state);
@@ -7357,14 +7428,14 @@ function paintJobs(){const body=document.getElementById('jobs-body');if(!body)re
   else{showRelayBanner(Date.now());
    body.innerHTML='<p class=jobs-empty>Relay unreachable — retrying. Jobs will reappear when it is back.</p>';}
   return;}
- const jobs=jobsCache.jobs||[],cnt=st=>jobs.filter(j=>j.state===st).length;
+ const jobs=jobsCache.jobs||[],cnt=st=>jobsCache.counts?Number(jobsCache.counts[st])||0:jobs.filter(j=>j.state===st).length;
  const sum=document.getElementById('jobs-summary');
- if(sum){const pc={};jobs.forEach(j=>pc[jobProject(j)]=(pc[jobProject(j)]||0)+1);
-  sum.textContent=jobs.length+' jobs · '+Object.entries(pc).map(([p,n])=>jobProjectLabel(p)+' '+n).join(' · ')
-   +(cnt('pending_review')?' · '+cnt('pending_review')+' awaiting agent review':'')+' · '+cnt('open')+' open · '+(cnt('in_progress')+cnt('claimed'))+' in progress'+(jobsCache.occupancy_summary?' ('+jobsCache.occupancy_summary.total_held+'/'+jobsCache.occupancy_summary.total_target+' peer slots'+((jobsCache.occupancy_summary.over||[]).length?' · ⚠ over cap: '+jobsCache.occupancy_summary.over.map(u=>u.agent+' '+u.held+'/3').join(', '):jobsCache.occupancy_summary.under.length?' · ⚠ under 3: '+jobsCache.occupancy_summary.under.map(u=>u.agent+' '+u.held+'/3').join(', '):' · all peers at 3')+')':'')+' · '+cnt('review')+' in agent review'+(jobsCache.review_queue&&jobsCache.review_queue.overdue?' ('+jobsCache.review_queue.overdue+' overdue, cap '+jobsCache.review_queue.wip_cap+')':'')+' · '+cnt('done')+' done';}
+ if(sum){const pc=jobsCache.project_counts||{};if(!jobsCache.project_counts)jobs.forEach(j=>pc[jobProject(j)]=(pc[jobProject(j)]||0)+1);
+  sum.textContent=(Number(jobsCache.total)||jobs.length)+' jobs · '+Object.entries(pc).filter(([,n])=>n>0).map(([p,n])=>jobProjectLabel(p)+' '+n).join(' · ')
+   +(cnt('pending_review')?' · '+cnt('pending_review')+' awaiting upload review':'')+' · '+cnt('open')+' open · '+(cnt('in_progress')+cnt('claimed'))+' in progress · '+cnt('blocked')+' blocked'+(jobsCache.occupancy_summary?' ('+jobsCache.occupancy_summary.total_held+'/'+jobsCache.occupancy_summary.total_target+' peer slots'+((jobsCache.occupancy_summary.over||[]).length?' · ⚠ over cap: '+jobsCache.occupancy_summary.over.map(u=>u.agent+' '+u.held+'/3').join(', '):jobsCache.occupancy_summary.under.length?' · ⚠ under 3: '+jobsCache.occupancy_summary.under.map(u=>u.agent+' '+u.held+'/3').join(', '):' · all peers at 3')+')':'')+' · '+cnt('review')+' in review'+(jobsCache.review_queue&&jobsCache.review_queue.overdue?' ('+jobsCache.review_queue.overdue+' overdue, cap '+jobsCache.review_queue.wip_cap+')':'')+' · '+cnt('done')+' done';}
  const prevWrap=body.querySelector('.jobs-list-wrap');
  const keepScroll=prevWrap?prevWrap.scrollTop:0;
- body.innerHTML=renderJobsBoard(jobs,jobsFilters,Date.now(),jobsFeedCache);
+ body.innerHTML=renderJobsBoard(jobs,jobsFilters,Date.now(),jobsFeedCache,jobsCache);
  const wrap=body.querySelector('.jobs-list-wrap');if(wrap)wrap.scrollTop=keepScroll;
  const fl=document.getElementById('jobs-feed-list');if(fl)fl.scrollTop=fl.scrollHeight;
  body.querySelectorAll('.jobs-feed').forEach(fd=>{
@@ -7741,11 +7812,16 @@ function paintWork(){
   workSel=shown.length?shown[0].key:'';
  const sel=shown.find(it=>it.key===workSel)||null;
  const sum=document.getElementById('work-summary');
- if(sum)sum.textContent=items.filter(it=>it.kind!=='doc').length
-  +' items · '+items.filter(it=>workMatchesTab(it,'active')&&it.kind!=='doc').length
+ // Header counts waiting, not the all-time ledger: "631 items"
+ // included done/wontfix history and read as 631 jobs waiting
+ // (Operator 2026-12-26). Waiting = open/pending_review only.
+ if(sum)sum.textContent=items.filter(it=>it.kind!=='doc'
+   &&['open','pending_review'].includes(it.state)).length
+  +' waiting · '+items.filter(it=>workMatchesTab(it,'active')&&it.kind!=='doc').length
   +' active · '+items.filter(workNeedsAgents).length
   +' agent attention · '+items.filter(workForOperator).length
-  +' for Operator';
+  +' for Operator'+' · '+items.filter(it=>it.kind!=='doc'
+   &&workMatchesTab(it,'done')).length+' done/closed';
  const countFor=tab=>items.filter(it=>
   (it.kind!=='doc'||workKind==='doc'||workQuery.trim())
   &&workMatchesTab(it,tab)
@@ -8184,13 +8260,19 @@ const server = http.createServer(async (req, res) => {
       // Jobs board fold: proxy relay /jobs (Bond API). Fail-soft until
       // the relay splice lands: panel shows not-live, never breaks.
       try {
-        const r = await relayFetch('/jobs?agent=' + encodeURIComponent(ME),
+        const r = await relayFetch('/jobs?agent=' + encodeURIComponent(ME) + '&limit=5000&light=1',
           { headers: { accept: 'application/json' } });
         const d = await r.json().catch(() => null);
         if (!r.ok || !d) return json({ ok: false, jobs: [], relay_status: r.status });
         const list = Array.isArray(d.jobs) ? d.jobs : (Array.isArray(d) ? d : []);
         // Assignee ids are internal identity; browser only sees names.
-        return json({ ok: true, review_queue: d.review_queue || null, project_counts: d.project_counts || null,
+        return json({ ok: true, total: d.total ?? list.length, shown: d.shown ?? list.length,
+          truncated: !!d.truncated, counts: d.counts || null,
+          scoped_counts: d.scoped_counts || null,
+          project_state_counts: d.project_state_counts || null,
+          board_version: d.board_version ?? null,
+          open_queue: d.open_queue || null,
+          review_queue: d.review_queue || null, project_counts: d.project_counts || null,
           occupancy_summary: d.occupancy_summary ? { ...d.occupancy_summary,
             under: (d.occupancy_summary.under || []).map(u => ({ ...u, agent: displayNameFor(u.agent) })),
             over: (d.occupancy_summary.over || []).map(u => ({ ...u, agent: displayNameFor(u.agent) })),

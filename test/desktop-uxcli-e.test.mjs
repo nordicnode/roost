@@ -95,6 +95,8 @@ test('Work pane: one row per item, seats child, state enum, tabs', () => {
   assert.match(desk, /\['mine','For Operator'\]/);
   assert.match(desk, /' agent attention · '/);
   assert.match(desk, /' for Operator'/);
+  assert.match(desk, /' waiting · '/, 'header counts waiting, not all-time ledger');
+  assert.match(desk, /' done\/closed'/);
   assert.doesNotMatch(desk, /'Needs me'/);
   assert.doesNotMatch(desk, /workNeedsMe\(/);
   assert.equal(workNeedsAgents({ state: 'done',
@@ -167,6 +169,9 @@ test('a11y lang, landmarks, contrast, focus, roving, skip link, labels', () => {
   assert.match(desk, /<aside id=users aria-label="People">/);
   assert.match(desk, /class=skip-link/);
   assert.match(desk, /:focus-visible\{outline:2px solid #a5b4fc/);
+  // Operator 2026-12-26: no active/focus state on the message input box.
+  assert.match(desk, /#composer textarea:focus,#composer textarea:focus-visible\{outline:none;box-shadow:none\}/);
+  assert.doesNotMatch(desk, /#composer:focus-within\{/);
   assert.match(desk, /ArrowDown.*ArrowUp|e\.key==='ArrowDown'/);
   assert.match(desk, /aria-label="Send message"/);
   assert.match(desk, /color-mix\(in srgb,/);

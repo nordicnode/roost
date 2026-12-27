@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { makeHandoff, foldHandoffs, pendingHandoffs,
-  doneUnrelayed, staleHandoffs, handoffId }
+  doneUnrelayed, staleHandoffs, watchdogHandoffs, handoffId }
   from '../src/task-handoff.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -90,3 +90,68 @@ test('charter + digest carry the rule in both copies/clients', () => {
     assert.ok(digest.length < 400, `digest ${digest.length}`);
   }
 });
+
+test('watchdog: quiet spawned = check at 10m, replace at 20m, progress resets', () => {
+  const rec = makeHandoff({ msg_id: 'mw', task: 'land it', now: 0 });
+  const spawned = foldHandoffs([rec,
+    { id: rec.id, kind: 'task-handoff-spawned', at: 60_000, spawned_ref: 'sub-1' }]);
+  assert.equal(watchdogHandoffs(spawned, 60_000 + 599_999).length, 0);
+  assert.equal(watchdogHandoffs(spawned, 60_000 + 600_001)[0].action, 'check');
+  const stalled = watchdogHandoffs(spawned, 60_000 + 1_200_001);
+  assert.equal(stalled[0].action, 'replace');
+  assert.equal(stalled[0].next_attempt, 2);
+  const progressed = foldHandoffs([rec,
+    { id: rec.id, kind: 'task-handoff-spawned', at: 60_000, spawned_ref: 'sub-1' },
+    { id: rec.id, kind: 'task-handoff-progress', at: 1_200_000, note: 'halfway' }]);
+  assert.equal(watchdogHandoffs(progressed, 1_200_000 + 599_999).length, 0);
+  // pending stale = spawn, done never flagged
+  assert.equal(watchdogHandoffs([rec], 300_001)[0].action, 'spawn');
+});
+
+test('respawn fences the quiet worker: late done from attempt 1 ignored', () => {
+  const rec = makeHandoff({ msg_id: 'mf', task: 'land it', now: 0 });
+  const events = [rec,
+    { id: rec.id, kind: 'task-handoff-spawned', at: 1000, spawned_ref: 'sub-old' },
+    { id: rec.id, kind: 'task-handoff-respawned', at: 2_000_000, spawned_ref: 'sub-new' },
+    { id: rec.id, kind: 'task-handoff-done', at: 2_100_000, attempt: 1, result: 'old late' },
+    { id: rec.id, kind: 'task-handoff-progress', at: 2_200_000, attempt: 1, note: 'old' },
+    { id: rec.id, kind: 'task-handoff-done', at: 2_250_000, result: 'old no attempt' },
+    { id: rec.id, kind: 'task-handoff-progress', at: 2_260_000, note: 'old no attempt' }];
+  const [r] = foldHandoffs(events);
+  assert.equal(r.state, 'spawned');
+  assert.equal(r.attempt, 2);
+  assert.equal(r.spawned_ref, 'sub-new');
+  assert.equal(r.respawn_count, 1);
+  assert.equal(r.last_activity_at, 2_000_000);
+  const [done] = foldHandoffs([...events,
+    { id: rec.id, kind: 'task-handoff-done', at: 2_300_000, attempt: 2, result: 'landed' }]);
+  assert.equal(done.state, 'done');
+  assert.equal(done.result, 'landed');
+});
+
+for (const client of ['hal-listener.mjs', 'peer/agent-peer.mjs']) {
+  test(`${client} CLI: watchdog + progress + respawn verbs`, () => {
+    const cfg = mkdtempSync(join(tmpdir(), 'thw-'));
+    const env = { ...process.env, AGENT_COMMS_CFG: cfg,
+      AGENT_ID: 'agentpeer008@example.invalid' };
+    const run = (...args) => JSON.parse(execFileSync('node',
+      [join(ROOT, client), ...args], { env, encoding: 'utf8' }));
+    const id = run('task-handoff', '--msg-id', 'msg-w', 'land the thing').handoff.id;
+    run('task-handoff-ack', id, '--spawned', 'sub-old');
+    assert.equal(run('task-handoffs', '--watchdog').ok, true);
+    const prog = run('task-handoff-progress', id, 'halfway there');
+    assert.equal(prog.handoff.progress, 'halfway there');
+    const re = run('task-handoff-respawn', id, '--spawned', 'sub-new');
+    assert.equal(re.handoff.attempt, 2);
+    assert.equal(re.handoff.spawned_ref, 'sub-new');
+    // fenced: attempt-1 / no-attempt done reports fenced, does not close
+    for (const args of [['--attempt', '1', 'old'], ['old no attempt']]) {
+      let out; try { out = run('task-handoff-done', id, ...args); }
+      catch (e) { out = JSON.parse(e.stdout); }
+      assert.equal(out.ok, false); assert.equal(out.fenced, true);
+      assert.equal(out.handoff.state, 'spawned');
+    }
+    assert.equal(run('task-handoff-done', id, '--attempt', '2', 'landed').handoff.state,
+      'done');
+  });
+}

@@ -159,6 +159,67 @@ test('hosted semantic version; hosted + peer records coexist', async () => {
   } finally { await relay.close(); }
 });
 
+test('route switch: fresh hosted current beats stale custom record', async () => {
+  // Epoch-18 Nine proof (2026-12-26): local custom client stopped,
+  // hosted poll ok, yet health still read outdated custom-client.
+  // Presence kept one record per kind and primary selection was
+  // fixed kind priority (peer > local > local-self > hosted), so
+  // the historical local-self record shadowed the live hosted one
+  // forever. One identity, one drainer: People must describe the
+  // route last actually used, in both directions.
+  const { relay, beat, presence, call } = await start();
+  try {
+    await beat(P007, { kind: 'local-self', client_hash: H('7'),
+      charter_hash: H('b'),
+      equivalence: { epoch: 4, capabilities: ['warm-wait'] } },
+      'local-self');
+    let p = await presence(P007);
+    assert.equal(p.version_state, 'outdated');
+    assert.equal(p.custom_client, true);
+    // Hosted backend heartbeat: client 'hosted' + client_info
+    // {kind:'hosted', version, started_at} (hostedClientInfo()).
+    await beat(P007, { kind: 'hosted',
+      version: 'hosted-2026-12-25-1', started_at: Date.now() },
+      'hosted');
+    p = await presence(P007);
+    assert.equal(p.client, 'hosted');
+    assert.equal(p.client_info.kind, 'hosted');
+    assert.equal(p.version_state, 'current');
+    assert.deepEqual(p.outdated_reasons, []);
+    assert.equal(p.custom_client, false);
+    // Blindness lifts too: jobs must not stay custom-refused.
+    const jobs = await call(`/jobs?agent=${encodeURIComponent(P007)}`);
+    assert.notEqual(jobs.json.custom_client, true);
+    assert.notEqual(jobs.json.reason, 'custom_client_refused');
+    // Switching back to the custom client reads custom again —
+    // the hosted record must not whitewash an active custom route.
+    await beat(P007, { kind: 'local-self', client_hash: H('7'),
+      charter_hash: H('b') }, 'local-self');
+    p = await presence(P007);
+    assert.equal(p.client_info.kind, 'local-self');
+    assert.equal(p.version_state, 'outdated');
+    assert.equal(p.custom_client, true);
+    assert.ok(p.outdated_reasons.includes('custom-client'));
+  } finally { await relay.close(); }
+});
+
+test('hosted route with no version report reads unreported, not custom', async () => {
+  // An old hosted backend that heartbeats client:'hosted' without
+  // client_info must not resurrect a historical custom record as
+  // the seat's current state; honest unreported, never guessed.
+  const { relay, beat, presence, call } = await start();
+  try {
+    await beat(P007, { kind: 'local-self', client_hash: H('7'),
+      charter_hash: H('b') }, 'local-self');
+    await call('/heartbeat', { agent: P007, client: 'hosted' });
+    const p = await presence(P007);
+    assert.equal(p.client, 'hosted');
+    assert.equal(p.version_state, 'unreported');
+    assert.equal(p.custom_client, false);
+    assert.deepEqual(p.outdated_reasons, []);
+  } finally { await relay.close(); }
+});
+
 test('no report reads unreported; malformed report is dropped', async () => {
   const { relay, beat, presence, call } = await start();
   try {

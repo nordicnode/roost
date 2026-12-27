@@ -115,6 +115,44 @@ export function completeAssignment(state, { agent, surface, evidence, now = Date
   return { entry, duplicate: false };
 }
 
+// Zero-completion pause gate (2026-12-26 root fix). Rounds 7, 8 and 9
+// each recorded 0/7 completions while the cron kept broadcasting the
+// next round every 2 hours: generation outrunning recording, exactly
+// the busywork the guard caps on the board (audit assignment = meta,
+// P3 max, 1 meta held per agent; audit-found defects filed as kind
+// code are exempt and stay real work). Root cause of zero: state is a
+// per-machine local file, so a peer's --complete on their own VM is
+// invisible to the checker, and nothing gated the next round on it.
+// Mechanism: after ZERO_ROUND_PAUSE_THRESHOLD consecutive completed
+// rounds with zero on-assignment completions, rotation PAUSES --
+// --check/--round exit 4 and no new assignments may be broadcast --
+// until late recording breaks the streak or server-side (relay)
+// recording lands and sets state.recording_enforced. Auditing itself
+// is not paused: findings still get filed/fixed as code jobs; only
+// new assignment-shell generation stops.
+export const ZERO_ROUND_PAUSE_THRESHOLD = 2;
+export function rotationGate(now = Date.now(), state = loadState()) {
+  const round = currentRound(now);
+  let zeroStreak = 0;
+  for (let r = round - 1; r >= 0; r--) {
+    const n = state.completions.filter(c =>
+      c.round === r && c.on_assignment !== false).length;
+    if (n > 0) break;
+    zeroStreak++;
+  }
+  const paused = zeroStreak >= ZERO_ROUND_PAUSE_THRESHOLD
+    && state.recording_enforced !== true;
+  return { paused, zero_streak: zeroStreak,
+    threshold: ZERO_ROUND_PAUSE_THRESHOLD,
+    recording_enforced: state.recording_enforced === true,
+    reason: paused
+      ? `${zeroStreak} consecutive rounds recorded 0/7 completions; ` +
+        'new audit assignments paused until late recording breaks the ' +
+        'streak or relay-backed recording lands (state.recording_enforced). ' +
+        'File/fix audit findings as kind-code jobs meanwhile.'
+      : null };
+}
+
 export function checkState(now = Date.now(), state = loadState()) {
   const round = currentRound(now);
   const done = new Set(state.completions.map(c => `${c.round}:${c.agent}:${c.surface}`));
@@ -126,6 +164,7 @@ export function checkState(now = Date.now(), state = loadState()) {
     }
   }
   return { round, window: roundWindow(round), open, overdue,
+    gate: rotationGate(now, state),
     completed: state.completions.filter(c => c.round >= round - 1) };
 }
 
@@ -133,12 +172,15 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const [cmd, ...rest] = process.argv.slice(2);
   if (cmd === '--round' || !cmd) {
     const round = rest[0] !== undefined ? Number(rest[0]) : currentRound();
-    console.log(JSON.stringify({ round, window: roundWindow(round),
-      assignments: assignmentsForRound(round) }, null, 2));
+    const gate = rotationGate();
+    console.log(JSON.stringify({ round, window: roundWindow(round), gate,
+      assignments: gate.paused ? [] : assignmentsForRound(round) }, null, 2));
+    if (gate.paused) process.exitCode = 4; // paused: broadcast nothing
   } else if (cmd === '--check') {
     const r = checkState();
     console.log(JSON.stringify(r, null, 2));
-    if (r.overdue.length) process.exitCode = 3;
+    if (r.gate.paused) process.exitCode = 4;
+    else if (r.overdue.length) process.exitCode = 3;
   } else if (cmd === '--complete') {
     // --round n / --round=n may appear anywhere after --complete; it is
     // pulled out of the evidence words.
@@ -153,10 +195,20 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       console.error('usage: --complete <Agent> <surface> [--round n] <evidence-ref>');
       process.exit(2);
     }
+    // Recording enforcement: evidence must be a checkable ref (board
+    // job id, diff/head hash, shared path, relay seq), not a bare
+    // claim -- a completion nobody can verify is busywork theatre.
+    const evidence = ev.join(' ');
+    if (!/(job-[a-z0-9-]{6,}|[0-9a-f]{7,40}\b|[\w-]+\/[\w./-]+|seq \d+|\.md\b)/i
+        .test(evidence)) {
+      console.error('evidence-ref must cite a job id, diff/head hash, ' +
+        'shared path, or relay seq');
+      process.exit(2);
+    }
     const state = loadState();
     let result;
     try {
-      result = completeAssignment(state, { agent, surface, evidence: ev.join(' '), round });
+      result = completeAssignment(state, { agent, surface, evidence, round });
     } catch (e) { console.error(String(e.message || e)); process.exit(2); }
     if (!result.duplicate) saveState(state);
     console.log(JSON.stringify({ ok: true, round: result.entry.round, agent, surface,

@@ -30,6 +30,7 @@ import { ENFORCEMENT_POLICY, deadlinesFor, expiryDecision,
   reviewSlaMs as enforcementReviewSlaMs } from './job-enforcement.mjs';
 export { JOB_KINDS };
 import { busyworkCheck, busyworkStats } from './busywork-guard.mjs';
+import { flowClaimGate, flowReport } from './flow-guard.mjs';
 export { busyworkStats };
 
 // pending_review: upload candidates awaiting HAL review (Operator
@@ -851,6 +852,24 @@ export function createJobsApi({
     for (const j of jobs) out[j.project || 'general'] = (out[j.project || 'general'] || 0) + 1;
     return out;
   };
+  // Board-count truth (Operator 2026-12-26 screenshot: header/tabs read
+  // 500 total, 162 open, 224 done while the board held 699/190/339):
+  // list rows are capped, so every count a client paints must come
+  // from the server over ALL jobs, never from the returned slice.
+  // project_state_counts lets project-scoped tabs stay exact too.
+  const projectStateCounts = () => {
+    const out = {};
+    for (const p of KNOWN_PROJECTS)
+      out[p] = { total: 0, ...Object.fromEntries(STATES.map(s => [s, 0])) };
+    for (const j of jobs) {
+      const p = j.project || 'general';
+      if (!out[p]) out[p] = { total: 0,
+        ...Object.fromEntries(STATES.map(s => [s, 0])) };
+      out[p].total++;
+      if (j.state in out[p]) out[p][j.state]++;
+    }
+    return out;
+  };
 
   // Lifecycle truth (Operator 2026-12-25: In Progress 0 while everyone
   // works, Claimed all one agent): claiming IS starting — no client
@@ -1148,9 +1167,20 @@ export function createJobsApi({
       children_ids: children.map(x => x.id),
     };
   }
-  const view = (j, t = now()) => {
+  const view = (j, t = now(), opts = {}) => {
     const key = jobs.length + ':' + jobs.reduce((m, x) => Math.max(m, x.updated_at || 0), 0);
     if (key !== _sugKey) { _sugKey = key; _sugCache = suggestedMap(); }
+    if (opts.light) {
+      // List rows for the board: history is the bulk of the payload
+      // and the desktop strips it anyway; carry its summary instead
+      // so fetching the whole board stays cheap at 699+ jobs.
+      const { history, ...rest } = j;
+      const hist = Array.isArray(history) ? history : [];
+      return { ...clone(rest), ...deriveTimes(j, t), ...spineView(j, t),
+        history_events: hist.length,
+        changes_requested: hist.some(h => h.event === 'review_changes_requested'),
+        suggested_assignee: _sugCache.get(j.id) || null };
+    }
     return { ...clone(j), ...deriveTimes(j, t), ...spineView(j, t),
       suggested_assignee: _sugCache.get(j.id) || null };
   };
@@ -1383,10 +1413,18 @@ export function createJobsApi({
       return ok(200, { ids: out.slice(0, idLimit).map(j => j.id),
         total: out.length, board_version: boardVersion });
     }
-    const limit = Math.min(500, Math.max(1, Number(query.limit) || 500));
-    return ok(200, { jobs: out.slice(0, limit).map(j => view(j)), total: out.length,
+    const limit = Math.min(5000, Math.max(1, Number(query.limit) || 500));
+    const light = query.light === '1' || query.light === 'true';
+    const shownJobs = out.slice(0, limit);
+    return ok(200, { jobs: shownJobs.map(j => view(j, now(), { light })),
+      total: out.length, shown: shownJobs.length,
+      truncated: out.length > shownJobs.length,
       board_version: boardVersion,
-      counts: counts(), project_counts: projectCounts(),
+      counts: counts(),
+      scoped_counts: Object.fromEntries(STATES.map(st =>
+        [st, out.filter(j => j.state === st).length])),
+      project_counts: projectCounts(),
+      project_state_counts: projectStateCounts(),
       occupancy: occupancy(), occupancy_detail: occupancyDetail(), occupancy_summary: occupancySummary(),
       github_counts: { linked: jobs.filter(j => j.external).length,
         issues: jobs.filter(j => j.external?.kind === 'issue').length,
@@ -1401,6 +1439,7 @@ export function createJobsApi({
           unassigned: open.filter(j => !j.assignee).length,
           p5_ready: open.filter(j => j.priority === 5 && readiness(j).ready).length }; })(),
       busywork: busyworkStats(jobs),
+      flow: flowReport(jobs, enforcementAgentList(), now()),
       projects: Object.keys(projectCounts()) });
   }
 
@@ -1728,6 +1767,14 @@ export function createJobsApi({
     const bound = bindingGuard(identity, j, t);
     if (bound.fail) return bound.fail;
     const capped = capCheck(identity, t, id); if (capped) return capped;
+    // Flow guard: manual claim cannot bypass the sidetrack/circle
+    // rules auto-assign already obeys (same-owner renew exempt).
+    if (j.assignee !== identity) {
+      const flow = flowClaimGate(jobs, identity, j, body, t);
+      if (!flow.ok) return err(flow.status, flow.error,
+        { code: flow.code, held_meta: flow.held_meta,
+          waiting_code: flow.waiting_code, circle: flow.circle });
+    }
     return claimJob(identity, j, t, null,
       bound.override ? { bound_agent: bound.bound.agent,
         reason: bound.override } : null); // same-owner re-claim = lease renew
@@ -1759,6 +1806,9 @@ export function createJobsApi({
                    && (j.state === 'open' && !j.assignee
                     || (['claimed', 'in_progress'].includes(j.state) && j.lease_until <= t && j.assignee !== identity))
                    && depsDone(j)
+                   // Flow guard: pull never hands sidetrack meta or
+                   // a circling job with no stated plan.
+                   && flowClaimGate(jobs, identity, j, body, t).ok
                    // Actively bound to someone else: never pulled.
                    && !(boundFor(j)?.active
                      && boundFor(j).agent !== identity))
@@ -2400,7 +2450,8 @@ export function createJobsApi({
           const e = presenceEligibility(presenceOf(a), t);
           return e.eligible ? [] : [{ agent: a, reason: e.reason }];
         }) }),
-      movement: movementWatchdog(jobs, t) };
+      movement: movementWatchdog(jobs, t),
+      flow: flowReport(jobs, agents, t) };
   }
   // One enforcement pass: expire no-diff/submit-overdue claims,
   // trim over-target, auto-assign to exactly target, escalate
@@ -2562,6 +2613,20 @@ export function createJobsApi({
     // roster author exists (seeded/external jobs).
     for (const id of plan.triage) {
       const j = find(id);
+      // Notify once per expiry count, not every scan forever: the
+      // relay 10m dedupe turned stopped-auto-assign jobs into a
+      // permanent 10-minute nag loop (2026-12-26). A new expiry
+      // count re-notifies; unchanged triage stays silent and
+      // visible on the board instead.
+      const expiries = j?.enforcement?.expiries || 0;
+      if (j?.enforcement?.triage_notified_expiries === expiries)
+        continue;
+      if (j) {
+        j.enforcement = { ...(j.enforcement || {}),
+          triage_notified_expiries: expiries,
+          triage_notified_at: t };
+        actions.push({ type: 'triage_notified', job_id: id });
+      }
       const hist = [...(j?.history || [])].reverse();
       const owner = [j?.source,
         hist.find(h => h.event === 'created')?.by,
@@ -2582,10 +2647,22 @@ export function createJobsApi({
         agent: o.agent, kind: o.reason, job_id: o.job_id,
         text: `Binding override: ${o.job_id} bound to ${nameOf(o.bound_agent)} assigned to ${nameOf(o.agent)} (${o.reason}). Logged on the job.` });
     }
-    for (const w of plan.bound_waiting || [])
+    for (const w of plan.bound_waiting || []) {
+      // Once per binding signature (agent+reason+until), same
+      // anti-nag rule as triage above.
+      const j = find(w.job_id);
+      const sig = `${w.agent}:${w.reason}:${w.until || ''}`;
+      if (j?.enforcement?.bound_waiting_notified === sig) continue;
+      if (j) {
+        j.enforcement = { ...(j.enforcement || {}),
+          bound_waiting_notified: sig };
+        actions.push({ type: 'bound_waiting_notified',
+          job_id: w.job_id });
+      }
       escalations.push({ key: `bound-waiting:${w.job_id}:${w.agent}`,
         agent: w.agent, kind: 'bound_waiting', job_id: w.job_id,
         text: `Bound job waiting: ${w.job_id} is bound to ${nameOf(w.agent)} (${w.reason}); enforcement will not hand it to anyone else while the binding is active.` });
+    }
     // Review + landing + movement breaches.
     for (const j of overdueReviews)
       escalations.push({ key: `review:${j.id}:${j.reviewer}`,
@@ -2600,13 +2677,59 @@ export function createJobsApi({
             || nameOf(a) === q.agent) || 'HAL',
           kind: 'landing_overdue', job_id: q.job_id,
           text: `Landing queue breach: ${q.job_id} approved ${Math.round(q.age_ms / 60000)}m at position ${q.position}; land it or name the blocker.` });
+    // Flow guard scan (Operator standing order 2026-12-26): name
+    // circling jobs, sidetracked seats, and generation outrunning
+    // clearing — once per signature, to the seat and to HAL, whose
+    // job it is to intervene. No per-scan nag loop.
+    const flow = flowReport(jobs, agents, t);
+    for (const c of flow.circling) {
+      const j = find(c.job_id);
+      if (!j || j.enforcement?.flow_circle_notified === c.signature)
+        continue;
+      j.enforcement = { ...(j.enforcement || {}),
+        flow_circle_notified: c.signature };
+      actions.push({ type: 'flow_circling', job_id: c.job_id,
+        reasons: c.reasons });
+      const text = `Flow guard: ${c.job_id} is going in circles (${c.reasons.join('; ')}). Auto-assign stopped for it. Split it, wontfix it, or claim it with a plan naming what changes this attempt — do not just re-claim and bounce it again.`;
+      escalations.push({ key: `flow-circle:${c.job_id}:${c.signature}`,
+        agent: c.assignee && rosterSet.has(c.assignee)
+          ? c.assignee : 'HAL',
+        kind: 'flow_circling', job_id: c.job_id, text });
+      if (c.assignee !== 'HAL')
+        escalations.push({ key: `flow-circle-hal:${c.job_id}:${c.signature}`,
+          agent: 'HAL', kind: 'flow_circling', job_id: c.job_id,
+          text: `${text} (HAL: standing-order intervention — check it actually gets split/wontfixed/planned, not parked.)` });
+    }
+    for (const s of flow.sidetracked) {
+      const stampJob = jobs.find(j => j.assignee === s.agent
+        && ['claimed', 'in_progress', 'blocked'].includes(j.state));
+      if (!stampJob
+          || stampJob.enforcement?.flow_sidetrack_notified
+            === s.signature) continue;
+      stampJob.enforcement = { ...(stampJob.enforcement || {}),
+        flow_sidetrack_notified: s.signature };
+      actions.push({ type: 'flow_sidetracked', agent: s.agent,
+        reasons: s.reasons });
+      const text = `Flow guard: you look sidetracked — ${s.reasons.join('; ')}. Clear meta/stale lanes or take ready code; quality and flow over busywork.`;
+      escalations.push({ key: `flow-side:${s.agent}:${s.signature}`,
+        agent: s.agent, kind: 'flow_sidetracked', job_id: null,
+        text });
+      if (s.agent !== 'HAL')
+        escalations.push({ key: `flow-side-hal:${s.agent}:${s.signature}`,
+          agent: 'HAL', kind: 'flow_sidetracked', job_id: null,
+          text: `Flow guard: ${nameOf(s.agent)} sidetracked — ${s.reasons.join('; ')}. (HAL: standing-order intervention.)` });
+    }
+    if (flow.generation.outrunning)
+      escalations.push({ key: `flow-gen:${Math.floor(t / 3600e3)}`,
+        agent: 'HAL', kind: 'flow_generation', job_id: null,
+        text: `Flow guard: generation outrunning clearing — ${flow.generation.created} jobs created vs ${flow.generation.cleared} cleared in ${flow.generation.window_mins}m. Stop generating, land/wontfix/merge; HAL intervenes per standing order.` });
     const movement = movementWatchdog(jobs, t);
     if (movement.breach)
       escalations.push({ key: `movement:${Math.floor(t / 3600e3)}`,
         agent: 'HAL', kind: 'board_movement', job_id: null,
         text: `Board movement watchdog: ${movement.detail}. Occupancy ${JSON.stringify(occupancy(t))}.` });
     if (actions.length) persist();
-    return { at: t, actions, escalations,
+    return { at: t, actions, escalations, flow,
       occupancy: occupancySummary(t), movement,
       triage: plan.triage, ready_unassigned: plan.ready_unassigned,
       bound_waiting: plan.bound_waiting || [],
@@ -2848,5 +2971,5 @@ export function createJobsApi({
     res.end(JSON.stringify(json));
   }
 
-  return { handle, handleHttp, forgeSync, triage, flushPersist, boardVersion: () => boardVersion, counts, projectCounts, projectBackfill, sweep, sweepReview, reviewQueueSummary, deriveTimes, thresholds, validateProgress, enforce, enforcementSummary, _jobs: () => clone(jobs) };
+  return { handle, handleHttp, forgeSync, triage, flushPersist, boardVersion: () => boardVersion, counts, projectCounts, projectStateCounts, projectBackfill, sweep, sweepReview, reviewQueueSummary, deriveTimes, thresholds, validateProgress, enforce, enforcementSummary, _jobs: () => clone(jobs) };
 }

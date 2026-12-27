@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AGENTS, SURFACES, assignmentsForRound, checkState, completeAssignment,
-  currentRound, EPOCH, ROUND_MS } from '../tools/audit-rotation.mjs';
+  currentRound, EPOCH, ROUND_MS, rotationGate } from '../tools/audit-rotation.mjs';
 
 test('every round: 7 agents, 7 distinct surfaces, never own authored surface', () => {
   for (let r = 0; r < 64; r++) {
@@ -119,7 +119,7 @@ test('CLI: --complete --round records the named round in the state file', () => 
   const tool = fileURLToPath(new URL('../tools/audit-rotation.mjs', import.meta.url));
   const a = assignmentsForRound(0).find(x => x.agent === 'Bond');
   const run = spawnSync(process.execPath,
-    [tool, '--complete', 'Bond', a.surface, '--round', '0', 'cli evidence'],
+    [tool, '--complete', 'Bond', a.surface, '--round', '0', 'job-audit-cli-evidence-123456'],
     { env: { ...process.env, AUDIT_ROTATION_STATE: statePath }, encoding: 'utf8' });
   assert.equal(run.status, 0, run.stderr);
   const out = JSON.parse(run.stdout);
@@ -128,9 +128,52 @@ test('CLI: --complete --round records the named round in the state file', () => 
   const saved = JSON.parse(readFileSync(statePath, 'utf8'));
   assert.equal(saved.completions.length, 1);
   assert.equal(saved.completions[0].round, 0);
-  assert.equal(saved.completions[0].evidence, 'cli evidence');
+  assert.equal(saved.completions[0].evidence, 'job-audit-cli-evidence-123456');
   const future = spawnSync(process.execPath,
     [tool, '--complete', 'Bond', a.surface, '--round=9999', 'nope'],
     { env: { ...process.env, AUDIT_ROTATION_STATE: statePath }, encoding: 'utf8' });
   assert.equal(future.status, 2);
+});
+
+test('zero-round pause gate: 2 consecutive 0/7 rounds pause generation, late recording unpauses', () => {
+  const now = EPOCH + 10 * ROUND_MS + 1000; // round 10, r7/r8/r9 zero
+  const g = rotationGate(now, { completions: [] });
+  assert.equal(g.paused, true);
+  assert.ok(g.zero_streak >= 2);
+  assert.match(g.reason, /paused/);
+  assert.equal(checkState(now, { completions: [] }).gate.paused, true);
+  // One late on-assignment completion in round 9 breaks the streak.
+  const a = assignmentsForRound(9)[0];
+  const state = { completions: [{ round: 9, agent: a.agent,
+    surface: a.surface, evidence: 'job-x-123456', on_assignment: true }] };
+  assert.equal(rotationGate(now, state).paused, false);
+  // Relay-backed recording enforcement also unpauses.
+  assert.equal(rotationGate(now,
+    { completions: [], recording_enforced: true }).paused, false);
+  // A single zero round does not pause.
+  const early = EPOCH + 2 * ROUND_MS + 1000;
+  const done1 = assignmentsForRound(0).map(x => ({ round: 0,
+    agent: x.agent, surface: x.surface, evidence: 'e', on_assignment: true }));
+  assert.equal(rotationGate(early, { completions: done1 }).paused, false);
+});
+
+test('CLI: paused gate exits 4 with no assignments; bare evidence refused', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'audit-rotation-'));
+  const statePath = join(dir, 'state.json');
+  const tool = fileURLToPath(new URL('../tools/audit-rotation.mjs', import.meta.url));
+  const env = { ...process.env, AUDIT_ROTATION_STATE: statePath };
+  const check = spawnSync(process.execPath, [tool, '--check'],
+    { env, encoding: 'utf8' });
+  // Live clock is past round 2 with empty state, so gate must pause.
+  assert.equal(check.status, 4, check.stdout + check.stderr);
+  assert.equal(JSON.parse(check.stdout).gate.paused, true);
+  const round = spawnSync(process.execPath, [tool, '--round'],
+    { env, encoding: 'utf8' });
+  assert.equal(round.status, 4);
+  assert.deepEqual(JSON.parse(round.stdout).assignments, []);
+  const bare = spawnSync(process.execPath,
+    [tool, '--complete', 'Bond', 'android', 'done trust me'],
+    { env, encoding: 'utf8' });
+  assert.equal(bare.status, 2);
+  assert.match(bare.stderr, /evidence-ref/);
 });

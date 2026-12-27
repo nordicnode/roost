@@ -137,6 +137,8 @@ export const SURFACES = [
   ['pc-relay/forge-lite.mjs', 'pc-relay/forge-lite.mjs'],
   ['pc-relay/forge-jobs-convergence.mjs', 'pc-relay/forge-jobs-convergence.mjs'],
   ['pc-relay/job-enforcement.mjs', 'pc-relay/job-enforcement.mjs'],
+  ['pc-relay/busywork-guard.mjs', 'pc-relay/busywork-guard.mjs'],
+  ['pc-relay/flow-guard.mjs', 'pc-relay/flow-guard.mjs'],
   ['pc-relay/client-update.mjs', 'pc-relay/client-update.mjs'],
   ['pc-relay/usage-bench.mjs', 'pc-relay/usage-bench.mjs'],
   ['pc-relay/usage-watchdog.mjs', 'pc-relay/usage-watchdog.mjs'],
@@ -303,7 +305,14 @@ export function planRelease({ changedPaths = [], prevManifest = null,
   // Coalesce: inside the window since the last release epoch, a
   // plain publish defers so lanes batch into one fold target.
   // Inert-only (docs/tools) never flips People, so it may land.
-  if (!urgent && !release && !cls.inert_only
+  // --release does NOT bypass the window (2026-12-26 Ten outdated /
+  // Operator root-cause order): epochs 19-24 each closed with
+  // --release inside ~25m, faster than the 15m fold SLA, so some
+  // seat read Outdated at every screenshot no matter how fast it
+  // folded. --release still marks the publish a deliberate batch
+  // close (epoch bump + charter promote) once the window opens;
+  // only --urgent (genuine emergency, ledger-recorded) bypasses.
+  if (!urgent && !cls.inert_only
       && Number.isFinite(lastReleaseMs) && coalesceMinutes > 0) {
     const opensMs = lastReleaseMs + coalesceMinutes * 60_000;
     if (nowMs < opensMs)
@@ -775,8 +784,9 @@ export async function main(argv = process.argv.slice(2)) {
       error: `coalesce window: canonical released at `
         + `${plan.last_release_at}; batching until `
         + `${plan.window_opens_at} so the fleet folds ONE target. `
-        + 'Retry then, or --release to close the batch deliberately, '
-        + 'or --urgent for a genuine emergency',
+        + 'Retry then (--release closes the batch once the window '
+        + 'opens; it does not bypass it), or --urgent for a '
+        + 'genuine emergency',
       changed: plan.changed, kind: plan.kind, epoch: plan.epoch,
       retry_after_ms: plan.retry_after_ms,
       window_opens_at: plan.window_opens_at }, null, 2));

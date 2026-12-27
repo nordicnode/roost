@@ -564,3 +564,109 @@ test('roost-31 hosted catchup: limit/path forwarded, scoped cursor separate', as
   await assert.rejects(h.handle('collab_catchup', { limit: 1001 }, ctxA),
     e => e.code === 'bad_args');
 });
+
+test('warm/usage: poll-supplied reports ride heartbeat, replay ages honestly', async () => {
+  // Lark/Nine 2026-12-26: hosted seats read Cold stale-registration
+  // + usage unknown because no daemon carried warm_info/usage_info.
+  const relay = mockRelay();
+  let t = 1_800_000_000_000;
+  const h = hosted(relay, { now: () => t });
+  const beats = () => relay.calls.filter(c => c.path === '/heartbeat');
+  await h.handle('poll', {
+    warm_info: { generation: 7, parked_since: t - 60_000,
+      bound_at: t + 3_600_000, successor_ready: true,
+      successor_generation: 8 },
+    usage_info: { weekly_remaining_pct: 80, bonus_remaining_pct: 60,
+      bonus_tokens_left: 12345, source: 'subscription-status' },
+  }, ctxA);
+  let body = beats().at(-1).body;
+  assert.equal(body.warm_info.generation, 7);
+  assert.equal(body.warm_info.successor_ready, true);
+  assert.equal(body.warm_info.refreshed_at, t,
+    'supplying warm_info stamps it fresh at the call');
+  assert.equal(body.usage_info.weekly_remaining_pct, 80);
+  assert.equal(body.usage_info.checked_at, t);
+  // Later action without reports (Nine cold root fix 2026-12-26):
+  // warm carries until bound_at — seat contact refreshes it
+  // mechanically, no re-supply needed — while usage replay keeps
+  // its ORIGINAL checked_at (a measurement ages honestly).
+  t += 10 * 60_000;
+  await h.handle('presence', {}, ctxA);
+  body = beats().at(-1).body;
+  assert.equal(body.warm_info.refreshed_at, t,
+    'contact carries warm registration until its bound');
+  assert.equal(body.warm_info.generation, 7);
+  assert.equal(body.usage_info.checked_at, t - 10 * 60_000,
+    'usage replay must not refresh checked_at');
+  // Explicit cold retracts the carried registration at once.
+  await h.handle('poll', { warm_info: { cold: true } }, ctxA);
+  assert.equal(beats().at(-1).body.warm_info, undefined,
+    '{cold:true} drops the carried warm report');
+  await h.handle('presence', {}, ctxA);
+  assert.equal(beats().at(-1).body.warm_info, undefined,
+    'retracted warm report does not resurrect on replay');
+  // Fresh supply re-stamps; an older caller timestamp is kept,
+  // a future one is capped at now (never future-dated).
+  await h.handle('poll', { warm_info: { generation: 8,
+    bound_at: t + 3_600_000, successor_ready: false,
+    refreshed_at: t - 30_000 } }, ctxA);
+  assert.equal(beats().at(-1).body.warm_info.refreshed_at, t - 30_000);
+  await h.handle('poll', { warm_info: { generation: 8,
+    bound_at: t + 3_600_000, refreshed_at: t + 999_000 } }, ctxA);
+  assert.equal(beats().at(-1).body.warm_info.refreshed_at, t);
+  // Garbage reports are dropped, not stored or forwarded.
+  const h2 = hosted(relay, { now: () => t });
+  await h2.handle('poll', { warm_info: { nope: 1 },
+    usage_info: { weekly_remaining_pct: 'x' } }, { callerAgent: B });
+  body = beats().at(-1).body;
+  assert.equal(body.agent, B);
+  assert.equal(body.warm_info, undefined);
+  assert.equal(body.usage_info, undefined);
+  // Schemas tell hosted seats to pass them.
+  assert.match(ACTION_SCHEMAS.poll.args.warm_info, /carried until bound_at/);
+  assert.ok(ACTION_SCHEMAS.poll.args.usage_info);
+});
+
+test('warm_report: poll reply nudges re-supply when stale/missing', async () => {
+  // Nine/Lark supplied warm_info once, then polled without it and
+  // read Cold again within minutes (2026-12-26 screenshot).
+  const relay = mockRelay();
+  let t = 1_800_000_000_000;
+  const h = hosted(relay, { now: () => t });
+  let r = await h.handle('poll', {}, ctxA);
+  assert.equal(r.warm_report.state, 'missing');
+  assert.match(r.warm_report.action, /carries it until bound_at/);
+  r = await h.handle('poll', { warm_info: { generation: 3,
+    bound_at: t + 3_600_000, successor_ready: true } }, ctxA);
+  assert.equal(r.warm_report.state, 'fresh');
+  assert.equal(r.warm_report.generation, 3);
+  t += 4 * 60_000; // no re-supply: contact alone carries it fresh
+  r = await h.handle('poll', {}, ctxA);
+  assert.equal(r.warm_report.state, 'fresh',
+    'polling without warm_info stays Warm until the bound');
+  assert.equal(r.warm_report.age_s, 0);
+  r = await h.handle('whoami', { warm_info: { generation: 4,
+    bound_at: t - 1000, successor_ready: true } }, ctxA);
+  assert.equal(r.warm_report.state, 'bound-passed');
+});
+
+test('warm/usage: epoch-seconds timestamps normalised to ms', async () => {
+  // Nine 2026-12-26 supplied refreshed_at in seconds; read as ms
+  // it flapped Cold stale-registration while polling fine.
+  const relay = mockRelay();
+  const t = 1_800_000_000_000;
+  const h = hosted(relay, { now: () => t });
+  const r = await h.handle('poll', {
+    warm_info: { generation: 159, parked_since: (t - 60_000) / 1000,
+      bound_at: (t + 3_600_000) / 1000, successor_ready: true,
+      refreshed_at: t / 1000 },
+    usage_info: { weekly_remaining_pct: 50,
+      checked_at: t / 1000 },
+  }, ctxA);
+  assert.equal(r.warm_report.state, 'fresh');
+  const body = relay.calls.filter(c => c.path === '/heartbeat').at(-1).body;
+  assert.equal(body.warm_info.refreshed_at, t);
+  assert.equal(body.warm_info.bound_at, t + 3_600_000);
+  assert.equal(body.warm_info.parked_since, t - 60_000);
+  assert.equal(body.usage_info.checked_at, t);
+});

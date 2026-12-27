@@ -13,8 +13,8 @@ const block = desk.match(/\/\/ --- activity ledger \(test extracts this block\) 
 // plainWorkTitle strips every s from titles (roost-73 screenshot:
 // "de ktop hi tory"). Simulate that processing before extracting.
 const rendered = new Function('return `' + block + '`')();
-const { plainWorkTitle, ledgerState, ledgerCurrentJob, ledgerQuiet, ledgerStale, LEDGER_STATE_LABEL } =
-  new Function(rendered + ';return {plainWorkTitle,ledgerState,ledgerCurrentJob,ledgerQuiet,ledgerStale,LEDGER_STATE_LABEL}')();
+const { plainWorkTitle, ledgerState, ledgerCurrentJob, ledgerQuiet, ledgerStale, ledgerReplyAlert, ledgerLoadLabel, LEDGER_STATE_LABEL } =
+  new Function(rendered + ';return {plainWorkTitle,ledgerState,ledgerCurrentJob,ledgerQuiet,ledgerStale,ledgerReplyAlert,ledgerLoadLabel,LEDGER_STATE_LABEL}')();
 
 test('syntax pin roost-75, DM roster section gone, ledger present', () => {
   assert.ok(desk.includes(`UI_VERSION = '${desktopVersion()}'`));
@@ -72,10 +72,41 @@ test('current job freshest progress, blocked last, quiet warning', () => {
 });
 
 test('held/review load and live jobs refresh wired', () => {
-  assert.match(desk, /of 3 jobs/);
-  assert.match(desk, /to review/);
+  assert.match(desk, /ledgerLoadLabel\(held\.length,nb,review\.length\)/);
   assert.match(desk, /setInterval\(refreshJobsBadge,15000\)/);
   assert.match(desk, /ledgerJobsSig/);
+});
+
+// Operator 2026-12-26 14:00 screenshot: "The whole activity sidebar
+// is a mess too" — HAL Composing over "progress 1h ago · stale ·
+// 2 jobs · 1 to review · 1 reply owed", Nine "42 reply missed"
+// (cumulative ledger history painted as current state), every
+// card dot-joining where+progress+active+load+review+debt over
+// 3 lines. Card meta is exception-only now.
+test('card meta exception-only, no cumulative reply history', () => {
+  // Reply alert: only a reply still waiting past 90s.
+  assert.equal(ledgerReplyAlert(null), null);
+  assert.equal(ledgerReplyAlert({ open: 0, missed: 42 }), null);
+  assert.equal(ledgerReplyAlert({ open: 1, breached_open: 1, missed: 42, oldest_open_age_ms: 30e3 }), null);
+  assert.deepEqual(ledgerReplyAlert({ open: 2, missed: 42, oldest_open_age_ms: 180e3 }),
+    { count: 2, ageMs: 180e3 });
+  // Load: compact, zeros omitted, same shape for every seat.
+  assert.equal(ledgerLoadLabel(3, 1, 0), '3 jobs · 1 blocked');
+  assert.equal(ledgerLoadLabel(2, 0, 1), '2 jobs · 1 review');
+  assert.equal(ledgerLoadLabel(1, 0, 0), '1 job');
+  assert.equal(ledgerLoadLabel(0, 0, 0), '');
+  // The old clutter strings never render on a card again.
+  const card = desk.slice(desk.indexOf('function ledgerCard'),
+    desk.indexOf('function ledgerHtml'));
+  assert.doesNotMatch(card, /reply missed|reply overdue|reply owed/);
+  assert.doesNotMatch(card, /of 3 jobs|to review/);
+  assert.doesNotMatch(card, /'progress '/);
+  assert.match(desk, /no progress /);
+  assert.match(desk, /waiting '\+relAgo\(replyAlert\.ageMs\)/);
+  // Alarm border only while Waiting, never under Composing/Working.
+  assert.match(desk, /const alarm=state==='waiting'/);
+  // Expand affordance is a count, not a sentence on every card.
+  assert.match(desk, /'\+'\+Math\.max\(1,moreCount\)\+' more'/);
 });
 
 // Operator console 2026-12-25 12:23: Uncaught ReferenceError

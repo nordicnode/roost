@@ -100,6 +100,77 @@ test('close requires Current + Warm successor; cold-current stays open', () => {
   assert.equal(again.actions.length, 0);
 });
 
+test('successor equivalence: not-yet-due closes, due-not-ready does not', () => {
+  // 2026-12-26 epoch 24: HAL Current + Warm generation 43,
+  // successor not ready and not due (bound ~40m out), read
+  // breached. successor_ready is only due 10m before the bound,
+  // so requiring it continuously re-breaches every seat at each
+  // generation transfer.
+  const notDue = current('HAL');
+  notDue.successor_ready = false; notDue.successor_due = false;
+  assert.equal(seatDone(notDue), true);
+  let r = planClientUpdate(null, CANON, [notDue], T0 + 20 * 60000);
+  assert.equal(r.state.summary.done, 1);
+  assert.equal(r.state.seats.hal.status, 'done');
+  assert.equal(r.state.seats.hal.successor_due, false);
+  assert.equal(r.actions.filter(a => a.type === 'dm').length, 0);
+  // Due and not ready is still a real gap.
+  const due = current('HAL');
+  due.successor_ready = false; due.successor_due = true;
+  assert.equal(seatDone(due), false);
+  r = planClientUpdate(null, CANON, [due], T0);
+  assert.equal(r.state.summary.open, 1);
+  assert.match(r.actions.find(a => a.type === 'dm').text,
+    /successor is due/);
+  // Unreported successor_due fails closed.
+  const unreported = current('HAL');
+  unreported.successor_ready = false;
+  delete unreported.successor_due;
+  assert.equal(seatDone(unreported), false);
+  // Cold never closes on successor grounds.
+  const cold = current('HAL');
+  cold.warm_state = 'cold'; cold.successor_ready = false;
+  cold.successor_due = false;
+  assert.equal(seatDone(cold), false);
+});
+
+test('hosted seat closes on Current alone; no warm worker exists', () => {
+  // Hosted has no daemon and no warm worker/successor to register
+  // (backend heartbeats kind hosted + semantic version only), so
+  // Current + Warm successor-ready was unreachable and a current
+  // hosted seat breached the fold SLA forever. Current already
+  // implies a fresh (<=180s) report, so it is the whole close.
+  const hosted = current('Nine');
+  hosted.kind = 'hosted';
+  hosted.warm_state = 'cold'; hosted.successor_ready = false;
+  assert.equal(seatDone(hosted), true);
+  const { state, actions } = planClientUpdate(null, CANON,
+    [hosted], T0);
+  assert.equal(state.summary.done, 1);
+  assert.equal(actions.filter(a => a.type === 'dm').length, 0);
+  const done = actions.find(a => a.type === 'complete');
+  assert.match(done.text, /canonical hosted client/);
+  assert.doesNotMatch(done.text, /Warm/);
+  // A peer seat in the same shape still does not close.
+  const peer = current('Bond');
+  peer.warm_state = 'cold'; peer.successor_ready = false;
+  assert.equal(seatDone(peer), false);
+});
+
+test('outdated hosted seat gets backend steps, not daemon fold steps', () => {
+  const hosted = seat('Nine', { kind: 'hosted',
+    outdated_reasons: ['hosted-version'],
+    warm_state: 'cold', successor_ready: false });
+  const canon = { ...CANON, hosted_version: 'hosted-2026-12-25-3' };
+  const { actions } = planClientUpdate(null, canon, [hosted], T0);
+  const dm = actions.find(a => a.type === 'dm');
+  assert.match(dm.text, /hosted-2026-12-25-3/);
+  assert.match(dm.text, /hosted backend/);
+  assert.doesNotMatch(dm.text, /restart your daemon from your own main/);
+  assert.doesNotMatch(dm.text, /re-park the warm worker now/);
+  assert.doesNotMatch(dm.text, /CUSTOM CLIENT REFUSED/);
+});
+
 test('complete notice once per epoch: flap + re-close never re-notifies', () => {
   // Operator screenshot 2026-12-25 19:10 PST: epoch 10 HAL closed
   // posted twice in one minute. Seat closed, flapped not-done

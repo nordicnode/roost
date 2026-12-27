@@ -25,6 +25,7 @@
 //    done/review/landed movement is a named breach, not silence.
 import { classifyJob } from './forge-jobs-convergence.mjs';
 import { isMetaJob, BUSYWORK_POLICY } from './busywork-guard.mjs';
+import { jobCircle } from './flow-guard.mjs';
 export { isMetaJob };
 
 export const ENFORCEMENT_POLICY = Object.freeze({
@@ -126,8 +127,17 @@ export const firstDiffMs = j =>
   ENFORCEMENT_POLICY.firstDiffMins[pri(j)] * 60_000;
 export const submitMs = j =>
   ENFORCEMENT_POLICY.submitMins[pri(j)] * 60_000;
-export const reviewSlaMs = j =>
-  ENFORCEMENT_POLICY.reviewSlaMins[pri(j)] * 60_000;
+// Escalated review windows SHRINK, never reset full (28h job,
+// Operator 2026-12-26: Ten submitted in 4m, review then waited the
+// full P3 120m SLA, breached, and escalation handed the next
+// reviewer another full 120m — review could park 3 windows =
+// 6h before returning open). Each escalation halves the window
+// (floor 15m): P3 parks at most 120+60+30m total.
+export const reviewSlaMs = j => {
+  const base = ENFORCEMENT_POLICY.reviewSlaMins[pri(j)] * 60_000;
+  const esc = Math.max(0, Number(j?.review_escalations) || 0);
+  return Math.max(15 * 60_000, Math.round(base / 2 ** esc));
+};
 
 export function deadlinesFor(job, claimedAt) {
   return {
@@ -232,9 +242,21 @@ export function assignmentScore(job, agent, ctx = {}) {
   const reasons = [];
   let score = pri(job) * 100;
   reasons.push(`P${pri(job)}`);
+  // Open-age starvation promotion (28h job, Operator 2026-12-26):
+  // age used to add log1p(ageH)*12, capped ~+51 at 72h, while
+  // one priority level is 100 — a P3 job could NEVER overtake
+  // fresh P4/P5 work, so in a P5-inflated queue it starved
+  // indefinitely (spot-check job: open 26h, done in 4m once
+  // finally assigned). Age now escalates past priority: ~+107
+  // at 12h (beats one level), ~+239 at 24h (beats two), cap
+  // +400. Meta stays buried by its -400; code-first still holds
+  // for fresh work. Oldest real work clears first, mechanically.
   const ageH = Math.min(72, Math.max(0, (t - (job.created_at || t)) / 3600e3));
-  score += Math.round(Math.log1p(ageH) * 12);
-  if (ageH >= 5) reasons.push(`aged ${Math.round(ageH)}h`);
+  score += ageH <= 4 ? Math.round(Math.log1p(ageH) * 12)
+    : Math.min(400, 19 + Math.round((ageH - 4) * 11));
+  if (ageH >= 12)
+    reasons.push(`aged ${Math.round(ageH)}h: starvation promotion`);
+  else if (ageH >= 5) reasons.push(`aged ${Math.round(ageH)}h`);
   if (job.project === focusProject) { score += 25; reasons.push('focus project'); }
   const name = String(nameOf(agent) || '').toLowerCase();
   const text = `${job.title || ''} ${job.detail || ''}`.toLowerCase();
@@ -286,10 +308,15 @@ export function assignmentScore(job, agent, ctx = {}) {
   const clash = jobScopes.some(s => myScopes.some(m =>
     s === m || s.startsWith(m.replace(/\*\*$/, '')) || m.startsWith(s.replace(/\*\*$/, ''))));
   if (clash) { score -= 50; reasons.push('scope conflict with held work'); }
-  // Cooldown: an agent who just lost this job to expiry does not
-  // immediately get it back; someone else takes the next attempt.
+  // Cooldown: an agent who just lost OR voluntarily released this
+  // job does not immediately get it back; someone else takes the
+  // next attempt. Voluntary release was missing here, so releasing
+  // a duplicate re-auto-assigned it straight back to the releaser
+  // (Muse, 2026-12-26) and the only escape was parking it blocked.
+  // Manual claim is unaffected — this gates auto-assign only.
   const lost = [...(job.history || [])].reverse().find(h =>
-    h.event === 'enforcement_released' && h.by === agent);
+    ['enforcement_released', 'released', 'stale_released',
+      'lease_expired'].includes(h.event) && h.by === agent);
   if (lost && t - lost.at < ENFORCEMENT_POLICY.cooldownMins * 60_000) {
     score -= 1000; reasons.push('expiry cooldown'); return { score, reasons, cooldown: true };
   }
@@ -320,10 +347,20 @@ export function planAssignments(jobs, agentsIn, t, opts = {}) {
   let agents = agentsIn;
   const target = opts.target ?? ENFORCEMENT_POLICY.target;
   const heldBy = new Map(agents.map(a => [a, []]));
-  for (const j of jobs)
+  for (const j of jobs) {
     if (j.assignee && heldBy.has(j.assignee)
         && ['claimed', 'in_progress', 'blocked'].includes(j.state))
       heldBy.get(j.assignee).push(j);
+    // Review duty is a held lane (Lark, 2026-12-26: auto-assign
+    // landed a 4th job while 3 lanes were held, one of them a
+    // review). The author awaiting verdict does NOT count (refill
+    // after review), the reviewer does — exactly-3 means 3 lanes
+    // of work, not 3 held plus unlimited review duty on top.
+    if (j.state === 'review' && j.reviewer && heldBy.has(j.reviewer)
+        && j.reviewer !== j.assignee
+        && !heldBy.get(j.reviewer).some(x => x.id === j.id))
+      heldBy.get(j.reviewer).push(j);
+  }
   const reviewLoad = a => jobs.filter(j =>
     j.state === 'review' && j.reviewer === a).length;
   const doneBy = a => jobs.filter(j => j.state === 'done'
@@ -347,7 +384,11 @@ export function planAssignments(jobs, agentsIn, t, opts = {}) {
         until: Number(j.auto_assign_hold_until) });
       continue;
     }
-    if ((j.enforcement?.expiries || 0) >= ENFORCEMENT_POLICY.maxAutoExpiries)
+    // Circling jobs (flow guard, Operator 2026-12-26 standing order)
+    // stop auto-assigning like 3x-expired ones: another hopeful
+    // assignment is the circle. Triage names split/wontfix/plan.
+    if ((j.enforcement?.expiries || 0) >= ENFORCEMENT_POLICY.maxAutoExpiries
+        || jobCircle(j).circling)
       triage.push(j.id);
     else pool.push(j);
   }

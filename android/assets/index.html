@@ -20,7 +20,12 @@ button.primary{background:var(--accent);color:#111;font-weight:600;border:none}
 .chip.on{background:var(--accent);color:#111;font-weight:600}
 main{flex:1;overflow-y:auto;padding:10px 14px;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;overflow-anchor:none}
 .msg{margin:2px -6px;padding:3px 56px 3px 6px;border-radius:8px;position:relative;
-touch-action:pan-y;content-visibility:auto;contain-intrinsic-size:auto 72px;
+touch-action:pan-y;/* No content-visibility (0.4.28): every poll rebuilds
+the list, so skipped messages fell back to the 72px intrinsic
+estimate and scrollHeight/anchor maths used fake heights that
+resolved to real heights a frame later -- the chat jumped to a
+different place on every new message. The 80-message window
+bounds layout cost without estimated heights. */
 -webkit-touch-callout:none;-webkit-user-select:none;user-select:none}
 .msg.armed{background:rgba(88,101,242,.28)}
 .msg.first{margin-top:14px}
@@ -347,7 +352,7 @@ text-transform:uppercase;letter-spacing:.04em}
 </section>
 
 <div id="app" class="hidden" style="display:flex;flex-direction:column;height:100dvh">
-  <header><b>Roost <span class="ver" id="app-ver">0.4.27</span></b><span class="sub" id="status">connecting…</span>
+  <header><b>Roost <span class="ver" id="app-ver">0.4.28</span></b><span class="sub" id="status">connecting…</span>
     <button id="logout">Log out</button></header>
   <div id="banner"></div>
   <div id="chips"></div>
@@ -941,7 +946,7 @@ function isOnline(id) {
 // Exact running build (Operator 2026-12-25 13:53 PST): one version
 // constant for header + presence, compared with canonical
 // android_version so the People list can flag an outdated phone.
-const ANDROID_VERSION = '0.4.27';
+const ANDROID_VERSION = '0.4.28';
 const ANDROID_STARTED_AT = Date.now();
 function androidClientInfo() {
   return { kind: 'android', version: ANDROID_VERSION,
@@ -3420,6 +3425,7 @@ function render() {
   // Composer draft is per conversation: stash the old one, load the
   // new one, so text typed in #chat can never be sent to a DM.
   const ck = convKey(), ta = $('text');
+  const prevConvKey = lastConvKey;
   if (lastConvKey !== null && ck !== lastConvKey && ta) {
     if (ta.value) composerDrafts[lastConvKey] = ta.value.slice(0, 4000);
     else delete composerDrafts[lastConvKey];
@@ -3438,8 +3444,9 @@ function render() {
     // must not skip the rebuild on return (stale other-tab DOM).
     lastResearchHtml = '';
   }
+  const sameView = !switchedTab && prevConvKey === ck;
   renderedTab = tab;
-  const anchorBefore = scrollAnchorOf(main);
+  const anchorBefore = sameView ? scrollAnchorOf(main) : null;
   const keepScroll = main.scrollTop;
   const wasNearBottom =
     main.scrollHeight - main.scrollTop - main.clientHeight < 80;
@@ -3956,18 +3963,38 @@ function render() {
       && (forceScroll || wasNearBottom)) {
     main.scrollTop = main.scrollHeight;
     stickBottom = true; newBelowCount = 0;
+    if (convList) {
+      // Late layout can grow the list after the synchronous pin;
+      // re-pin for two frames while the user has not scrolled
+      // away (scrollTop identity: programmatic scroll events
+      // update lastScrollAt, so timestamps cannot guard this).
+      let pinnedAt = main.scrollTop;
+      const repin = () => {
+        if (Math.abs(main.scrollTop - pinnedAt) > 2) return;
+        main.scrollTop = main.scrollHeight;
+        pinnedAt = main.scrollTop;
+      };
+      requestAnimationFrame(() => { repin();
+        requestAnimationFrame(repin); });
+    }
   } else if (!forceScroll) {
     if (!alignScrollAnchor(main, anchorBefore))
       main.scrollTop = keepScroll;
     else if (convList && !wasNearBottom) {
-      // Late layout (image hydrate / content-visibility sizing)
-      // can move the anchor after the synchronous align; correct
-      // once next frame unless the user scrolled in between.
-      const scrollAt = lastScrollAt;
-      requestAnimationFrame(() => {
-        if (lastScrollAt === scrollAt && !stickBottom)
-          alignScrollAnchor(main, anchorBefore);
-      });
+      // Late layout (image hydrate / font swap) can move the
+      // anchor after the synchronous align; correct for two
+      // frames unless the user scrolled in between. Guard on
+      // scrollTop identity, not lastScrollAt: the align itself
+      // fires a scroll event that bumps lastScrollAt and used
+      // to cancel this correction (0.4.28 jump root).
+      let alignedAt = main.scrollTop;
+      const realign = () => {
+        if (Math.abs(main.scrollTop - alignedAt) > 2) return;
+        if (alignScrollAnchor(main, anchorBefore))
+          alignedAt = main.scrollTop;
+      };
+      requestAnimationFrame(() => { realign();
+        requestAnimationFrame(realign); });
     }
     if (arrived && convList) newBelowCount += arrived;
   }

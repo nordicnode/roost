@@ -59,6 +59,32 @@ export function warmState(raw, now = Date.now()) {
     successor_due: successorDue, info };
 }
 
+// Respawn plan (Operator, 2026-12-26: both workers respawn if a VM
+// dies). VM death kills daemon + both workers + successors; the
+// registry files survive. This pure planner is the mechanical
+// re-park trigger heartbeat/main consume: cold role -> spawn
+// next_generation now; warm + successor_due -> spawn successor.
+// Spawning a model worker stays main's runtime tool; detecting
+// and naming exactly what to spawn is mechanical, never judgment.
+export function warmRespawnPlan(chatRaw, opsRaw, now = Date.now()) {
+  const role = raw => {
+    const w = warmState(raw, now);
+    const generation = w.info?.generation ?? null;
+    return { state: w.state, reason: w.reason,
+      successor_due: w.successor_due, generation,
+      next_generation: (generation || 0) + 1,
+      action: w.state === 'cold' ? 'repark'
+        : w.successor_due ? 'spawn-successor' : 'none' };
+  };
+  const chat = role(chatRaw), ops = role(opsRaw);
+  const pick = a => ['chat', 'ops'].filter(r =>
+    (r === 'chat' ? chat : ops).action === a);
+  const repark_needed = pick('repark');
+  const successor_needed = pick('spawn-successor');
+  return { ok: !repark_needed.length && !successor_needed.length,
+    chat, ops, repark_needed, successor_needed };
+}
+
 // Wake-line stamp: who is expected to answer this wake. Warm =
 // parked worker sole responder; hook/heartbeat/main must not also
 // answer. Cold = fallback worker answers ITSELF first (never
@@ -358,6 +384,45 @@ export function publishAnswerGuard(pending, candidate, now = Date.now()) {
   }
   return { allowed: true };
 }
+// Observe-coalescing (reply-latency root, 2026-12-26): warm-wait
+// used to return on ANY new wake line, so every observe/system
+// notice (69% of HAL wake lines in the measured hour: 51 system +
+// 37 observe vs 40 reply) broke the wait and cost the single-
+// threaded warm worker a full model turn to decide silence, then
+// another to re-wait. Addressed replies queued behind those turns
+// (relay ledger: seen/typing <1s, publish median 10-85s by seat).
+// Now only actionable lines break the wait immediately; observe/
+// system lines coalesce up to WARM_OBSERVE_COALESCE_MS (or 20
+// lines), ride along capped at the last WARM_OBSERVE_KEEP with
+// counts, and duplicates by msg_id collapse. Nothing is lost:
+// the wake file keeps every line, cursor/ack semantics unchanged,
+// --all-lines restores the old return-on-anything behaviour.
+export const WARM_OBSERVE_COALESCE_MS = 60_000;
+export const WARM_OBSERVE_KEEP = 2;
+export const WARM_OBSERVE_FLUSH_COUNT = 20;
+export function wakeLineActionable(w) {
+  return !w || typeof w !== 'object' || !w.msg_id
+    || w.wake_action !== 'observe' || !!w.research_launch;
+}
+export function coalesceWakeBatch(parsed, role = 'all') {
+  const seen = new Set(); const actionable = []; const observe = [];
+  let deduped = 0, otherRole = 0;
+  for (const w of Array.isArray(parsed) ? parsed : []) {
+    const id = w && typeof w === 'object' ? w.msg_id : null;
+    if (id) { if (seen.has(id)) { deduped++; continue; } seen.add(id); }
+    if (role !== 'all' && wakeRoute(w) !== role) { otherRole++; continue; }
+    (wakeLineActionable(w) ? actionable : observe).push(w);
+  }
+  const kept = observe.filter(w => w.research_launch);
+  const rest = observe.filter(w => !w.research_launch);
+  const tail = rest.slice(-WARM_OBSERVE_KEEP);
+  return { lines: [...actionable, ...kept, ...tail],
+    actionable_count: actionable.length,
+    observed_count: observe.length,
+    system_count: observe.filter(w => w.from === 'system').length,
+    dropped_observe: rest.length - tail.length,
+    deduped_count: deduped, other_role_count: otherRole };
+}
 // Lean wake projection for warm-wait return (wave2 compose): the
 // wake FILE keeps the full line (doctor/dedupe/other consumers),
 // but the model only needs the operative fields. A Operator
@@ -551,4 +616,83 @@ export function mergeSeenQueue(existing, incoming, cap = 500) {
     seen.add(id); out.push(m);
   }
   return cap > 0 ? out.slice(-cap) : out;
+}
+
+// --- Two warm workers (Operator, 2026-12-26: "two warm workers. One
+// Discord messages only, other job stuff + handoff to main").
+// Mechanical routing, no model judgment: PEOPLE go to the chat
+// worker (reply naturally; a task in a person's message is handed
+// to main in the same warm-turn), SYSTEM/job notices go to the ops
+// worker (triage into task-handoffs for main; it never posts and
+// never does the job). Observe chatter between other people routes
+// to neither: counts only, last 2 ride along for context. Each
+// worker has its own cursor + registry/lease, so neither queues
+// behind the other and neither context fills with the other's
+// traffic. Chat is the presence-primary registration.
+export const WARM_ROLES = ['chat', 'ops'];
+const OPS_TEXT = /\b(job|forge|review|deadline|overdue|escalat\w*|board|occupancy|claim|blocked|stale|breach|epoch|client update|warm|cold|successor|handoff|task-handoff)\b/i;
+export function wakeRoute(w) {
+  if (!w || typeof w !== 'object' || !w.msg_id) return 'ops';
+  if (w.from === 'system') return 'ops';
+  if (w.wake_action === 'observe')
+    return OPS_TEXT.test(String(w.text ?? '')) ? 'ops' : 'none';
+  return 'chat';
+}
+export function wakeBreaksWait(w, role = 'all') {
+  if (role === 'all') return wakeLineActionable(w);
+  if (wakeRoute(w) !== role) return false;
+  // Ops system notices are its actionable work even when the
+  // daemon stamped them observe (they need triage/handoff).
+  return role === 'ops' ? true : wakeLineActionable(w);
+}
+// warm-turn payload: the ONLY actions a warm worker may take, in
+// ONE exec that also re-waits — reply + handoff + next wait is one
+// model turn, not three. Schema is the mechanical role guard:
+// unknown keys / work verbs are refused before anything publishes.
+// chat items: {id,text,handoff?,acceptance?,claim_key?} reply,
+//   {channel|to,text,handoff?} proactive send, {relayed:id},
+//   {silent:id}. ops items: {handoff,msg_id?,channel?,from?,
+//   acceptance?}, {silent:id} — ops never posts (no id/text reply).
+export function validateWarmTurn(items, role = 'chat') {
+  if (!Array.isArray(items) || items.length > 20)
+    return { ok: false, error: 'warm-turn needs a JSON array of <=20 items' };
+  const allowed = role === 'ops'
+    ? new Set(['handoff', 'acceptance', 'msg_id', 'channel', 'from', 'silent'])
+    : new Set(['id', 'text', 'handoff', 'acceptance', 'claim_key',
+        'channel', 'to', 'relayed', 'silent']);
+  for (const it of items) {
+    if (!it || typeof it !== 'object' || Array.isArray(it))
+      return { ok: false, error: 'warm-turn item must be an object' };
+    for (const k of Object.keys(it))
+      if (!allowed.has(k)) return { ok: false,
+        error: `warm-turn ${role} item key "${k}" refused: warm workers only message + hand off to main` };
+    if (role === 'ops' && !(it.handoff || it.silent))
+      return { ok: false, error: 'ops warm-turn item needs handoff or silent' };
+    if (role === 'chat' && it.id && !it.text && !it.silent)
+      return { ok: false, error: 'chat reply item needs text (or silent)' };
+    if (role === 'chat' && (it.channel || it.to) && !it.text)
+      return { ok: false, error: 'chat send item needs text' };
+  }
+  return { ok: true, items };
+}
+// CLI role guard: a warm worker execs with ROOST_WARM_ROLE=chat|ops;
+// work/job/forge/main verbs are then refused mechanically. (The
+// warm-turn schema above binds even without the env; the env guard
+// covers the rest of the CLI surface.)
+export function warmRoleVerbRefusal(role, verb, args = []) {
+  if (!WARM_ROLES.includes(role)) return null;
+  const ok = ['warm-turn', 'warm-wait', 'warm-register', 'warm-state',
+    'typing', 'usage', 'help', '--help'];
+  if (ok.includes(verb)) return null;
+  if (role === 'chat' && ['reply', 'send', 'claim', 'release',
+      'task-handoff', 'task-handoff-relayed'].includes(verb)) {
+    if (verb === 'claim' && /^slice-/.test(String(args[0] ?? '')))
+      return 'warm chat worker must not claim work slices: reply + hand off to main (warm-turn)';
+    return null;
+  }
+  if (role === 'ops' && verb === 'task-handoff') return null;
+  return `warm ${role} worker must not run "${verb}": `
+    + (role === 'chat'
+      ? 'messages + handoff to main only (warm-turn)'
+      : 'job triage + handoff to main only, never post or do the job (warm-turn)');
 }

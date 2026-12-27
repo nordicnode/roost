@@ -171,3 +171,57 @@ test('parseWarmWaitArgs strict: gen0/dup/fractional refused, normal parses (peer
     assert.ok(ok.bound_at > Date.now());
   }
 });
+
+test('observe/system lines coalesce inside warm-wait, no model turn', async () => {
+  const { coalesceWakeBatch, wakeLineActionable } =
+    await import('../src/warm-responder.mjs');
+  assert.equal(wakeLineActionable({ msg_id: 'x', wake_action: 'observe' }), false);
+  assert.equal(wakeLineActionable({ msg_id: 'x', wake_action: 'reply' }), true);
+  assert.equal(wakeLineActionable({ msg_id: 'x', wake_action: 'observe', research_launch: {} }), true);
+  const batch = coalesceWakeBatch([
+    ...Array.from({ length: 9 }, (_, i) => ({ msg_id: `o${i}`, from: 'system', wake_action: 'observe' })),
+    { msg_id: 'o8', from: 'system', wake_action: 'observe' }, // dup
+    { msg_id: 'r1', wake_action: 'reply' }]);
+  assert.equal(batch.lines[0].msg_id, 'r1'); // actionable first
+  assert.equal(batch.observed_count, 9);
+  assert.equal(batch.dropped_observe, 7); // keep last 2
+  assert.equal(batch.deduped_count, 1);
+
+  // Live peer CLI: observe-only append must NOT return early;
+  // a following reply line returns at once with counts attached.
+  const dir = mkdtempSync(join(tmpdir(), 'warm-coalesce-'));
+  writeFileSync(join(dir, 'wake.jsonl'), '');
+  const child = spawn(process.execPath,
+    [PEER, 'warm-wait', '--after-line', '0', '--timeout-ms', '15000',
+      '--coalesce-ms', '60000'],
+    { env: peerEnv(dir) });
+  let out = ''; child.stdout.on('data', d => { out += d; });
+  await sleep(600);
+  appendFileSync(join(dir, 'wake.jsonl'),
+    JSON.stringify({ msg_id: 's1', from: 'system', wake_action: 'observe', text: 'job notice' }) + '\n');
+  await sleep(900);
+  assert.equal(out, '', 'observe-only line broke the wait');
+  const t0 = Date.now();
+  appendFileSync(join(dir, 'wake.jsonl'),
+    JSON.stringify({ msg_id: 'r9', wake_action: 'reply', claim_free: true, text: 'ping' }) + '\n');
+  const code = await new Promise(r => child.on('close', r));
+  assert.equal(code, 0);
+  assert.ok(Date.now() - t0 < 3000, 'actionable line was delayed');
+  const r = JSON.parse(out.trim().split('\n').at(-1));
+  assert.equal(r.lines[0].msg_id, 'r9');
+  assert.equal(r.observed_count, 1);
+  assert.equal(r.system_count, 1);
+  assert.equal(r.cursor, 2);
+});
+
+test('observe-only batch flushes at coalesce window, not lost', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'warm-coalesce-'));
+  writeFileSync(join(dir, 'wake.jsonl'),
+    JSON.stringify({ msg_id: 's1', from: 'system', wake_action: 'observe', text: 'notice' }) + '\n');
+  const t0 = Date.now();
+  const r = runPeer(dir, ['warm-wait', '--after-line', '0',
+    '--timeout-ms', '15000', '--coalesce-ms', '800']);
+  assert.equal(r.json.timed_out, false);
+  assert.equal(r.json.lines.length, 1);
+  assert.ok(Date.now() - t0 >= 700, 'flushed before coalesce window');
+});

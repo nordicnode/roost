@@ -52,7 +52,7 @@ rm -rf "$WORK/classes" && mkdir -p "$WORK/classes"
 "$BT/aapt2" link -o "$WORK/unsigned.apk" -I "$PLATFORM" \
   --manifest AndroidManifest.xml -A assets \
   --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 31 --version-name 0.4.27 "$WORK/res.zip"
+  --version-code 32 --version-name 0.4.28 "$WORK/res.zip"
 cd "$WORK" && zip -q unsigned.apk classes.dex && cd ..
 "$BT/zipalign" -f 4 "$WORK/unsigned.apk" "$WORK/aligned.apk"
 "$BT/apksigner" sign --ks "$KEYSTORE" \

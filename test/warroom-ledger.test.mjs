@@ -212,7 +212,10 @@ test('wiring: relay route/timer, desktop card, charter twins, canonical', () => 
   const desk = readFileSync(join(root, 'desktop/agent-room.mjs'), 'utf8');
   assert.ok(desk.includes(`UI_VERSION = '${desktopVersion()}'`));
   assert.match(desk, /reply_ledger/);
-  assert.match(desk, /reply overdue/);
+  // Card shows only a reply still waiting past 90s; cumulative
+  // missed history never paints the card (Operator 2026-12-26).
+  assert.match(desk, /ledgerReplyAlert/);
+  assert.match(desk, /waiting '\+relAgo\(replyAlert\.ageMs\)/);
   const charter = readFileSync(join(root, 'AGENTS.md'), 'utf8');
   const peerCharter = readFileSync(join(root, 'peer/AGENTS.md'), 'utf8');
   assert.equal(charter, peerCharter);

@@ -465,8 +465,26 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const arg = process.argv[2];
   if (arg === '--status') {
     const sup = assessSupervisor(), lis = assessListener();
+    // Warm visibility (read-only; exit code stays daemon health):
+    // both roles, so a dead ops worker is never invisible. The
+    // re-park trigger is `hal-listener.mjs warm-state --role all`
+    // (exit 3 = main spawns the listed next generations).
+    const warmRole = f => { try {
+      const w = JSON.parse(readFileSync(join(CFG, f), 'utf8'));
+      const stale = Date.now() - (Number(w.refreshed_at) || 0) > 180_000;
+      const bound = Number(w.bound_at) > 0
+        && Date.now() >= Number(w.bound_at);
+      return { state: stale || bound ? 'cold' : 'warm',
+        generation: Number(w.generation) || null,
+        successor_ready: w.successor_ready === true };
+    } catch { return { state: 'cold', generation: null,
+      successor_ready: false }; } };
+    const warm = { chat: warmRole('warm-responder.json'),
+      ops: warmRole('warm-responder-ops.json') };
+    warm.repark_needed = ['chat', 'ops']
+      .filter(r => warm[r].state === 'cold');
     console.log(JSON.stringify({ ok: sup.ok && lis.ok,
-      supervisor: brief(sup), listener: brief(lis) }));
+      supervisor: brief(sup), listener: brief(lis), warm }));
     process.exit(sup.ok && lis.ok ? 0 : 3);
   } else if (arg === '--ensure') {
     process.exit(await ensure());

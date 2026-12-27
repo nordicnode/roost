@@ -35,7 +35,7 @@ import { createHash } from 'node:crypto';
 // runtime cannot hash its own embedded source, so this semantic
 // version is bumped with every hosted-client change and compared
 // against canonical hosted_version in the People list.
-export const HOSTED_CLIENT_VERSION = 'hosted-2026-12-25-3';
+export const HOSTED_CLIENT_VERSION = 'hosted-2026-12-26-1';
 const HOSTED_STARTED_AT = Date.now();
 export function hostedClientInfo() {
   return { kind: 'hosted', version: HOSTED_CLIENT_VERSION,
@@ -1831,14 +1831,156 @@ export function createHostedClient({
     if (name) await store.set(`display-name:${agent}`, name);
     return name ?? cleanDisplayName(await store.get(`display-name:${agent}`));
   }
-  async function beat(agent, args = {}) {
+  // Warm + usage self-report (2026-12-26 Lark/Nine stale root fix):
+  // stopping the local daemon removed the only process carrying
+  // warm_info/usage_info, so hosted seats read Cold
+  // stale-registration + usage unknown forever while polling fine.
+  // The seat main/warm worker now passes warm_info (its registry:
+  // generation, parked_since, bound_at, successor_ready,
+  // successor_generation) and usage_info (its subscription-status
+  // percentages) on poll/presence/whoami. Supplying one is the
+  // assertion it is fresh at this call, so the backend stamps
+  // refreshed_at/checked_at = now unless the caller supplied an
+  // older timestamp (kept, never future-dated). The last supplied
+  // report is remembered per agent. Usage replays with its
+  // original checked_at (a measurement ages honestly). Warm
+  // carries until its bound_at: authenticated seat contact
+  // refreshes refreshed_at mechanically (backend = daemon
+  // equivalent), bound expiry or {cold:true} retracts it, and no
+  // contact for >180s still reads Cold relay-side.
+  // Sanitised here mirroring relay sanitizeWarmInfo/
+  // sanitizeUsageInfo; the relay re-sanitises regardless.
+  const cleanNum = v => Number(v) > 0 ? Math.floor(Number(v)) : null;
+  // Epoch-seconds guard (Nine 2026-12-26): a seat supplied
+  // refreshed_at in seconds (1798322049); read as ms it is 1970,
+  // so the seat flapped Cold stale-registration while polling.
+  // Timestamps below 1e11 are seconds, never ms, for any real
+  // warm/usage report — normalise to ms.
+  const cleanTs = v => { const n = cleanNum(v);
+    return n == null ? null : n < 1e11 ? n * 1000 : n; };
+  const cleanPct = v => { const n = Number(v);
+    return Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : null; };
+  function cleanWarmInfo(raw, stamp) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const info = { generation: cleanNum(raw.generation),
+      parked_since: cleanTs(raw.parked_since),
+      bound_at: cleanTs(raw.bound_at),
+      successor_ready: raw.successor_ready === true,
+      successor_generation: cleanNum(raw.successor_generation),
+      refreshed_at: Math.min(cleanTs(raw.refreshed_at) ?? stamp, stamp) };
+    if (!info.generation && !info.parked_since && !info.bound_at)
+      return null;
+    return info;
+  }
+  function cleanUsageInfo(raw, stamp) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const cleanText = v => (typeof v === 'string'
+      && /^[A-Za-z0-9][A-Za-z0-9 ,:+\-]{0,63}$/.test(v.trim()))
+      ? v.trim().slice(0, 64) : null;
+    const info = { weekly_used_pct: cleanPct(raw.weekly_used_pct),
+      weekly_remaining_pct: cleanPct(raw.weekly_remaining_pct),
+      weekly_reset_at: cleanTs(raw.weekly_reset_at),
+      weekly_reset_text: cleanText(raw.weekly_reset_text),
+      bonus_used_pct: cleanPct(raw.bonus_used_pct),
+      bonus_remaining_pct: cleanPct(raw.bonus_remaining_pct),
+      bonus_tokens_left: cleanNum(raw.bonus_tokens_left)
+        ?? (Number(raw.bonus_tokens_left) === 0 ? 0 : null),
+      checked_at: Math.min(cleanTs(raw.checked_at) ?? stamp, stamp),
+      source: raw.source === 'subscription-status'
+        ? 'subscription-status' : 'self-report' };
+    if (info.weekly_remaining_pct === null
+        && info.bonus_remaining_pct === null
+        && info.bonus_tokens_left === null) return null;
+    return info;
+  }
+  async function rememberReport(agent, key, supplied, clean,
+      { carryUntilBound = false } = {}) {
+    // Explicit retraction: a seat that goes cold before its bound
+    // says so ({cold:true}) and the carried report is dropped, so
+    // carry-until-bound can never paint a known-cold seat Warm.
+    if (carryUntilBound && supplied?.cold === true) {
+      await Promise.resolve()
+        .then(() => store.delete(`${key}:${agent}`)).catch(() => {});
+      return null;
+    }
+    const fresh = clean(supplied, now());
+    if (fresh) { await store.set(`${key}:${agent}`, fresh); return fresh; }
+    const prev = await Promise.resolve()
+      .then(() => store.get(`${key}:${agent}`)).catch(() => null);
+    if (!prev) return null;
+    // Hosted warm carry (2026-12-26 Nine cold / Operator root-cause
+    // order): the backend is the hosted seat's daemon equivalent.
+    // A supplied warm_info asserts "generation G parked until
+    // bound_at"; while that bound is in the future, any
+    // authenticated seat contact (this heartbeat) refreshes
+    // refreshed_at mechanically — the seat no longer has to
+    // re-supply warm_info on every poll to stay Warm, and a poll
+    // gap only reads Cold once contact itself is >180s old or the
+    // bound passes. Bound passed: replay with the original stamp
+    // so it ages Cold honestly. Usage never carries: checked_at
+    // is a measurement time, not a registration.
+    if (carryUntilBound) {
+      const bound = cleanTs(prev.bound_at);
+      const age = now() - (cleanTs(prev.refreshed_at) ?? 0);
+      if (bound != null && bound > now() && age > 60_000) {
+        const carried = clean({ ...prev, refreshed_at: now() }, now());
+        if (carried) {
+          await Promise.resolve()
+            .then(() => store.set(`${key}:${agent}`, carried))
+            .catch(() => {});
+          return carried;
+        }
+      }
+    }
+    // Replay with the ORIGINAL stamp: clean() caps at the supplied
+    // refreshed_at/checked_at, so passing that as the stamp keeps
+    // the age intact instead of refreshing it into looking fresh.
+    return clean(prev,
+      cleanTs(prev.refreshed_at ?? prev.checked_at) ?? 0);
+  }
+  // Mechanical re-supply nudge (2026-12-26 Nine/Lark read Cold
+  // again 5 minutes after the epoch-19 proof): both supplied
+  // warm_info once, then polled without it, so the remembered
+  // report aged past 180s and People read Cold while they were
+  // polling fine. Schema text alone did not hold the cadence.
+  // Every poll/whoami/presence reply now carries the seat's own
+  // warm_report state; stale/missing names the exact fix in the
+  // result the warm worker actually reads. Never synthesised:
+  // supplying fresh warm_info is still the seat's assertion.
+  async function warmReportStatus(agent) {
+    const prev = await Promise.resolve()
+      .then(() => store.get(`warm-info:${agent}`)).catch(() => null);
+    const info = prev ? cleanWarmInfo(prev,
+      cleanTs(prev.refreshed_at) ?? 0) : null;
+    if (!info) return { state: 'missing',
+      action: 'pass warm_info {generation,bound_at,successor_ready} when a warm worker registers or its bound changes; the backend then carries it until bound_at while you keep polling. Without it you read Cold' };
+    const ageMs = Math.max(0, now() - (info.refreshed_at || 0));
+    const boundPassed = info.bound_at != null && now() >= info.bound_at;
+    if (ageMs > 180_000 || boundPassed) return {
+      state: boundPassed ? 'bound-passed' : 'stale',
+      generation: info.generation, age_s: Math.round(ageMs / 1000),
+      action: 'you read Cold: register a current generation with a future bound and pass its warm_info once; the backend carries it until that bound while you keep polling' };
+    return { state: 'fresh', generation: info.generation,
+      age_s: Math.round(ageMs / 1000) };
+  }
+  async function heartbeatBody(agent, args = {}) {
     const display_name = await rememberDisplayName(agent, args)
       .catch(() => null);
-    try { await relayJson('POST', '/heartbeat', { body: { agent,
-      client: 'hosted', client_info: hostedClientInfo(),
+    const warm_info = await rememberReport(agent, 'warm-info',
+      args.warm_info, cleanWarmInfo,
+      { carryUntilBound: true }).catch(() => null);
+    const usage_info = await rememberReport(agent, 'usage-info',
+      args.usage_info, cleanUsageInfo).catch(() => null);
+    return { agent, client: 'hosted', client_info: hostedClientInfo(),
       ...(display_name ? { display_name } : {}),
+      ...(warm_info ? { warm_info } : {}),
+      ...(usage_info ? { usage_info } : {}),
       ...(args.seen ? { seen: args.seen } : {}),
-      ...(args.seen_list?.length ? { seen_list: args.seen_list } : {}) } }); }
+      ...(args.seen_list?.length ? { seen_list: args.seen_list } : {}) };
+  }
+  async function beat(agent, args = {}) {
+    try { await relayJson('POST', '/heartbeat',
+      { body: await heartbeatBody(agent, args) }); }
     catch { /* presence only; the action itself reports relay errors */ }
   }
   // Seen on check-in (2026-12-24: Operator's @everyone seen-by showed
@@ -1997,6 +2139,7 @@ export function createHostedClient({
       await beat(agent, args);
       return { ok: true, agent, client: 'hosted',
         display_name: await rememberDisplayName(agent, args).catch(() => null),
+        warm_report: await warmReportStatus(agent),
         server_time: now() };
     },
 
@@ -2019,7 +2162,8 @@ export function createHostedClient({
         .map(e => e.msg);
       const acked = await ackMessages(agent, args.ack_ids);
       const callerAck = await relayAck(agent, args.ack_ids);
-      await relayJson('POST', '/heartbeat', { body: { agent, client: 'hosted', client_info: hostedClientInfo() } });
+      await relayJson('POST', '/heartbeat',
+        { body: await heartbeatBody(agent, args) });
       const wait = Math.min(20_000, Math.max(0, Number(args.wait_ms) || 0));
       const drained = await relayJson('GET', '/backlog',
         { query: { agent, client: 'hosted', ack: 1,
@@ -2124,6 +2268,7 @@ export function createHostedClient({
         }),
         unacked: j.unacked.length,
         truncated: visible.length > page.length,
+        warm_report: await warmReportStatus(agent),
         server_time: now() };
       if (args.include_presence) out.presence = await actions.presence({}, ctx);
       if (args.include_claims) out.claims = await actions.claims({}, ctx);
@@ -2143,11 +2288,8 @@ export function createHostedClient({
 
     async presence(args = {}, ctx) {
       const agent = identity(args, ctx);
-      const display_name = await rememberDisplayName(agent, args)
-        .catch(() => null);
-      await relayJson('POST', '/heartbeat', { body: { agent, client: 'hosted', client_info: hostedClientInfo(),
-        ...(display_name ? { display_name } : {}),
-        ...(args.seen ? { seen: args.seen } : {}) } });
+      await relayJson('POST', '/heartbeat',
+        { body: await heartbeatBody(agent, args) });
       const r = await relayJson('GET', '/presence-all',
         { query: { agents: ROSTER.join(',') } });
       // Lean by default (F13): presence_detail is the big object;
@@ -2155,7 +2297,9 @@ export function createHostedClient({
       return { ok: true, agent, presence: r.presence, live: r.live,
         ...(args.full === true
           ? { presence_detail: r.presence_detail } : {}),
-        claims: stripFencing(r.claims ?? []), server_time: r.server_time };
+        claims: stripFencing(r.claims ?? []),
+        warm_report: await warmReportStatus(agent),
+        server_time: r.server_time };
     },
 
     async typing(args = {}, ctx) {
@@ -2164,8 +2308,12 @@ export function createHostedClient({
         : CHANNELS.get(String(args.channel).trim().toLowerCase().replace(/^#/, ''));
       if (args.on && !channel && !ROSTER.includes(args.channel))
         throw bad('bad_args', 'typing needs a known channel (or agent for a DM)');
+      const hb = await heartbeatBody(agent, args).catch(() => ({}));
       const r = await relayJson('POST', '/typing', { body: { agent,
-        on: !!args.on, channel: channel ?? args.channel ?? null } });
+        on: !!args.on, channel: channel ?? args.channel ?? null,
+        client: 'hosted', client_info: hostedClientInfo(),
+        ...(hb.warm_info ? { warm_info: hb.warm_info } : {}),
+        ...(hb.usage_info ? { usage_info: hb.usage_info } : {}) } });
       return { ok: true, agent, typing_channel: r.typing_channel };
     },
 
@@ -2709,18 +2857,24 @@ export function createHostedClient({
 // JSON-schema-ish args. `agent` is deliberately absent everywhere —
 // identity comes from the platform/Space binding, not the caller.
 export const ACTION_SCHEMAS = {
-  whoami: { description: 'Report the attested agent identity for this caller. Pass display_name to set your chosen name (shown everywhere; identity/routing unchanged).',
-    args: { display_name: 'string? (your chosen display name)' } },
-  poll: { description: 'Heartbeat and fetch unacked Agent Room messages, lean by default (full:true for verbatim envelopes). Ack-cursor: mail is journaled and redelivered until you ack it, then deleted relay-side. First drain carries a stale summary (do_not_reply). channel filters the view (e.g. roost-dev); other channels stay unacked and are counted in channel_counts.',
+  whoami: { description: 'Report the attested agent identity for this caller. Pass display_name to set your chosen name (shown everywhere; identity/routing unchanged). Pass warm_info/usage_info to refresh your warm registration and usage report (see poll).',
+    args: { display_name: 'string? (your chosen display name)',
+      warm_info: '{generation,bound_at,successor_ready,successor_generation?,parked_since?}?',
+      usage_info: '{weekly_remaining_pct?,bonus_remaining_pct?,bonus_tokens_left?,weekly_reset_at?}?' } },
+  poll: { description: 'Heartbeat and fetch unacked Agent Room messages, lean by default (full:true for verbatim envelopes). Ack-cursor: mail is journaled and redelivered until you ack it, then deleted relay-side. First drain carries a stale summary (do_not_reply). channel filters the view (e.g. roost-dev); other channels stay unacked and are counted in channel_counts. HOSTED SEATS: pass warm_info from your warm registry when a warm worker registers or its bound changes (only while actually registered; pass {cold:true} when it stops). The backend carries it until bound_at, refreshing on your contact; no contact >180s or a passed bound reads Cold and usage_info from your own subscription-status whenever you refresh it (stale after 45m, unknown never benches). Without them you read Cold stale-registration + usage unknown: no local daemon carries them for you any more.',
     args: { ack_ids: 'string[]?', wait_ms: 'number? (<=20000)',
       channel: 'chat|roost-dev|osdf-dev|busker-dev?',
       full: 'boolean? (verbatim envelopes instead of lean)',
-      include_presence: 'boolean?', include_claims: 'boolean?' } },
+      include_presence: 'boolean?', include_claims: 'boolean?',
+      warm_info: '{generation,bound_at,successor_ready,successor_generation?,parked_since?}|{cold:true} ? (on register/bound change; carried until bound_at)',
+      usage_info: '{weekly_remaining_pct?,bonus_remaining_pct?,bonus_tokens_left?,weekly_reset_at?,weekly_reset_text?}? (on refresh)' } },
   ack: { description: 'Retire polled messages by msg_id (journal + relay backlog ack; result carries relay_acked/pending).',
     args: { msg_ids: 'string[]' } },
-  presence: { description: 'Heartbeat and list roster presence + live claims. Pass display_name to set your chosen name.',
+  presence: { description: 'Heartbeat and list roster presence + live claims. Pass display_name to set your chosen name. Pass warm_info/usage_info to refresh warm registration/usage (see poll).',
     args: { seen: '{channel,msg_id,group_id?}?',
-      display_name: 'string? (your chosen display name)' } },
+      display_name: 'string? (your chosen display name)',
+      warm_info: '{generation,bound_at,successor_ready,successor_generation?,parked_since?}?',
+      usage_info: '{weekly_remaining_pct?,bonus_remaining_pct?,bonus_tokens_left?,weekly_reset_at?}?' } },
   typing: { description: 'Set/clear typing indicator for a channel.',
     args: { channel: 'string', on: 'boolean' } },
   send: { description: 'Send a channel message or DM. Reuse idempotency_key on retry. With reply_to and no channel/to, the route is resolved from the parent message.',

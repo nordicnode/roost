@@ -70,8 +70,14 @@ test('every client exports the same resolver helpers', () => {
 
 test('server: ?ids=1 is a light id-only list beyond the 500 cap', () => {
   const { api } = relayWith(bigBoard(700));
-  const heavy = api.handle('GET', '/jobs', ME, {}, { limit: '5000' });
+  // Default list still caps at 500 rows (counts/total stay board
+  // truth); an explicit limit may fetch the whole board (2026-12-26
+  // job-board counts fix), ids=1 stays the light resolver path.
+  const heavy = api.handle('GET', '/jobs', ME, {}, {});
   assert.equal(heavy.json.jobs.length, 500);
+  assert.equal(heavy.json.total, 700);
+  assert.equal(heavy.json.truncated, true);
+  assert.equal(api.handle('GET', '/jobs', ME, {}, { limit: '5000' }).json.jobs.length, 700);
   const light = api.handle('GET', '/jobs', ME, {}, { ids: '1', limit: '5000' });
   assert.equal(light.status, 200);
   assert.equal(light.json.ids.length, 700);

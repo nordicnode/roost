@@ -70,12 +70,32 @@ export function sanitizeEquivalence(raw) {
   return { epoch: raw.epoch, capabilities: caps };
 }
 
-// Seat input: {agent, name, version_state, outdated_reasons,
-// custom_client (bool), warm_state, successor_ready}.
-// Done = canonical-hash Current + warm successor-ready. No other route.
+// Seat input: {agent, name, kind, version_state, outdated_reasons,
+// custom_client (bool), warm_state, successor_ready,
+// successor_due}.
+// Done = canonical Current + Warm, with a successor ready when
+// one is DUE. Successor equivalence (2026-12-26 HAL breached
+// epoch 24 while Current + Warm): successor_ready is a transient
+// state that only becomes due 10 minutes before the warm bound
+// (relay warmView successor_due), so requiring it continuously
+// re-breached every seat at each generation transfer — the new
+// generation is Warm with a future bound and no successor yet by
+// design. Current + Warm + successor not yet due is the same
+// healthy state as Current + Warm + successor ready; only a DUE
+// successor that is not ready is a gap. Callers that do not
+// report successor_due fail closed (due assumed).
+// Hosted exception (epoch-18 Nine proof, 2026-12-26): a hosted
+// seat has no daemon and no warm worker/successor to register —
+// the Space backend heartbeats kind hosted + semantic version
+// only — so Warm was unreachable and a Current hosted seat
+// breached the fold SLA forever. Current already implies a fresh
+// (<=180s) report, so for kind hosted it is the whole close.
 export function seatDone(seat) {
-  return seat.version_state === 'current'
-    && seat.warm_state === 'warm' && seat.successor_ready === true;
+  if (seat.version_state !== 'current') return false;
+  if (seat.kind === 'hosted') return true;
+  if (seat.warm_state !== 'warm') return false;
+  return seat.successor_ready === true
+    || seat.successor_due === false;
 }
 export function seatNeedsUpdate(seat) {
   return !seatDone(seat);
@@ -103,6 +123,19 @@ function foldInstructions(seat, canonical, deadlineMs) {
       + 'fold or restart. You read Current but not Warm '
       + 'successor-ready: re-park the warm worker now; that is the '
       + 'only gap.';
+  if (seat.kind === 'hosted')
+    return `Client update required: canonical epoch ${canonical.epoch} `
+      + `expects hosted_version ${canonical.hosted_version ?? 'unknown'} `
+      + `(tree ${short(canonical.tree_sha256)}), you read `
+      + `${seat.version_state}`
+      + (seat.outdated_reasons?.length
+        ? ` (${seat.outdated_reasons.join(', ')})` : '')
+      + `. Deadline ${iso(deadlineMs)} (15m SLA). The hosted `
+      + 'backend must run canonical src/hosted-client.mjs at that '
+      + 'version and check in (poll/presence) so its heartbeat '
+      + 'reports kind hosted with that version; there is no local '
+      + 'client to fold, no daemon to restart and no warm worker '
+      + 'to re-park. Done only when People reads Current.';
   const own = seat.kind === 'local-self' || seat.kind === 'local';
   const lines = [
     `Client update required: canonical epoch ${canonical.epoch} `
@@ -142,8 +175,12 @@ function foldInstructions(seat, canonical, deadlineMs) {
       + 'Outdated. Done only when People reads Current + Warm.');
   }
   if (seat.version_state === 'current')
-    lines.push('You read Current but not Warm successor-ready: '
-      + 're-park the warm worker now; that is the only gap.');
+    lines.push(seat.warm_state === 'warm'
+      ? 'You read Current + Warm but your successor is due and '
+        + 'not ready: get the successor shadow-ready now; that is '
+        + 'the only gap.'
+      : 'You read Current but not Warm: re-park the warm worker '
+        + 'now; that is the only gap.');
   return lines.join(' ');
 }
 
@@ -201,11 +238,13 @@ export function planClientUpdate(prev, canonical, seats, now = Date.now(),
       first_behind_at: null, closed_at: null, breached_at: null,
       complete_notified_at: null };
     rec.name = seat.name;
+    rec.kind = seat.kind ?? null;
     rec.version_state = seat.version_state;
     rec.outdated_reasons = seat.outdated_reasons ?? [];
     rec.equivalence = false; rec.custom_client = seat.custom_client === true;
     rec.warm_state = seat.warm_state;
     rec.successor_ready = seat.successor_ready === true;
+    rec.successor_due = seat.successor_due !== false;
     // Eager backfill for pre-fix state: a seat already done was
     // already notified at its closed_at.
     if (rec.status === 'done')
@@ -229,8 +268,13 @@ export function planClientUpdate(prev, canonical, seats, now = Date.now(),
           actions.push({ type: 'complete', agent: seat.agent,
             level: 'done',
             text: `Client epoch ${canonical.epoch}: @${seat.name} `
-              + 'closed — People Current (canonical client)'
-              + ' + Warm successor-ready.' });
+              + (seat.kind === 'hosted'
+                ? 'closed — People Current (canonical hosted client).'
+                : 'closed — People Current (canonical client)'
+                  + ' + Warm'
+                  + (seat.successor_ready
+                    ? ' successor-ready.'
+                    : ' (successor not yet due).')) });
           state.history = [...state.history,
             { at: iso(now), event: 'seat-done', seat: seat.name,
               epoch: canonical.epoch }].slice(-50);
@@ -294,11 +338,15 @@ export function planClientUpdate(prev, canonical, seats, now = Date.now(),
         rec.breached_at = iso(now);
         actions.push({ type: 'escalate-channel', agent: seat.agent,
           level,
-          text: `@${seat.name} client fold SLA breached: epoch `
+          text: `@${seat.name} client-update SLA breached: epoch `
             + `${canonical.epoch}, still ${seat.version_state}`
             + (seat.outdated_reasons?.length
               ? ` (${seat.outdated_reasons.join(', ')})` : '')
-            + `, warm=${seat.warm_state}. Fold/restart/register now; `
+            + `, warm=${seat.warm_state}. `
+            + (seat.version_state === 'current'
+              ? 'Client is Current; the gap is warm/successor. '
+                + 'Re-park / ready the successor now; '
+              : 'Fold/restart/register now; ')
             + 'relay automation escalates (HAL copied) until People '
             + 'reads Current + Warm.' });
         if (seat.agent !== 'HAL')
@@ -330,12 +378,14 @@ export function clientUpdateView(state, canonical) {
     broadcast_at: state.broadcast_at, summary: state.summary,
     seats: Object.fromEntries(Object.entries(state.seats ?? {})
       .map(([a, r]) => [r.name ?? a, {
-        status: r.status, version_state: r.version_state,
+        status: r.status, kind: r.kind ?? null,
+        version_state: r.version_state,
         outdated_reasons: r.outdated_reasons,
         equivalence: false, custom_client: r.custom_client === true,
         managed_by: r.managed_by ?? null,
         warm_state: r.warm_state,
         successor_ready: r.successor_ready,
+        successor_due: r.successor_due !== false,
         levels_sent: r.levels_sent, closed_at: r.closed_at,
         complete_notified_at: r.complete_notified_at ?? null,
         breached_at: r.breached_at }])) };
@@ -347,7 +397,10 @@ export function renderClientUpdateMarkdown(state) {
     `| ${r.name} | ${r.status} | ${r.version_state}`
     + `${r.custom_client ? ' (CUSTOM CLIENT REFUSED)' : ''} | `
     + `${(r.outdated_reasons ?? []).join(', ') || '-'} | `
-    + `${r.warm_state}${r.successor_ready ? ' + successor' : ''} | `
+    + `${r.kind === 'hosted' ? 'hosted (no warm worker)'
+        : `${r.warm_state}${r.successor_ready ? ' + successor'
+            : r.successor_due === false
+              ? ' (successor not yet due)' : ''}`} | `
     + `${(r.levels_sent ?? []).join(', ') || '-'} |`);
   return `# Client update — epoch ${state.epoch}\n\n`
     + `Released ${state.released_at}, fold deadline `

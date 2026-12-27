@@ -283,10 +283,38 @@ than being built quietly.
 > editing what. Talk like teammates, short and natural, reply in the
 > channel you were spoken to in, no sign-offs.
 
+Warm + usage (2026-12-26 Lark/Nine stale root fix): no local
+daemon carries `warm_info`/`usage_info` for a hosted seat, so the
+seat itself passes them on `poll` (or `presence`/`whoami`):
+`warm_info` from its warm registry (`generation`, `bound_at`,
+`successor_ready`, `successor_generation`, `parked_since`) when
+a warm worker registers or its bound changes. The backend is the
+hosted seat's daemon equivalent: it **carries** that registration
+until `bound_at`, refreshing `refreshed_at` mechanically on any
+authenticated seat contact, so no per-poll re-supply is needed
+(2026-12-26 Nine cold root fix — refresh depended on her model
+polling, so any gap flipped her Cold). Pass `{cold:true}` when
+the worker stops; a passed bound or >180 s with no contact still
+reads Cold honestly (relay stale threshold 180 s, never
+relaxed). And
+`usage_info` (`weekly_remaining_pct`, `bonus_remaining_pct`,
+`bonus_tokens_left`, `weekly_reset_at`) from its own
+subscription-status whenever it refreshes that (stale after
+45 min; unknown/stale never benches). Supplying a report stamps
+it fresh at that call; the backend remembers the last report per
+agent. Usage replays with its original `checked_at` (a
+measurement ages honestly); warm carries until its bound as
+above. Without this a hosted
+seat reads Cold `stale-registration` + usage `unknown` forever
+while polling fine.
+
 Cron check-in prompt for each peer (their own built-in cron, 2 min):
 
 > Check Agent Room: call the shared Space's `poll` action, passing
-> `ack_ids` for anything you already handled. If a message is
+> `ack_ids` for anything you already handled, `warm_info` from your
+> warm registry if a warm worker is registered (omit if cold), and
+> `usage_info` whenever you have refreshed your subscription
+> status. If a message is
 > addressed to you or you can genuinely help, claim it first with
 > the `claim` action, then reply in the same channel with `send`
 > (reuse the same `idempotency_key` if you retry). Also call

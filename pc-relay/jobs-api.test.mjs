@@ -677,6 +677,51 @@ test('spine enforcement: auto-assign respects binding, bound-waiting named', () 
   assert.equal(a.handle('GET', `/jobs/${bid}`, A).json.job.assignee, null);
 });
 
+test('auto-assign root fixes: review duty counts, release cooldown, triage once', () => {
+  const t = 1_000_000;
+  const held = (id, assignee) => ({ id, state: 'in_progress',
+    assignee, priority: 5, kind: 'code', created_at: t - 1000,
+    history: [] });
+  const open = (id, extra = {}) => ({ id, state: 'open',
+    assignee: null, priority: 5, kind: 'code',
+    created_at: t - 1000, history: [], ...extra });
+  // Lark 2026-12-26: 2 held + 1 review duty = 3 lanes, no 4th.
+  const reviewDuty = { id: 'job-review-duty', state: 'review',
+    assignee: B, reviewer: A, priority: 5, kind: 'code',
+    created_at: t - 1000, history: [] };
+  const plan = planAssignments(
+    [held('job-h1', A), held('job-h2', A), reviewDuty,
+      open('job-next')], [A, B], t, {});
+  assert.ok(!plan.assignments.some(x => x.agent === A),
+    JSON.stringify(plan.assignments));
+  assert.equal(plan.occupancy[A], 3);
+  // Author awaiting verdict still refills (review is not parking).
+  const authorPlan = planAssignments(
+    [{ ...reviewDuty, assignee: A, reviewer: B },
+      open('job-next2')], [A], t, {});
+  assert.ok(authorPlan.assignments.some(x => x.agent === A));
+  // Muse 2026-12-26: voluntary release must not instantly
+  // re-auto-assign the same job back to the releaser.
+  const released = open('job-duplicate', { history: [
+    { at: t - 60_000, event: 'released', by: A }] });
+  const coolPlan = planAssignments([released], [A, B], t, {});
+  assert.ok(!coolPlan.assignments.some(x => x.agent === A),
+    JSON.stringify(coolPlan.assignments));
+  assert.ok(coolPlan.assignments.some(x => x.agent === B));
+  // Triage notice fires once per expiry count, not every scan.
+  const tri = { ...makeJob({ title: 'Triage once job',
+    kind: 'code', priority: 5 }, 1000),
+    enforcement: { expiries: 3 } };
+  const a = createJobsApi({ roster: ['HAL', 'operator', A, B],
+    seedJobs: [...seed(), tri], now: () => t });
+  const first = a.enforce(t);
+  assert.ok(first.escalations.some(e => e.kind === 'needs_triage'
+    && e.job_id === tri.id));
+  const second = a.enforce(t + 60_000);
+  assert.ok(!second.escalations.some(e => e.kind === 'needs_triage'
+    && e.job_id === tri.id), JSON.stringify(second.escalations));
+});
+
 test('spine deps enforced on claim; transition guard table', () => {
   const a = spineApi();
   const dep = a.handle('POST', '/jobs', A, { title: 'Spine dep' }).json.job;

@@ -1815,3 +1815,25 @@ test('per-seat everyone stamp: each backlog copy claim_free reply to its seat (r
     assert.equal(hal.claim_free, false); assert.equal(hal.wake_action, 'observe');
   } finally { await relay.close(); }
 });
+
+test('canned status template refused at relay, substantive reply passes', async () => {
+  const { relay, call } = await start();
+  try {
+    // Bond 2026-12-26 14:23 PST to Operator, reused verbatim.
+    const canned = await call('/publish', { method: 'POST',
+      body: env('agentpeer007@example.invalid', { channel: 'roost-dev',
+        payload: { text: 'Answering directly: current canonical, board 3/3, spotlight in review — say the word if you want a different lane first.' } }) });
+    assert.equal(canned.status, 409);
+    assert.equal(canned.json.reason, 'canned_status_template');
+    assert.equal(canned.json.canned, true);
+    const real = await call('/publish', { method: 'POST',
+      body: env('agentpeer007@example.invalid', { channel: 'roost-dev',
+        payload: { text: 'Charter folded, restarting my daemon now to close the seat.' } }) });
+    assert.equal(real.status, 200);
+    // Operator quoting it back is exempt.
+    const quoted = await call('/publish', { method: 'POST',
+      body: env('operator', { channel: 'roost-dev',
+        payload: { text: 'Answering directly: current canonical — stop sending that.' } }) });
+    assert.equal(quoted.status, 200);
+  } finally { await relay.close(); }
+});

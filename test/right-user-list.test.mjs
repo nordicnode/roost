@@ -23,7 +23,7 @@ test('roost-78: right user list present, roster only', () => {
   assert.match(desk, /\{id:'operator',state:'online',label:'Online'\}/);
   assert.match(desk, /AGENTS\.map\(a=>\{const s=userListState\(ledgerStateFor\(a\)\.state\)/);
   assert.match(desk, /data-user-dm=/);
-  assert.match(desk, /b\.onclick=\(\)=>goTo\(b\.dataset\.userDm\)/);
+  assert.match(desk, /b\.onclick=\(\)=>openProfile\(b\.dataset\.userDm\)/); // profile panel, Message button DMs
   // Unread + mention badges, same counters as the ledger.
   assert.match(desk, /const u=!self&&target!==r\.id\?unread\(r\.id\):0/);
   assert.match(desk, /mentionUnread\(r\.id\)/);
@@ -35,19 +35,39 @@ test('roost-78: right user list present, roster only', () => {
   assert.doesNotMatch(desk, /slices held/);
 });
 
-test('plain states only: Working Ready Idle Offline', () => {
+test('plain states only: Working Ready Waiting Idle Offline', () => {
   assert.equal(userListState('composing'), 'working');
   assert.equal(userListState('working'), 'working');
   assert.equal(userListState('ready'), 'ready');
-  assert.equal(userListState('waiting'), 'idle');
+  // Waiting = holding work but quiet >15m; relabelling it Idle
+  // made Operator read "2 idle" while the board said no idle peer
+  // (2026-12-26 15:04 PST). Idle is nothing-held only.
+  assert.equal(userListState('waiting'), 'waiting');
+  assert.equal(USER_STATE_LABEL.waiting, 'Waiting');
   assert.equal(userListState('idle'), 'idle');
   assert.equal(userListState('offline'), 'offline');
   assert.deepEqual(Object.values(USER_STATE_LABEL),
-    ['Working', 'Ready', 'Idle', 'Offline']);
+    ['Working', 'Ready', 'Waiting', 'Idle', 'Offline']);
 });
 
 test('responsive collapse: narrow rail, hidden under 1024px', () => {
   assert.match(desk, /#users\{width:248px/);
   assert.match(desk, /@media\(max-width:1280px\)\{#users\{width:228px\}\}/);
   assert.match(desk, /@media\(max-width:1024px\)\{#users\{display:none\}\}/);
+});
+
+test('people rows: active route only, stale history never paints row', () => {
+  // Operator screenshot 2026-12-26: Nine/Lark "Peer version stale ·
+  // Hosted current", HAL "Offline · Current · Warm", header
+  // "2 cold" while hosted route was Current.
+  const entries = desk.slice(desk.indexOf('function clientEntries(id)'),
+    desk.indexOf('function warmOf(id)'));
+  assert.match(entries, /const active=l\.client\|\|d\.client/);
+  assert.match(entries, /onRoute/);
+  assert.match(entries, /version_state!=='stale-report'/);
+  // Live snapshot wins over detail for warm/usage/bench.
+  assert.match(desk, /presLive\[id\]\?\.warm\|\|presDetail\[id\]\?\.warm/);
+  // Offline suppresses the Warm label (registration outlives signal).
+  assert.match(desk, /function versionHtml\(id,isOnline=true\)/);
+  assert.match(desk, /versionHtml\(r\.id,r\.state!=='offline'\)/);
 });

@@ -107,3 +107,21 @@ test('android 0.4.5: anchor + img preserve + pill + reply lane', () => {
     new URL('../android/build.sh', import.meta.url), 'utf8');
   assert.ok(build.includes(`--version-name ${androidBuildVersion()}`));
 });
+
+test('android 0.4.28: no estimated heights, identity-guarded re-pin', () => {
+  // Operator 2026-12-26: every new message jumped the chat to a
+  // different place. content-visibility:auto reset skipped
+  // messages to the 72px intrinsic estimate on each poll
+  // rebuild, so anchor/bottom maths used fake heights.
+  assert.doesNotMatch(android, /content-visibility\s*:/);
+  assert.doesNotMatch(android, /contain-intrinsic-size\s*:/);
+  // Deferred align/re-pin guard on scrollTop identity; the old
+  // lastScrollAt guard was cancelled by the align's own
+  // programmatic scroll event.
+  assert.match(android, /Math\.abs\(main\.scrollTop - alignedAt\) > 2/);
+  assert.match(android, /Math\.abs\(main\.scrollTop - pinnedAt\) > 2/);
+  assert.doesNotMatch(android, /lastScrollAt === scrollAt/);
+  // Anchor only within the same tab + conversation.
+  assert.match(android, /const sameView = !switchedTab && prevConvKey === ck;/);
+  assert.match(android, /const anchorBefore = sameView \? scrollAnchorOf\(main\) : null;/);
+});

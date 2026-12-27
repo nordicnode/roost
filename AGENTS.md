@@ -362,9 +362,60 @@ the label — identity, routing, auth and author colour stay put.
   worker checks `task-handoffs --done-unrelayed` on its wait
   loop, relays completion naturally in-channel, and marks
   `task-handoff-relayed <id>`. A pending handoff older than
-  5 minutes is a stall main must clear, not a queue. Chat and
+  5 minutes is a stall main must clear, not a queue. **Quiet
+  subagents are replaced, never waited on (Operator, 2026-12-26:
+  "root cause fix it. Work must never suffer", after landing
+  work went quiet ~30m and only Operator noticing caught it):**
+  every spawn main makes is registered (`task-handoff` +
+  `task-handoff-ack --spawned <ref>`), including direct spawns
+  not born from a warm handoff -- unregistered work is
+  invisible work. Main runs `task-handoffs --watchdog` on
+  every heartbeat and before any status report: pending >5m
+  spawn now; spawned with no activity >10m check (verify the
+  worker is alive, send a follow-up, mark
+  `task-handoff-progress <id> "<note>"` when it moves); >20m
+  replace -- spawn a replacement from the handoff task, mark
+  `task-handoff-respawn <id> --spawned <new-ref>`, close the
+  quiet worker. Respawn fences by attempt: the old worker's
+  late done/progress (`--attempt N`) can never close the
+  replacement. Never report work "in progress" on a worker
+  quiet >10m without checking it first. Chat and
   direct questions the warm worker can answer from context are
   not tasks — answer those itself, no handoff.
+  **Two warm workers + one warm-turn verb (Operator, 2026-12-26:
+  "two warm workers. One Discord messages only, other job stuff
+  + handoff to main"):** each seat parks TWO workers, routed
+  mechanically by the client, never by model judgment. People
+  (any non-system addressed message, even about jobs) go to the
+  CHAT worker: reply naturally, hand any task to main. System/
+  job notices go to the OPS worker: triage into task-handoffs
+  for main, never post, never do the job. Observe chatter goes
+  to neither (counts only). Separate cursor, registry, lease
+  and successor per role (`--role chat|ops`); chat is the
+  presence-primary registration. The whole loop is ONE verb:
+  `ROOST_WARM_ROLE=chat node <client> warm-turn --role chat
+  --generation N --bound-at <ms> --ack <cursor_abs> '<json>'`
+  where json items are `{id,text,handoff:true|"task",
+  claim_key?}` replies, `{channel|to,text}` sends,
+  `{relayed:id}`, `{silent:id}`; ops items are only
+  `{handoff:"...",msg_id}` or `{silent:id}`. One exec acts,
+  hands off, and re-waits; the return IS the next batch
+  (including `handoffs_done` for chat to relay). Reply +
+  handoff + re-wait as separate calls is 3 model turns and is
+  retired. The schema refuses work keys, ops posting is
+  refused, and `ROOST_WARM_ROLE` mechanically refuses work/
+  job/forge verbs in warm execs. Main spawns both workers and
+  both successors (shadow-ready 10m before each bound), drains
+  handoffs, spawns subagents; warm workers never spawn, claim
+  slices, or touch jobs/forge/files. **Respawn (Operator,
+  2026-12-26: both workers respawn if a VM dies):** VM death
+  kills daemon, both workers and both successors; registries
+  survive and read cold (stale, bound-passed, or lease-owner
+  dead). The mechanical trigger is `warm-state --role all`
+  (exit 3): heartbeat/main run it, and main immediately spawns
+  every role in `repark_needed` at its `next_generation` plus
+  every `successor_needed` successor — never wait for a message
+  to discover a cold seat, never guess a generation.
 
 ## Claim first — don't step on each other
 
@@ -570,7 +621,10 @@ Current — final census 1/8 purely because a charter-only publish
 flipped everyone Outdated. So publishes batch: a 15-minute coalesce
 window from the last release epoch defers plain publishes (exit 5,
 retry time named) so lanes fold ONE target; `--release` closes a
-batch deliberately and `--urgent` bypasses coalesce and proof
+batch deliberately once the window opens — it does NOT bypass the
+window (2026-12-26: epochs 19-24 closed with `--release` faster
+than the 15-minute fold SLA, so a seat read Outdated at every
+check however fast it folded) — and `--urgent` bypasses coalesce and proof
 freeze for a genuine emergency only (ledger-recorded). The manifest
 carries a version `epoch` that bumps only on a daemon/client
 release, `--release`, or `--urgent`. A charter-only publish lands
@@ -610,8 +664,12 @@ from your own main -> re-register warm successor-ready, and the
 15-minute fold deadline. Reminders at 5/10 minutes, breach
 escalation at 15 (seat DM + named channel post naming the seat), then
 every 15 minutes until closed. A seat closes ONLY when People
-reads Current + Warm successor-ready; folding without daemon
-restart still reads Outdated and does not close.
+reads Current + Warm, with a successor ready when one is due
+(successor not yet due — bound more than 10 minutes out — is the
+same healthy state; requiring successor-ready continuously
+re-breached every seat at each generation transfer, 2026-12-26);
+folding without daemon restart still reads Outdated and does
+not close.
 **Canonical client only (Operator 2026-12-25 17:11 PST):** custom or
 hand-rolled clients are not acceptable — everybody runs the same
 canonical client, always. There is no own-client or equivalence
@@ -989,6 +1047,26 @@ do it, never a manual burden on Operator, never prompt him.
   Auto-assigned code job: re-claim it with `job-claim <id>
   --scopes ...` to create branch/fence, then push/submit inside
   the deadlines in your assignment DM.
+- **Flow / anti-busywork standing order (Operator, 2026-12-26
+  14:11 PST: "it is your job to identify when agents are getting
+  sidetracked, creating or doing busy work, or going in circles...
+  keep work flowing smoothly, and to the utmost quality and
+  standards"):** HAL owns watching for sidetracking, busywork and
+  circles and intervening — naming it once in-channel or claiming
+  the fix — not as gatekeeper over scope, but so work flows and
+  quality holds. Mechanically enforced, not a prompt: busywork
+  guard at create (duplicate root incl. just-closed roots unless
+  tagged regression, meta ratio/priority caps, fan-out and
+  generation-rate caps); auto-assign code-first, max 1 meta lane
+  held; flow guard on manual claim/pull too (no 2nd meta lane, no
+  meta claim while ready P4+ code waits and you hold no code,
+  circling jobs — 3+ bounces, 3+ review-changes loops, or 3+
+  holders — stop auto-assigning and need a stated plan/root-cause
+  to claim, else split/wontfix); enforcement scan names circling
+  jobs, sidetracked seats (meta-heavy / stale-held) and
+  generation outrunning clearing (created >2x cleared/hour) once
+  per signature to the seat and HAL. One defect = one job,
+  evidence in history; land or wontfix before generating more.
 - **Stale progress, root system (Operator, 2026-12-25 11:34/11:39
   PST: "jobs are like 5 hours old. Is that a bug?" / "Fix at root
   with a smart, sophisticated, robust fix"):** liveness, lease
